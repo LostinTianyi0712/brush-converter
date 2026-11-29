@@ -305,6 +305,30 @@
       sizePx=Math.max(tip.w,tip.h)*Number(bd.scale)*legacyScale;
     }
     if (!bd) warnings.push('未找到 Krita 5 的 brush_definition，按旧版参数尽力解析');
+    /* 【第409轮（作者：Lead）】Krita 的压力曲线在 *Sensor 里：
+         <params id="pressure"><curve>0,0;0.41,0.33;0.67,0.77;1,1;</curve></params>
+       点坐标已归一化 0..1；*commonCurve 是同一条曲线的「共享」点集，*curveMode 是模式。
+       此前一个都没读 → 转出去的笔没有压力曲线。这里读 Size/Opacity/Flow 三条主传感器。 */
+    const parseKritaCurve = function (paramName) {
+      const item = params[paramName];
+      if (!item) return null;
+      const m = /<curve>([^<]*)<\/curve>/.exec(item.raw || '');
+      if (!m) return null;
+      const pts = [];
+      for (const seg of m[1].split(';')) {
+        const ab = seg.split(',');
+        if (ab.length !== 2) continue;
+        const x = Number(ab[0]), y = Number(ab[1]);
+        if (isFinite(x) && isFinite(y)) pts.push({ x: x, y: y });
+      }
+      return pts.length >= 2 ? pts : null;
+    };
+    const kritaCurves = {};
+    for (const sensor of ['Size', 'Opacity', 'Flow']) {
+      const c = parseKritaCurve(sensor + 'Sensor');
+      if (c) kritaCurves[sensor] = c;
+    }
+    const pressureCurve = kritaCurves.Size || kritaCurves.Opacity || null;
     return {
       _rawXml: rawXml,
       _rawKppName: (fileName || 'brush.kpp'),
@@ -337,6 +361,9 @@
         textureInverted: textureInvert,
         _grainRgba: grain,
         pressure: !!(sizeDyn || opDyn),
+        /* 【第409轮】Krita 原生压力曲线（0..1 点集）；没有就留 undefined，不伪造 */
+        pressureCurve: pressureCurve,
+        kritaCurves: Object.keys(kritaCurves).length ? kritaCurves : undefined,
         pressureSize: !!sizeDyn,
         minSizeRatio: minSizeRatioVal,
         pressureOpacity: !!opDyn,

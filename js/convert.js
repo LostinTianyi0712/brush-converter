@@ -2550,6 +2550,7 @@
           contrast: Math.max(-100, Math.min(100, Number(brush.textureContrast) || 0)) }
       : null;
     let textureBaked = false;
+    let edgeGammaOn = false;
     let unbakedTip;
     /* 【第401轮（作者：Lead）】#119：hardness 由笔尖 alpha 反推（L2847 hardnessFromAlpha），
        而烘焙会改变 alpha 分布 → 烘焙越强硬度越低。这里在烘焙前留一份原始笔尖引用，
@@ -2580,6 +2581,30 @@
         if (rgba.__bakeDampScale !== undefined && rgba.__bakeDampScale !== 1) {
           brush._bakeDamped = { rawRatio: rgba.__bakeRawRatio, damp: rgba.__bakeDampScale, ratio: rgba.__bakeAlphaRatio };
         }
+      }
+    }
+    /* 【第405轮（作者：Lead）】笔尖边缘 gamma（**opt-in，默认关闭**）。
+       为什么需要它：烘焙只改「纹理深浅」，改不了笔尖轮廓的边缘坡度；而第404轮真机实测证明
+       画世界的软硬观感主项就是边缘坡度 —— 程序化笔尖（无 PNG）时 hardness 行程满（厚度 +50%），
+       烘焙 PNG 笔尖时只剩 ±4%，因为坡度已经写死在 PNG 的 alpha 里。
+       所以「想让 Procreate 转出来的笔更软/更硬」唯一有效的旋钮是这里：a' = 255·(a/255)^γ
+         γ > 1 → 边缘更软更宽、实心核更小；γ < 1 → 边缘更硬更窄。
+       默认（未传 tipEdgeGamma，或传 1）时**整段不执行**，rgba / encodeRgba / pngBytes 与旧版逐字节相同。 */
+    const __edgeGammaRaw = opts.tipEdgeGamma !== undefined ? opts.tipEdgeGamma : brush.tipEdgeGamma;
+    if (__edgeGammaRaw !== undefined && __edgeGammaRaw !== null) {
+      const __g = Number(__edgeGammaRaw);
+      if (Number.isFinite(__g) && __g >= 0.2 && __g <= 4 && Math.abs(__g - 1) > 1e-3) {
+        const __lut = new Uint8Array(256);
+        for (let i = 0; i < 256; i++) {
+          __lut[i] = Math.max(0, Math.min(255, Math.round(255 * Math.pow(i / 255, __g))));
+        }
+        const __gammaRgba = new Uint8Array(rgba);   // 不就地改调用方的 brush.tip.rgba
+        for (let i = 3; i < __gammaRgba.length; i += 4) {
+          if (__gammaRgba[i]) __gammaRgba[i] = __lut[__gammaRgba[i]];
+        }
+        rgba = __gammaRgba;
+        edgeGammaOn = true;
+        brush._tipEdgeGamma = __g;                   // 诊断字段，不参与任何输出字段的取值
       }
     }
     // Keep native BRU RGB and its inversion flag together. Cross-format masks
@@ -2623,7 +2648,8 @@
       /* _keepTipRgb：第290轮焦边描边的深色副笔，靠笔尖自身 RGB（f38「颜色」）画出深框，不能规整成白 */
       encodeRgba = png.toMaskRgba(rgba);
     }
-    const canRestoreTipRaw = !bakingDual && !textureBaked && (opts.sizeScale || 1) === 1 && (
+    /* 【第405轮】edgeGammaOn 时不能复用源笔尖原字节 —— 那就把刚算出的 gamma 结果丢掉了。 */
+    const canRestoreTipRaw = !bakingDual && !textureBaked && !edgeGammaOn && (opts.sizeScale || 1) === 1 && (
       (brush._bruTipRaw && brush._bruTipRaw.length && bridgeTipUnchanged &&
         (!brush._bruTipShapeHash || (brush._rawShape && util.md5(brush._rawShape) === brush._bruTipShapeHash))) ||
       (brush._rawTipPng && brush._rawTipPng.length && brush._bruForceRawTipPng)

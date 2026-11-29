@@ -235,6 +235,15 @@
     shapeScatter: ['scatterOn', 'scatterPct'],
     strokeJitter: ['jitterPct'],
     strokeFallOff: ['falloffPct'],
+    /* 【第409轮】第 409 轮在读侧新增的映射，写侧同步登记：用户改了这些统一字段才写回对应属性，
+       没改就照抄源值（PROP_DEPS 的既有语义不变）。 */
+    doubleBrushSwitch: ['dualOn'],
+    doubleBrushBlendMode: ['dualBlendMode'],
+    doubleBrushOutline: ['dualOutline'],
+    dynamicsJitterSize: ['jitterSizePct'],
+    dynamicsJitterAlpha: ['jitterOpacityPct'],
+    dynamicsSpeedSize: ['speedSizePct'],
+    dynamicsSpeedAlpha: ['speedOpacityPct'],
     /* ── 第2步：三段「恒写常量」改成有源就用源值 ─────────────────────────── */
     pencilPressureSize: ['pressureSize'],
     pencilPressureAlpha: ['pressureOpacity'],

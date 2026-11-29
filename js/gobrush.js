@@ -277,6 +277,22 @@
     if (effectiveSize > 0) out.minSizeRatio = Math.max(0, Math.min(1, out.minSizePct / effectiveSize));
     // 最小不透明度是独立属性，不能被无关的 propertiesMaxSize 门控吞掉
     if (props.propertiesMinAlpha !== undefined && props.propertiesMaxAlpha > 0) out.minOpacityRatio = Math.max(0, Math.min(1, props.propertiesMinAlpha / props.propertiesMaxAlpha));
+    
+    /* 【第409轮（作者：Lead）】GoPaint 的属性名是明文 key（真样本 119 个），此前只有 12 个映射到
+       统一模型，其余靠 propRawBlock 整块透传 —— BRU↔GoPaint 往返不丢字节，但 ABR/Procreate→GoPaint
+       时这些参数不翻译。这里补「语义明确 + 有跨格式对应物」的 7 项，并把颜色动态整族留结构化快照
+       （跨格式无对应物，进损失报告说明，不再静默丢弃）。 */
+    if (props.doubleBrushSwitch !== undefined) out.dualOn = !!props.doubleBrushSwitch;
+    if (props.doubleBrushBlendMode !== undefined) out.dualBlendMode = Number(props.doubleBrushBlendMode);
+    if (props.doubleBrushOutline !== undefined) out.dualOutline = !!props.doubleBrushOutline;
+    if (props.dynamicsJitterSize !== undefined) out.jitterSizePct = Number(props.dynamicsJitterSize);
+    if (props.dynamicsJitterAlpha !== undefined) out.jitterOpacityPct = Number(props.dynamicsJitterAlpha);
+    if (props.dynamicsSpeedSize !== undefined) out.speedSizePct = Number(props.dynamicsSpeedSize);
+    if (props.dynamicsSpeedAlpha !== undefined) out.speedOpacityPct = Number(props.dynamicsSpeedAlpha);
+    const colorDyn = {};
+    for (const k of Object.keys(props)) if (/^colorDynamics/i.test(k)) colorDyn[k] = props[k];
+    if (Object.keys(colorDyn).length) out.gopaintColorDynamics = colorDyn;
+    out.gopaintPropCount = Object.keys(props).length;
     return out;
   }
 
@@ -392,6 +408,17 @@
       flowPct: (params.flowPct !== undefined ? params.flowPct : 1),
       scatterOn: (params.scatter || 0) > 0,
       scatterPct: params.scatter || 0,
+      /* 【第409轮（作者：Lead）】extractParams 新增的映射要在这里显式接出来，
+         否则统一模型拿不到（真样本 119 个属性里，此前只有 12 个进得来）。 */
+      dualOn: params.dualOn,
+      dualBlendMode: params.dualBlendMode,
+      dualOutline: params.dualOutline,
+      jitterSizePct: params.jitterSizePct,
+      jitterOpacityPct: params.jitterOpacityPct,
+      speedSizePct: params.speedSizePct,
+      speedOpacityPct: params.speedOpacityPct,
+      gopaintColorDynamics: params.gopaintColorDynamics,
+      gopaintPropCount: params.gopaintPropCount,
       jitterPct: params.jitter === undefined ? 0 : params.jitter,
       falloffPct: params.falloff === undefined ? 0 : params.falloff,
       scatterCount: 1,
