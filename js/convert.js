@@ -2551,12 +2551,17 @@
       : null;
     let textureBaked = false;
     let unbakedTip;
+    /* 【第401轮（作者：Lead）】#119：hardness 由笔尖 alpha 反推（L2847 hardnessFromAlpha），
+       而烘焙会改变 alpha 分布 → 烘焙越强硬度越低。这里在烘焙前留一份原始笔尖引用，
+       供硬度反推使用；单独开变量是为了不动 unbakedTip 的语义（它还给 writeProcreateGrainChunk 用）。 */
+    let tipForHardness;
     // A promoted sub-brush grain occupies the texture slot. The primary's
     // moving grain still contributes to coverage within each stamp.
     if (brush.source !== 'bru' && brush.hasTexture && opts.noTextureBake !== true && (!texMatchId || match.fromSubGrain)) {
       const texture = textureGray(brush);
       if (texture) {
         if (brush.source === 'procreate' && procreateGrainPng(brush._rawGrain)) unbakedTip = { w, h, rgba };
+        tipForHardness = rgba;   /* 【第401轮】烘焙前的原始笔尖（下一行起 rgba 会被换成副本） */
         rgba = new Uint8Array(rgba);
         bakeTextureIntoRGBA(rgba, w, h, {
           _patternPixels: { w: texture.w, h: texture.h, mode: 1, data: texture.gray },
@@ -2844,7 +2849,10 @@
       bruLegacyMinWidth: opts.pressure === undefined && pressureSizeOn(brush) &&
         (brush.source === 'bru' ? brush.bruLegacyMinWidth : !!(bruPressure && bruPressure.legacyMinWidth)),
       roundness: brush.roundness,
-      hardness: texMatchNoShape ? 1 : (brush.hardness === undefined ? hardnessFromAlpha(rgba, w, h) : brush.hardness),
+      /* 【第401轮（作者：Lead）】#119：优先用烘焙前的笔尖反推硬度，避免烘焙把硬度带偏（实测差 19%）。 */
+      hardness: texMatchNoShape ? 1 : (brush.hardness === undefined
+        ? hardnessFromAlpha(tipForHardness || rgba, w, h)
+        : brush.hardness),
       smoothingStrength: brush.smoothingStrength,
       /* 【第351轮】画世界「旋转」滑杆区间是 0–360，**收到负值一律按 0 处理**（第351轮真机实测：
          -35.37° / -269.44° / -1.17° 界面全显示 0°，旋转彻底丢失）。而 Procreate 的 shapeAngle
