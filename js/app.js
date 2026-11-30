@@ -1633,6 +1633,8 @@
     const fidelity = $('#optFidelity') ? $('#optFidelity').value !== 'off' : true;
     const textureMode = $('#optTextureMode') ? $('#optTextureMode').value : 'pattern';
     const bruTexAsset = $('#optBruTex') ? $('#optBruTex').value : 'off';
+    /* 【第412轮（作者：Lead）】第405轮的笔尖边缘 gamma 旋钮接进界面；1 = 不改 */
+    const tipEdgeGamma = $('#optTipEdge') ? Number($('#optTipEdge').value) : 1;
     const bruDensity = $('#optBruDensity') ? $('#optBruDensity').value : 'off';
     const scatterScale = $('#optScatterScale') && $('#optScatterScale').value !== 'auto' ? Number($('#optScatterScale').value) / 100 : undefined;
     const autoBatch = $('#optAutoBatch') ? $('#optAutoBatch').value !== '0' : true;
@@ -1643,7 +1645,7 @@
     const compareReport = $('#optCompareReport') ? $('#optCompareReport').value === '1' : false;
     /* 【第290轮（作者：Claude）】Procreate 焦边 → 画世界双笔深色描边：outline（默认）/ both（原样 + 描边版）/ off */
     const burntOutline = $('#optBurntOutline') ? $('#optBurntOutline').value : 'outline';
-    return { tipSize, sizeScale, spacingOverride, pressureMode, prefix, groupBySource, mode, target, packOut, goScatter, grainBake, fidelity, textureMode, bruTexAsset, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, compareReport, burntOutline };
+    return { tipSize, sizeScale, spacingOverride, pressureMode, prefix, groupBySource, mode, target, packOut, goScatter, tipEdgeGamma, grainBake, fidelity, textureMode, bruTexAsset, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, compareReport, burntOutline };
   }
 
   /* 提示条（toast）：停留时间统一收短——默认 2.2s、最长 3.2s，点一下也能立刻关。
@@ -1906,6 +1908,8 @@
         bruTexAsset: opts.bruTexAsset && opts.bruTexAsset !== 'off' ? opts.bruTexAsset : undefined,
         /* 第293轮（作者：Claude）R292-01：以前选「实验浓度归一」传的是 undefined，内核按 off 处理，选了等于没选 */
         bruDensity: opts.bruDensity === 'auto' ? 'auto' : 'off',
+        /* 【第412轮】只对 Procreate → BRU 有效；1 视为未传，内核整段不执行 */
+        tipEdgeGamma: (opts.tipEdgeGamma && opts.tipEdgeGamma !== 1) ? opts.tipEdgeGamma : undefined,
         burntOutline: opts.burntOutline || 'outline'
       };
     }
@@ -1960,7 +1964,13 @@
         setProgress(doneCount / totalBrushes, '正在打包 ' + (rec.baseName || rec.name) + '（' + list.length + ' 支）…');
         await sleep(0);
         const sourceName = rec.baseName || rec.name.replace(/\.[^.]+$/, '') || '笔刷集';
-        const base = BC.convert.sanitizeName(opts.prefix + sourceName, 0, true);
+        /* 【第418轮】按分组拆包时，组名就是文件名（画世界导入后组名取自 .bru 文件名），
+           所以文件名用「来源名-分组名」，导入后一眼能看出层级归属，便于拖进同一个文件夹。 */
+        const groupTag = rec.batchGroup ? String(rec.batchGroup).trim() : '';
+        const packLabel = groupTag && groupTag !== sourceName
+          ? sourceName + '-' + groupTag
+          : (groupTag || sourceName);
+        const base = BC.convert.sanitizeName(opts.prefix + packLabel, 0, true);
         for (const fmt of targets) {
           /* 【第273轮】每个目标格式开始前让出一次线程并检查取消。
              整包写出（.bru/.abr/.brushset）是一次同步重活，这段以前没有任何让出点：
@@ -2407,6 +2417,7 @@
   }
 
   /* 每 N 支一个包 */
+  /* n === 'group' 时按来源分组拆包 */
   function buildBrushChunks(n) {
     const flat = [];
     state.files.forEach(function (rec, ri) {
@@ -2414,9 +2425,7 @@
       list.forEach(function (b) { flat.push({ ri: ri, b: b }); });
     });
     if (!flat.length) return [];
-    const chunks = [];
-    for (let i = 0; i < flat.length; i += n) {
-      const slice = flat.slice(i, i + n);
+    const toRecords = function (slice) {
       const byRec = new Map();
       slice.forEach(function (it) {
         if (!byRec.has(it.ri)) byRec.set(it.ri, { rec: state.files[it.ri], brushes: [] });
@@ -2426,7 +2435,28 @@
       byRec.forEach(function (v) {
         records.push(Object.assign({}, v.rec, { brushes: v.brushes }));
       });
-      chunks.push(records);
+      return records;
+    };
+    /* 【第418轮（作者：Lead）】按分组拆包：画世界新版画笔库有「文件夹/子文件夹」，
+       而组名取自 .bru 文件名 —— 每组一个包，导入后各自成群，便于收进同一文件夹。
+       分组键由内核 groupBrushBuckets 决定（b.group → 未分组），保持出现顺序。 */
+    if (n === 'group') {
+      const buckets = BC.convert.groupBrushBuckets(flat.map(function (it) { return it.b; }));
+      const byBrush = new Map();
+      flat.forEach(function (it) { byBrush.set(it.b, it); });
+      const chunks = [];
+      buckets.forEach(function (bk) {
+        const slice = bk.list.map(function (b) { return byBrush.get(b); }).filter(Boolean);
+        if (!slice.length) return;
+        const records = toRecords(slice);
+        if (bk.group) records.forEach(function (r) { r.batchGroup = bk.group; });
+        chunks.push(records);
+      });
+      return chunks;
+    }
+    const chunks = [];
+    for (let i = 0; i < flat.length; i += n) {
+      chunks.push(toRecords(flat.slice(i, i + n)));
     }
     return chunks;
   }
@@ -2434,9 +2464,14 @@
   async function convertAllBatches() {
     if (state.converting) return;
     const sel = $('#optBatchN');
-    const n = sel ? Number(sel.value) || 0 : 0;
-    if (n <= 0) return convertAllOnce(null);
-    const chunks = buildBrushChunks(n);
+    const raw = sel ? String(sel.value || '') : '';
+    /* 【第418轮（作者：Lead）】raw === 'group' 时按来源分组拆包：画世界新版画笔库支持
+       「文件夹/子文件夹」，而组名取自 .bru 文件名 —— 每组一个包，导入后各自成群，
+       用户拖一次就能收进同一个文件夹。其余取值仍是原来的「每 N 支一个包」。 */
+    const byGroup = raw === 'group';
+    const n = byGroup ? 0 : (Number(raw) || 0);
+    if (!byGroup && n <= 0) return convertAllOnce(null);
+    const chunks = buildBrushChunks(byGroup ? 'group' : n);
     if (chunks.length <= 1) return convertAllOnce(null);
     const orig = state.files;
     const sink = [];
@@ -2810,7 +2845,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.160';
+const APP_VERSION = '2.8.161';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;

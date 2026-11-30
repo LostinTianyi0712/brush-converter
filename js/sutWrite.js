@@ -562,6 +562,18 @@
   }
 
   /* ---------------------------- input normalisation --------------------------- */
+  /* 新的 16 字节 v4 UUID（Node 与浏览器都能跑：优先 WebCrypto，退回 Math.random）。 */
+  function freshUuidBytes() {
+    const b = new Uint8Array(16);
+    const g = (typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.getRandomValues)
+      ? globalThis.crypto : null;
+    if (g) g.getRandomValues(b);
+    else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    return b;
+  }
+
   function isPngBytes(b) {
     return !!b && b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
   }
@@ -569,6 +581,7 @@
   /* override 支持三类（可任意组合在同一对象里，也可分开传）：
        1) 缩略图替换：{ index? | materialUuid?, thumbnailPng: Uint8Array }
        2) Variant 参数覆写：{ params: {列名: 值}, variantIndex?: number }
+   也有 3) Manager 覆写：{ managerParams: {列名: 值} }（压力曲线走这里）
           —— variantIndex 缺省时应用到全部 Variant 行（CSP 模板的多个 Variant 是
              同一子工具的参数副本，Node.NodeVariantID 会引用其中特定行，全部覆写
              才能保证读回一致）
@@ -803,6 +816,54 @@
         }
       }
     }
+
+    /* --- Manager 覆写（第417轮）：CSP 的压力曲线 `Manager.PressureGraph` 在这里。
+       Manager 只有一行（整个子工具的全局设置），所以不提供 index。 --- */
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      if (!o.managerParams) continue;
+      const mgr = tableByName.Manager;
+      if (!mgr || !mgr.rows.length) throw new Error('sutWrite: 模板里没有 Manager 表，无法覆写');
+      const row = mgr.rows[0];
+      for (const col in o.managerParams) {
+        const ci = mgr.columns.indexOf(col);
+        if (ci < 0) throw new Error('sutWrite: Manager 表没有列 ' + col);
+        row.values[ci] = o.managerParams[col];
+      }
+    }
+
+    /* --- 【第424轮（作者：Lead）】身份唯一化：每份导出必须是新素材 ---
+       实测（`_probe/r423-csp-effector/check_uuid.py`）：改动前同一模板导出的两份 `.sut`
+       `Manager.RootUuid` 与 `Node.NodeUuid` **完全相同**（都是模板里的 c75031e3…），
+       CSP 导入第二份时按重复素材处理 —— **静默不收**（用户实测「另外一个导入不了」）。
+       CSP 自己导出的文件（`C_CSP原生再导出.sut`）是 20be9272…，即每次都换。
+       这里给 Manager.RootUuid 与所有 Node.NodeUuid 写同一个新的 v4 UUID：
+       两者在原生样本里本来就相等（RootUuid == NodeUuid），保持一致。
+
+       【第428轮（作者：Lead）】只在**真的产出了一支新素材**时才换身份：
+       原生 `.sut` 未改任何参数重导出时，输出必须与输入逐字节相同（`sut_preservation_test` /
+       `sut_write_test` 的「空 overrides 重建应无任何数据变化」锁着这条），换 UUID 会打破它。
+       判据 = 本次 overrides 里有实际写入（params / managerParams 非空，或改了 nodeName）。
+       纯透传（params 全是空对象）时不换。 */
+    const authored = list.some(function (o) {
+      return !!o && (o.nodeName !== undefined ||
+        (o.params && Object.keys(o.params).length > 0) ||
+        (o.managerParams && Object.keys(o.managerParams).length > 0));
+    });
+    if (authored) (function () {
+      const mgr = tableByName.Manager;
+      const node = tableByName.Node;
+      if (!mgr || !mgr.rows.length) return;
+      const uuid = freshUuidBytes();
+      const setCol = function (t, row, name, val) {
+        const ci = t.columns.indexOf(name);
+        if (ci >= 0) row.values[ci] = val;
+      };
+      setCol(mgr, mgr.rows[0], 'RootUuid', uuid);
+      if (node && node.rows.length) {
+        for (const r of node.rows) setCol(node, r, 'NodeUuid', uuid);
+      }
+    })();
 
     /* --- Node 重命名（应用到全部 Node 行，或 nodeIndex 指定行） --- */
     const nodeTable = tableByName.Node;

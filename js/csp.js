@@ -126,6 +126,55 @@
     return { pressure: (flags & 0x10) !== 0, min: clamp(min / 100, 0, 1) };
   }
 
+  /* 【第417轮（作者：Lead）】CSP 压力曲线：`Manager.PressureGraph` 的编码。
+     实证样本是真实 CSP 导出的 `证据_第137轮/A_我们写出.sut`（那一份的 Manager 带 124 B 曲线，
+     本项目的代码从来不写这一列，所以这 124 B 是 CSP 自己写的）：12 + 7×16 = 124
+       int32 BE [0] = 12        —— 头部长度
+       int32 BE [1] = 点数 7
+       int32 BE [2] = 每点 16 B  —— 两个 double
+       点 = (x, y) 归一化 0..1，x 非递减
+     实测解出：(0,0) (0.1187,0.0293) (0.3557,0.2231) (0.5928,0.6797) (0.7114,1) (0.7114,1) (1,1)
+     CSP 1.5 的内嵌模板（G笔 2）这一列是 NULL，所以不写就表示「没有自定义曲线」。 */
+  function decodePressureGraph(blob) {
+    if (!(blob instanceof Uint8Array) || blob.length < 12) return null;
+    const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    const head = dv.getInt32(0, false);
+    const count = dv.getInt32(4, false);
+    const stride = dv.getInt32(8, false);
+    if (head !== 12 || count <= 0 || count > 256 || stride !== 16) return null;
+    if (12 + count * stride > blob.length) return null;
+    const pts = [];
+    for (let i = 0; i < count; i++) {
+      const off = 12 + i * 16;
+      pts.push({ x: dv.getFloat64(off, false), y: dv.getFloat64(off + 8, false) });
+    }
+    return pts;
+  }
+
+  function encodePressureGraph(points) {
+    const pts = [];
+    for (const p of (Array.isArray(points) ? points : [])) {
+      const x = Array.isArray(p) ? Number(p[0]) : Number(p && p.x);
+      const y = Array.isArray(p) ? Number(p[1]) : Number(p && p.y);
+      if (!isFinite(x) || !isFinite(y)) return null;
+      if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+      pts.push({ x: x, y: y });
+    }
+    if (pts.length < 2 || pts.length > 256) return null;
+    pts.sort(function (a, b) { return a.x - b.x; });
+    const out = new Uint8Array(12 + pts.length * 16);
+    const dv = new DataView(out.buffer);
+    dv.setInt32(0, 12, false);
+    dv.setInt32(4, pts.length, false);
+    dv.setInt32(8, 16, false);
+    pts.forEach(function (p, i) {
+      const off = 12 + i * 16;
+      dv.setFloat64(off, p.x, false);
+      dv.setFloat64(off + 8, p.y, false);
+    });
+    return out;
+  }
+
   function readExtraCspFields(v, clamp) {
     if (!v) return {};
     const taperIn = !!v.BrushUseIn, taperOut = !!v.BrushUseOut;
@@ -458,7 +507,8 @@
     } catch (e) { return false; }
   }
 
-  const api = { isSut, parseSut, parseDecrypted, parseDecryptedAssets, hasDecrypted, findDecryptedFor, readTar };
+  const api = {
+    decodePressureGraph, encodePressureGraph, isSut, parseSut, parseDecrypted, parseDecryptedAssets, hasDecrypted, findDecryptedFor, readTar };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { csp: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -999,8 +999,17 @@
        拆出来的辅助条目是一支不透明、无纹理的实心尖，混合模式「叠加」，会把主笔的颗粒整片压平
        （同一支笔：拆 = grain 0.0232，不拆（副笔烘进笔尖）= 0.0622，与源缩略图 0.0632 基本重合；
        把「双重笔刷」一关立刻回到 0.0625 —— 压平颗粒的就是辅助笔本身）。
-       所以这类保持「副笔烘进笔尖 + 独立纹理层」，判据直接复用 grainLayerWillApply，避免两处口径漂移。 */
-    return !grainLayerWillApply(brush, opts);
+       【第420轮（作者：Antigravity）】但若 Procreate 副笔本身是**离散高散布外围云团**（sub.spacing>=15 且 scatter>=25，非 Overlay 遮罩）
+       或**减色/排除星点挖空**（dualBlend=7/9，如 🌗潺潺 亮/暗色背景用、✨神奇涂抹），将其静烘进主笔尖会彻底抹掉所有离散星点与外围蕾丝；
+       此类离散副笔不会压平主笔纹理，必须保持双笔关联对。 */
+    if (!grainLayerWillApply(brush, opts)) return true;
+    const sub = brush.dualSubBrush;
+    if (brush.source === 'procreate' && !brush._bruExtra && sub && sub._params) {
+      const db = Number(brush.procreateDualBlendMode);
+      if (db === 7 || db === 9) return true;
+      if (db !== 11 && Number(sub.spacingPct || 0) >= 15 && Number(sub.scatterPct || 0) >= 25) return true;
+    }
+    return false;
   }
 
   function buildBruDualPairBrushes(brush) {
@@ -1033,26 +1042,57 @@
       (Math.abs(subPSz - 0.24) < 0.015 || Math.abs(subPSz - 0.5) < 0.015 || Math.abs(subPSz - 1.0) < 0.015);
     const isHollowDual = brush.procreateDualBlendMode === 6 || brush.procreateDualBlendMode === 7 ||
       brush.dualBlendMode === 'difference' || brush.dualBlendMode === 'subtract';
+    /* 【第420轮（作者：Antigravity）】两处副笔尺寸同步修正：
+       ① 主笔为自动间距（spacingPct===0，如 ✨流光纱3）时不因 subHasStaleDefaultPSz 把更小的副笔向上放大到主笔尺寸（避免 54→88px 爆宽）；
+       ② >500px 超大组合笔刷（如 ✨神奇涂抹 1817px）若副笔停留于合并前默认 paintSize≈0.24 且原始尺寸不足主笔一半，
+          按主副 maxSize 比例对齐主笔当前滑块位置（5.27/7.10×1817≈1350px），避免外围副笔缩死成小点。 */
+    const isDiscreteOuterSub = isNativeProDual && Number(sub.spacingPct || 0) >= 15 && Number(sub.scatterPct || 0) >= 25;
+    const isSparkleSub = isNativeProDual && (Number(brush.procreateDualBlendMode) === 7 || Number(brush.procreateDualBlendMode) === 9);
     const syncSubSize = isNativeProDual && !isHollowDual && brush.sizePx > 0 && brush.sizePx <= 500 &&
-      (rawSubSize > brush.sizePx || subHasStaleDefaultPSz);
-    const clipSubScatter = isNativeProDual && (!brush.scatterOn || (brush.scatterPct || 0) < 2);
+      (rawSubSize > brush.sizePx || (subHasStaleDefaultPSz && Number(brush.spacingPct || 0) > 0));
+    const scaleLargeStaleSub = isDiscreteOuterSub && !isHollowDual && brush.sizePx > 500 &&
+      subHasStaleDefaultPSz && rawSubSize < brush.sizePx * 0.5 &&
+      Number(sub._params.maxSize) > 0 && Number(brush._params.maxSize) > 0;
+    const resolvedSubSize = syncSubSize ? Math.max(1, Math.round(brush.sizePx))
+      : (scaleLargeStaleSub
+        ? Math.max(1, Math.min(BRU_MAX_SIZE_PX, Math.round(brush.sizePx * (Number(sub._params.maxSize) / Number(brush._params.maxSize)))))
+        : rawSubSize);
+    const clipSubScatter = isNativeProDual && !isSparkleSub && (!brush.scatterOn || (brush.scatterPct || 0) < 2);
     const isLowLoadGlaze = isNativeProDual && !!brush._params.renderingModulatedTransfer &&
       Number(brush._params.dynamicsLoad) > 0 && Number(brush._params.dynamicsLoad) <= 0.15 &&
       Number(brush._params.dynamicsPressureOpacity) > 0.1;
     const isDenseGlitterDual = isNativeProDual && Math.round(Number(brush.scatterCount) || 1) >= 5 && Number(brush.spacingPct) >= 15;
+    /* 【第419/420轮（作者：Antigravity）】Procreate 组合笔刷只有主笔有颜色动态面板，副笔仅作形状/混合遮罩，
+       不会独立用前景色（纯黑）描画；拆成画世界独立双笔后若副笔 f114 为空，会在双色主笔外圈画出死黑毛边
+       （实测缪斯 #19 🌗忍冬、#20 ✨晶冻）。但离散高散布外围云团副笔（sub.spacing>=15 && scatter>=25，如 ✨神奇涂抹、偏光闪片）
+       本身即为独立色外围装饰云/闪片，保留源副笔颜色不强行继承。 */
+    const mainSecPressure = isNativeProDual && !isHollowDual && !isDiscreteOuterSub ? Number(brush._params.dynamicsPressureSecondaryColor) : 0;
+    const subSecPressure = isNativeProDual ? Number(sub._params.dynamicsPressureSecondaryColor) : 0;
+    const inheritedSecPressure = (Number.isFinite(mainSecPressure) && mainSecPressure > 0.001 &&
+      !(Number.isFinite(subSecPressure) && subSecPressure > 0.001)) ? Math.min(1, mainSecPressure) : undefined;
     const secOpacityBase = sub.opacity === undefined ? 1 : sub.opacity;
     const secFlowBase = sub.flowPct === undefined ? 1 : sub.flowPct;
+    /* 【第420轮（作者：Antigravity）】密集主笔（spacing<10%）搭配离散多数量副笔（cnt>=4, spacing>=15, scatter>=25）时，
+       副笔在画世界独立成笔若保持 opacity=1.0 会因多图章叠印冲出死黑云团（#34 神奇涂抹 gray -70.9）或过曝星点（#15 潺潺）；
+       按星点（0.65）与外围云团（0.45）折算副笔整笔不透明度上限，离散主笔闪片（如 #27 spacing=21%）不受影响。 */
+    const isDenseMainDiscreteSub = isDiscreteOuterSub && Math.round(Number(sub.scatterCount) || 1) >= 4 &&
+      Number(brush.spacingPct || 0) > 0 && Number(brush.spacingPct || 0) < 10;
+    const resolvedSecOpacity = isLowLoadGlaze ? Math.max(0.05, secOpacityBase * 0.65)
+      : (isDenseMainDiscreteSub
+        ? Math.max(0.05, Math.round(secOpacityBase * (isSparkleSub ? 0.65 : 0.45) * 1000) / 1000)
+        : secOpacityBase);
     const sec = Object.assign({}, info, sub, {
       _pcNativeArchiveEligible: nativeArchiveUntouched(sub),
       _pcLinkedSecondary: true,
+      _pcInheritedSecondaryColor: inheritedSecPressure,
       source: sub.source || brush.source,
       name: util.cutUtf16(sanitizeName(brush.name || 'brush', 0), 54) + '_副笔尖',
       tip: tip,
-      sizePx: syncSubSize ? Math.max(1, Math.round(brush.sizePx)) : rawSubSize,
-      _pcScalarSyncedSize: syncSubSize && !!sub._rawNormalized && sub.sizePx === sub._rawNormalized.sizePx &&
+      sizePx: resolvedSubSize,
+      _pcScalarSyncedSize: (syncSubSize || scaleLargeStaleSub) && !!sub._rawNormalized && sub.sizePx === sub._rawNormalized.sizePx &&
         (info.diameter === undefined || info.diameter === sub._rawNormalized.sizePx),
       spacingPct: info.spacing !== undefined ? info.spacing : (brush.spacingPct === undefined ? 10 : brush.spacingPct),
-      opacity: isLowLoadGlaze ? Math.max(0.05, secOpacityBase * 0.65) : secOpacityBase,
+      opacity: resolvedSecOpacity,
       flowPct: isLowLoadGlaze ? Math.max(0.05, secFlowBase * 0.65)
         : (isDenseGlitterDual ? Math.max(0.05, secFlowBase * 0.65) : sub.flowPct),
       angle: info.angle || 0,
@@ -1062,8 +1102,10 @@
       dualBrush: undefined,
       dualSubBrush: undefined,
       scatterOn: clipSubScatter ? false : (info.useScatter === undefined ? !!sub.scatterOn : !!info.useScatter),
-      scatterCount: info.count === undefined ? sub.scatterCount : info.count,
-      scatterBothAxes: info.bothAxes === undefined ? sub.scatterBothAxes : info.bothAxes,
+      /* 【第424轮（作者：Antigravity）】clipSubScatter 关闭副笔散布时必须同步归零 scatterCount/scatterBothAxes，
+         否则 bru.js 因 scatterCount>1 仍写出 f56=1 + f59=cnt，触发画世界Pro K_hsj(cnt) 爆宽（#23 流光纱3 +45%/+105%）。 */
+      scatterCount: clipSubScatter ? 1 : (info.count === undefined ? sub.scatterCount : info.count),
+      scatterBothAxes: clipSubScatter ? false : (info.bothAxes === undefined ? sub.scatterBothAxes : info.bothAxes),
       scatterPct: clipSubScatter ? 0 : (info.scatterPct === undefined ? sub.scatterPct : info.scatterPct),
       bruUuid: secUuid,
       bruDualRefUuid: null,
@@ -1195,11 +1237,12 @@
       const n = Number(v);
       return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
     };
+    const inheritedSec = brush._pcLinkedSecondary ? ratio(brush._pcInheritedSecondaryColor) : 0;
     const pressure = {
       hue: ratio(raw.dynamicsPressureHue),
       saturation: ratio(raw.dynamicsPressureSaturation),
       brightness: ratio(raw.dynamicsPressureBrightness),
-      secondary: ratio(raw.dynamicsPressureSecondaryColor)
+      secondary: Math.max(ratio(raw.dynamicsPressureSecondaryColor), inheritedSec)
     };
     if (pressure.secondary <= 0.001) pressure.secondary = 0;
     if (!pressure.hue && !pressure.saturation && !pressure.brightness && !pressure.secondary) return null;
@@ -1398,7 +1441,12 @@
       if (spGate > 0 && spGate <= GRAIN_LAYER_MAX_SPACING) {
         const subPlain = textureGray(sub.textureInverted ? Object.assign({}, sub, { textureInverted: false }) : sub);
         if (subPlain && subPlain.w >= 1024 && grainHasPattern(subPlain)) {
-          const subScale = 450 * (sub.textureScale || 1) / subPlain.w;
+          /* 【第420轮（作者：Antigravity）】与 L1387 主笔固定画布颗粒（grainBlend 8/10）保持同一 Procreate 5.4.15 实测物理尺度
+             textureScale / √2（#24 辉石岩 1.981/√2 = 1.401，修正旧式 450*scale/2048 = 0.435 缩窄 3.2 倍的问题）。 */
+          const subBlend = Number(sub.grainBlendMode);
+          const subScale = (subBlend === 8 || subBlend === 10) && Number.isFinite(sub.textureScale) && sub.textureScale > 0
+            ? Math.max(0.01, Math.min(20, sub.textureScale / Math.SQRT2))
+            : 450 * (sub.textureScale || 1) / subPlain.w;
           if (subScale >= GRAIN_LAYER_MIN_SCALE && subScale <= 20) {
             return { custom: true, scale: subScale, plain: subPlain, rawBytes: sub._rawGrain, grainLayer: true, fromSubGrain: true };
           }
@@ -2493,9 +2541,14 @@
       const baked = bakeDualTip(tipImg, brush);
       const before = tipAlphaStats(tipImg), after = tipAlphaStats(baked);
       /* 只在「笔尖有结构」时启用：均匀笔尖（整块实心/纯 alpha）相乘等于整体调不透明度，
-         那是第237轮锁定的正常合成，不能拦。 */
+         那是第237轮锁定的正常合成，不能拦。
+         【第419轮（作者：Antigravity）】Procreate Overlay（dualBlend=11）的窄副笔塑形遮罩（如 #25 锡
+         用窄 Flat-Ink 裁切宽 Mess 云团）刻意收窄整体覆盖，只要保留有效墨量（after.mean > 0.05）应放行。 */
       const structured = before.sd > 0.01;
-      if (baked === tipImg || opts.dualBakeGuard === false || !structured || after.mean >= before.mean * 0.5) tipImg = baked;
+      const isProcreateOverlayMask = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
+        Number(brush.procreateDualBlendMode) === 11 && after.mean > 0.05;
+      const isProcreateSmallerSubMask = !!(baked && baked._pcSmallerSubMask && after.mean > 0.015);
+      if (baked === tipImg || opts.dualBakeGuard === false || !structured || isProcreateOverlayMask || isProcreateSmallerSubMask || after.mean >= before.mean * 0.5) tipImg = baked;
     }
     // 圆度/角度只在 bakeTipTransform 里应用一次（之前 abr 源会被压两次 → 笔刷变得又细又扁）
     if (brush.source !== 'bru' && !synthesizedTip) {
@@ -2556,9 +2609,9 @@
        而烘焙会改变 alpha 分布 → 烘焙越强硬度越低。这里在烘焙前留一份原始笔尖引用，
        供硬度反推使用；单独开变量是为了不动 unbakedTip 的语义（它还给 writeProcreateGrainChunk 用）。 */
     let tipForHardness;
-    // A promoted sub-brush grain occupies the texture slot. The primary's
-    // moving grain still contributes to coverage within each stamp.
-    if (brush.source !== 'bru' && brush.hasTexture && opts.noTextureBake !== true && (!texMatchId || match.fromSubGrain)) {
+    /* 【第419轮（作者：Antigravity）】保留 fromSubGrain 时主笔移动颗粒烘进主笔尖（满足移动主颗粒+固定副纸纹双保留），
+       把真正的衰减根因归口到下方两处：独立纹理层亮度/对比/反相改读 sub 源参数，以及 flow 补偿不再被 fromSubGrain 屏蔽。 */
+    if (brush.source !== 'bru' && brush.hasTexture && opts.noTextureBake !== true && (!texMatchId || (match && match.fromSubGrain))) {
       const texture = textureGray(brush);
       if (texture) {
         if (brush.source === 'procreate' && procreateGrainPng(brush._rawGrain)) unbakedTip = { w, h, rgba };
@@ -2631,7 +2684,14 @@
     }
     const nativeGrainJitter = brush.source === 'bru' ||
       (brush._bruTexParams && Number.isFinite(brush._bruTexParams.depthJitter));
-    const mappedGrainTone = (texMatchId || texAssetId) && grainTone;
+    /* 【第419轮（作者：Antigravity）】match.fromSubGrain 把副笔的固定画布颗粒（sub._rawGrain）提升为独立纹理层时，
+       该层的亮度/对比/反相必须读自副笔自身（sub），不能把主笔的负亮度/零对比错套到副笔暗纹理上（#22 流光纱2 Sub 亮度 +34.8/对比 +38.4 曾被 Main -13.9/0 覆盖）。 */
+    const subLayerBrush = (match && match.fromSubGrain && brush.dualSubBrush) ? brush.dualSubBrush : null;
+    const subLayerTone = subLayerBrush && subLayerBrush._params && !subLayerBrush._bruTexParams && !subLayerBrush._nativeTexFromBru
+      ? { brightness: Math.max(-100, Math.min(100, Number(subLayerBrush.textureBrightness) || 0)),
+          contrast: Math.max(-100, Math.min(100, Number(subLayerBrush.textureContrast) || 0)) }
+      : null;
+    const mappedGrainTone = (texMatchId || texAssetId) && (subLayerTone || grainTone);
     // Undo the dark encoding of older bridge shapes. New bridge masks already
     // use positive coverage, and white RGB with that alpha preserves it.
     let encodeRgba = rgba;
@@ -2673,7 +2733,7 @@
         scale: match && match.custom && !brush._nativeTexFromBru ? match.scale : brush.textureScale,
         brightness: hsjModel.compensateTextureBrightness(brush, match, mappedGrainTone, hasAbsent(brush, 35)),
         contrast: hsjModel.compensateTextureContrast(brush, match, mappedGrainTone, hasAbsent(brush, 33)),
-        inverted: !!(match && match.noInvert ? false : brush.textureInverted),
+        inverted: !!(match && match.noInvert ? false : (subLayerBrush ? subLayerBrush.textureInverted : brush.textureInverted)),
         perTip: match && match.custom && brush.bruTexturePerTip === undefined ? false : !!brush.bruTexturePerTip,
         blend: Number(brush.bruTextureBlendMode || 0)
       }, !!(texAssetId || texMatchId));
@@ -2690,6 +2750,11 @@
     }
     const sizeScale = opts.sizeScale || 1;
     let sizePx = (brush.sizePx || 100) * sizeScale;
+    /* 【第421轮（作者：Antigravity）】画世界Pro 会将 PNG 笔尖的非透明外接框自动拉满至 f8（sizePx），
+       因此正片叠底/变暗更小副笔裁切后需同步按实际副笔/主笔尺寸比收缩 f8（#31 画布涂抹 137→79px）。 */
+    if (tipImg && tipImg._pcSmallerSubMask && tipImg._pcSmallerSubRatio > 0.1 && tipImg._pcSmallerSubRatio < 1) {
+      sizePx *= tipImg._pcSmallerSubRatio;
+    }
     if (!isFinite(sizePx) || sizePx <= 0) sizePx = Math.max(4, Math.max(w, h));
     /* 【第229轮】不再把尺寸 round 到 2 位：源 BRU 的 f8 是 float32（70.12000274658203），
        round 之后往返变成 70，59 支笔刷各偏 0.005~0.12px。f32 原样存得住，交给编码器取整。 */
@@ -2864,7 +2929,7 @@
          它据此在稀疏点距区间上调 flowPct，抵消 grainBake 的乘性压淡。
          hasTexLayer=true 表示纹理走了独立层、没烘进笔尖，不该补偿。 */
       flowPct: hsjModel.compensateFlowPct(flowBrush, spacingPct, sizePx, textureBaked, bruPressure,
-        textureBaked ? { bakeAlphaRatio: rgba && rgba.__bakeAlphaRatio, hasTexLayer: !!texMatchId } : undefined),
+        textureBaked ? { bakeAlphaRatio: rgba && rgba.__bakeAlphaRatio, hasTexLayer: !!(texMatchId && !(match && match.fromSubGrain)) } : undefined),
       minFlowRatio: brush.minFlowRatio === undefined && bruPressure ? bruPressure.minFlow : brush.minFlowRatio,
       /* 【第350轮】回读 brushset 时 `flowPct` 现在总是给出来（取自 BRU 往返标记里的精确值），
          所以不能再拿「flowPct 未定义」当「用户没改过流量」的依据，否则 `bruSmallFlow`（f51 的
@@ -2903,7 +2968,7 @@
       // 【第366轮 Phase 2】散布跨引擎补偿归口至 core/model-hsjpro.js（14 支实测：Procreate→画世界Pro = 1/√cnt，ABR 沿用 0.15）。
       scatterPct: hsjModel.compensateScatterPct(brush, opts, subFlatInk),
       scatterBothAxes: brush.scatterBothAxes,
-      scatterCount: brush.scatterCount,
+      scatterCount: hsjModel.compensateScatterCount(brush),
       // App 内置纹理库资源 id（f6）：只在目标不是原生 BRU 且调用方/源笔刷指定了 id 时才写。
       // 原生 BRU 进来的笔刷原样保留自己已有的 id（raw 元数据路径会保持）。
       /* 【第231轮】keepNativeId：f6 沿用源 UUID（画世界私有材质 id，App 端纹理按此 id 存取；
@@ -2936,7 +3001,7 @@
       bruColor: brush.bruColor !== undefined ? brush.bruColor : (texMatchId && !(match && match.grainLayer) ? -16777216 : undefined),
 
       bruShapeRgbOpacity: brush.bruShapeRgbOpacity !== undefined ? brush.bruShapeRgbOpacity : (texMatchId && !(match && match.grainLayer) ? true : undefined),
-      textureInverted: match && match.noInvert ? false : brush.textureInverted,
+      textureInverted: match && match.noInvert ? false : (subLayerBrush ? subLayerBrush.textureInverted : brush.textureInverted),
       /* 【第224轮】往返场景用源里存下的 textureScale，不再按「笔刷尺寸/纹理宽」重算，
 
          否则 11px 的小笔刷把 512 纹理缩到 0.0215，平铺密到肉眼看就是不出墨。 */
@@ -3276,7 +3341,24 @@
     return { bytes: bytes, count: items.length, meta: items };
   }
 
-  function makeBruPack(brushList, opts) {
+    /* 【第418轮（作者：Lead）】按分组切分笔刷列表 —— 画世界新版画笔库支持「文件夹/子文件夹」，
+     而 App 的组名取自 .bru 的文件名。把来源分组各自成包，导入后每组独立成群，
+     用户拖一次就能收进同一个文件夹。
+     分组键：`b.group`（ABR phry 文件夹 / Procreate 分类）→ 记录名 → 空（未分组）。
+     返回 [{ group, list }]，保持原始出现顺序；空分组也保留（它就是要单独成一个组的那批）。 */
+  function groupBrushBuckets(list, nameOf) {
+    const buckets = new Map();
+    (list || []).forEach(function (b, i) {
+      const g = String((b && b.group) || '').trim();
+      if (!buckets.has(g)) buckets.set(g, []);
+      buckets.get(g).push(b);
+    });
+    return Array.from(buckets.entries()).map(function (e) {
+      return { group: e[0], list: e[1] };
+    });
+  }
+
+function makeBruPack(brushList, opts) {
     opts = opts || {};
     brushList = expandBurntOutlineVariants(brushList, opts);
     if (brushList.length === 1) {
@@ -3924,14 +4006,75 @@
   /* 通用笔刷模型 → CSP Variant 列值（仅标量；模板缺列由 sutWrite 覆写时报错前过滤）。 */
   /* Effector blob: 48 B neutral (off) or 92 B with a linear pressure curve (on), copied
      from the structure of real CSP exports (三角 ok.sut BrushSizeEffector). */
-  function sutEffectorBlob(on, minRatio) {
-    const words = on
-      ? [48, 240, 16, Math.round(Math.max(0, Math.min(1, minRatio)) * 100), 100, 0, 0, 0, 44, 0, 500, 0,
-         12, 2, 16, 0, 0, 0, 0, 1072693248, 0, 1072693248, 0]
+  /* 【第423轮（作者：Lead）】Effector 里的**曲线**才是 CSP 真正读的那条。
+     实测依据（`_probe/r423-csp-effector/scan_records.py`）：
+       · 老格式 v126（`A_我们写出.sut` / `Astereacae.sut`）：曲线在 `Manager.PressureGraph`（124 B，7 点），
+         `BrushSizeEffector` 只有 40 B 头、没有曲线记录。
+       · 新格式 v142（`_dl/sample.sut`，187 列）：`Manager.PressureGraph` 是 **NULL**，
+         `BrushSizeEffector` 180 B 里含 `[12][3][16]` = 3 点 `(0,0)(0.0044,1)(1,1)` —— 笔压曲线在这里。
+       · v145（`C_CSP原生再导出.sut`，192 列）：Effector 48 B 纯头，没有曲线记录（该笔刷曲线是直线，CSP 省略）。
+     写侧以前恒发 `[12][2][16] + (0,0)(1,1)` 的直线，所以 CSP 界面「笔压设置」里画出来就是一条对角直线
+     （用户 2026-11-30 截图实测），我们写进 `Manager.PressureGraph` 的点根本没被 1.5 采用。
+     `curve` 走 `csp.encodePressureGraph()`（同一种 `12 + n×16` 编码），传 null 就退回原来的 2 点直线。 */
+  function sutEffectorBlob(on, minRatio, curve) {
+    /* 【第425轮（作者：Lead）】头里的第 9 个 int32 是**第一条曲线记录的字节长度**。
+       实测对照（`_probe/r424-csp-uuid/dump_effector_hex.py`）：
+         · CSP 原生 `_dl/sample.sut`：头 `[44,240,144,10,100,0,0,0,60,76,500]`，
+           记录1 = 12+3×16 = **60**、记录2 = 12+4×16 = **76** —— 两个数正好对上。
+         · 我们原来恒定写 44：2 点记录（12+2×16=44）恰好正确 → PLAIN 能导入；
+           5 点记录是 92 B，头里还写 44 → CSP 按 44 字节读一条 92 字节记录 → **判文件坏、静默不收**。
+       所以这里必须按实际曲线长度写 head[8]。 */
+    let curveBytes = null;
+    if (on) {
+      if (curve && typeof csp.encodePressureGraph === 'function') curveBytes = csp.encodePressureGraph(curve);
+      if (!curveBytes) {
+        const fallback = [12, 2, 16, 0, 0, 0, 0, 1072693248, 0, 1072693248, 0];
+        curveBytes = new Uint8Array(fallback.length * 4);
+        const dvf = new DataView(curveBytes.buffer);
+        fallback.forEach(function (w, i) { dvf.setUint32(i * 4, w, false); });
+      }
+    }
+    const head = on
+      ? [48, 240, 16, Math.round(Math.max(0, Math.min(1, minRatio)) * 100), 100, 0, 0, 0, curveBytes.length, 0, 500, 0]
       : [48, 240, 0, 0, 100, 0, 0, 0, 0, 0, 500, 0];
-    const out = new Uint8Array(words.length * 4), dv = new DataView(out.buffer);
-    words.forEach(function (w, i) { dv.setUint32(i * 4, w, false); });
+    const headBytes = new Uint8Array(head.length * 4);
+    const dvh = new DataView(headBytes.buffer);
+    head.forEach(function (w, i) { dvh.setUint32(i * 4, w, false); });
+    if (!on) return headBytes;
+    const out = new Uint8Array(headBytes.length + curveBytes.length);
+    out.set(headBytes, 0);
+    out.set(curveBytes, headBytes.length);
     return out;
+  }
+
+  /* 取某条传感器的曲线点（Effector 用）：Procreate 曲线 → Krita 曲线 → pressureCurve。
+     与 sutManagerParams 同源，但按传感器分开取，不再一律用 Size。 */
+  function sutSensorCurve(brush, kind) {
+    if (!brush) return null;
+    const pc = brush.procreatePressureCurves;
+    const key = kind === 'Opacity' ? 'dynamicsPressureOpacityCurve' : 'dynamicsPressureSizeCurve';
+    if (pc && pc[key] && pc[key].length >= 2) return pc[key];
+    if (brush.kritaCurves && brush.kritaCurves[kind] && brush.kritaCurves[kind].length >= 2) return brush.kritaCurves[kind];
+    if (kind === 'Size' && Array.isArray(brush.pressureCurve) && brush.pressureCurve.length >= 2) return brush.pressureCurve;
+    return null;
+  }
+
+  /* 【第428轮（作者：Lead）】CSP 1.5 不读 `Manager.PressureGraph` —— 这一列**停写**。
+     界面层依据（用户 2026-11-30 两份截图，两份文件只差这一个字段）：
+       · `R427_PGKEEP.sut`：Effector 5 点锯齿 + `Manager.PressureGraph` 92 B
+       · `R427_PGNULL.sut`：同一份，只把 `PressureGraph` 置 NULL
+       「工具高级选项 → 笔刷尺寸 → 控制源设置 → 笔压设置」两份画出**完全相同**的锯齿折线
+       ⇒ 曲线显示只由 `BrushSizeEffector` 决定，那 92 B 是无用数据。
+     结构侧独立依据（`_probe/r427-effector-inventory/report.md`）：187 列 `_dl/sample.sut`、
+     189 列 `SanJiaoOk.sut`、192 列 `证据_第137轮/A_、C_CSP原生再导出.sut` 的
+     `Manager.PressureGraph` **全是 NULL**（`PressureGraphInitialized` 都是 2）；
+     只有老 v126 结构才把曲线放在这里。
+     函数与 `managerParams` 管线保留（`sutWrite` / `cspMaterial` 仍在用），返回 undefined = 不覆写，
+     `sutWrite` 会用模板原值（模板这一列本来就是 NULL）。曲线本体继续走
+     `sutEffectorBlob` + `sutSensorCurve`（第423轮）。 */
+  function sutManagerParams(brush) {
+    void brush;
+    return undefined;
   }
 
   function variantParamsForSut(brush) {
@@ -3954,8 +4097,8 @@
     p.BrushRotation = ang;
     // Pressure dynamics: every native Variant carries Size/Opacity Effector blobs;
     // header u32[2] bit 0x10 = pressure on, u32[3] = minimum percent (samples: 三角 ok.sut).
-    p.BrushSizeEffector = sutEffectorBlob(!!brush.pressureSize, num(brush.minSizeRatio, 0.2));
-    p.BrushOpacityEffector = sutEffectorBlob(!!brush.pressureOpacity, num(brush.minOpacityRatio, 0.3));
+    p.BrushSizeEffector = sutEffectorBlob(!!brush.pressureSize, num(brush.minSizeRatio, 0.2), sutSensorCurve(brush, 'Size'));
+    p.BrushOpacityEffector = sutEffectorBlob(!!brush.pressureOpacity, num(brush.minOpacityRatio, 0.3), sutSensorCurve(brush, 'Opacity'));
     // Taper: BrushUseIn / BrushUseOut toggle fade-in / fade-out (lengths in px-like units).
     {
       const explicitEnds = brush.taperStartLength !== undefined || brush.taperEndLength !== undefined;
@@ -4132,7 +4275,7 @@
         }
         const texture = brush.hasTexture ? textureGray(brush) : null;
         if (tip || texture) {
-          bytes = cspMaterial.build({name:name,params:variantParamsForSut(brush),
+          bytes = cspMaterial.build({name:name,params:variantParamsForSut(brush),managerParams:sutManagerParams(brush),
             tip:tip ? {w:tip.w,h:tip.h,mask:abr.maskFromRGBA(tip.rgba)} : null,
             texture:texture ? {w:texture.w,h:texture.h,mask:texture.gray} : null,
             textureDensity:Math.round(Math.max(0,Math.min(1,brush.textureDepth===undefined?1:brush.textureDepth))*100),
@@ -4140,7 +4283,7 @@
           if(tip)materialTipCount++;
           if(texture)writtenTextureCount++;
         } else {
-          bytes = sutWrite.buildSut(tpl, [{params:variantParamsForSut(brush),nodeName:name}]);
+          bytes = sutWrite.buildSut(tpl, [{params:variantParamsForSut(brush),nodeName:name,managerParams:sutManagerParams(brush)}]);
         }
         if(brush.hasTexture && !texture)missingTextureCount++;
       } catch (e) {
@@ -5019,9 +5162,21 @@
     const uneditedProcreateSub = brush.source === 'procreate' && mMax > 0 && sMax > 0 &&
       (!subB._rawNormalized || subB.sizePx === subB._rawNormalized.sizePx) &&
       (!info.diameter || info.diameter === subB.sizePx);
-    const ratio = uneditedProcreateSub
-      ? (sMax / mMax)
-      : (info.diameter > 0 && brush.sizePx > 0 ? info.diameter / brush.sizePx : 1);
+    /* 【第421轮（作者：Antigravity）】正片叠底/变暗烘焙双笔中，若副笔带有显式非默认且小于主笔的 paintSize
+       （如 #31 画布涂抹 main=137px/0.193 配 sub=79px/0.111，同 maxSize=2.764），不得用 sMax/mMax=1.0
+       把小副笔遮罩强行拉大到主笔全幅（会造成 +46%/+68% 爆宽），应按实际副笔/主笔尺寸比裁切。 */
+    const subPSzB = subB && subB._params ? Number(subB._params.paintSize) : NaN;
+    const mainPSzB = brush._params ? Number(brush._params.paintSize) : NaN;
+    const subPSzIsStale = Number.isFinite(subPSzB) &&
+      (Math.abs(subPSzB - 0.24) < 0.015 || Math.abs(subPSzB - 0.5) < 0.015 || Math.abs(subPSzB - 1.0) < 0.015);
+    const useExplicitSmallerSubRatio = !!(uneditedProcreateSub && (blend === 'mltp' || blend === 'drkn') &&
+      subB.sizePx > 0 && brush.sizePx > 0 && subB.sizePx < brush.sizePx * 0.85 &&
+      Number.isFinite(subPSzB) && Number.isFinite(mainPSzB) && !subPSzIsStale && subPSzB < mainPSzB);
+    const ratio = useExplicitSmallerSubRatio
+      ? (subB.sizePx / brush.sizePx)
+      : (uneditedProcreateSub
+        ? (sMax / mMax)
+        : (info.diameter > 0 && brush.sizePx > 0 ? info.diameter / brush.sizePx : 1));
     // Convert logical diameter into main-image pixels, then into secondary-image
     // coordinates. Changing the secondary image resolution must not resize it.
     const scale = Math.max(w, h) * ratio / Math.max(d.w, d.h);
@@ -5099,14 +5254,22 @@
             : (1 - (1 - a1) * (1 - a2));
         } else if (blend === 'scrn' || blend === 'lghn') a = 1 - (1 - a1) * (1 - a2);
         else if (blend === 'drkn') a = Math.min(a1, a2);
-        else if (blend === 'ovrl') a = a1 < 0.5 ? 2 * a1 * a2 : 1 - 2 * (1 - a1) * (1 - a2);
+        /* 【第419轮（作者：Antigravity）】Overlay 遮罩模式：a1<0.5 保持 2·a1·a2（a2=0 时自然为 0，且满足 77/255→47 契约），
+           a1>=0.5 钳制到不超过副笔遮罩 a2（= min(a2, 1-2(1-a1)(1-a2))），在 a1=0.5 连续无跳变，
+           彻底消除原式在副笔透明区（a2=0）漏出 2·a1-1 灰晕的失真（#25 锡、#33 颗粒涂抹）。 */
+        else if (blend === 'ovrl') a = a1 < 0.5 ? 2 * a1 * a2 : a2;
         else a = a1 * a2;
         const o = (y * w + x) * 4;
         out[o] = tip.rgba[o]; out[o + 1] = tip.rgba[o + 1]; out[o + 2] = tip.rgba[o + 2];
         out[o + 3] = Math.max(0, Math.min(255, Math.round(a * 255)));
       }
     }
-    return { w: w, h: h, rgba: out };
+    const resTip = { w: w, h: h, rgba: out };
+    if (useExplicitSmallerSubRatio) {
+      resTip._pcSmallerSubMask = true;
+      resTip._pcSmallerSubRatio = ratio;
+    }
+    return resTip;
   }
 
   /** Convert one brush to a GIMP .gbr file (8-bit gray tip). */
@@ -6765,7 +6928,7 @@ Write-Host 'restart MediBang Paint Pro'
     });
   }
 
-  const api = { detect, parseFile, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeGbr, makeMyb, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
+  const api = { groupBrushBuckets, detect, parseFile, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeGbr, makeMyb, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
   /* 写出口统一过一遍数值卫生（见 sanitizeBrushNumbers）。包装不改变函数签名：
      数组入口逐支处理，单支入口直接处理，字节/字符串入口原样放行。
      只有真的钳制过才替换参数并附加 warnings，合法样本走原路径零影响。 */

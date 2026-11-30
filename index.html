@@ -195,6 +195,16 @@
                       <option value="off">不加（保持原样）</option>
                     </select>
                     <div class="hint">画世界没有焦边，用双笔模拟：芯跟画笔颜色，框固定深色</div>
+                  <div class="opt">
+                    <label>笔尖边缘软硬</label>
+                    <select id="optTipEdge">
+                      <option value="1" selected>跟随原笔尖（默认，不改）</option>
+                      <option value="0.7">更硬：边缘收窄、笔迹略粗</option>
+                      <option value="1.4">略软：边缘过渡变宽</option>
+                      <option value="2">很软：边缘明显发虚</option>
+                    </select>
+                    <div class="hint">只影响 Procreate → 画世界：数值越大边缘过渡越宽、墨量略降（真机测 2.0 时边缘 3px→5px、墨量 −3%）</div>
+                  </div>
                   </div>
                 </div>
               </div>
@@ -355,6 +365,7 @@
                   <option value="50">50 支/包</option>
                   <option value="100">100 支/包</option>
                   <option value="200">200 支/包</option>
+                  <option value="group">按分组拆包（每组一个，便于收进文件夹）</option>
                 </select>
               </div>
               <div class="opt">

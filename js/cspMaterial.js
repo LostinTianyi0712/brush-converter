@@ -246,7 +246,7 @@
       else {params.TextureImage=material.ref;params.TextureDensity=options.textureDensity===undefined?100:options.textureDensity;params.TextureScale2=options.textureScale===undefined?100:options.textureScale;params.TextureReverseDensity=0;}
     }
     if(options.tip)attach(options.tip,'tip');if(options.texture)attach(options.texture,'texture');
-    return writer.buildSut(seed.get('sut'),{params:params,nodeName:options.name,tableRows:{MaterialFile:materials}});
+    return writer.buildSut(seed.get('sut'),{params:params,nodeName:options.name,managerParams:options.managerParams,tableRows:{MaterialFile:materials}});
   }
   /* Supported native tile layouts (Parameter[4,6,8,10,12]); coverage is always the
      first 65536-byte plane of a 256x256 tile.

@@ -1280,6 +1280,38 @@
   }
   function curvePointText(p) { return '{' + p[0].toFixed(6) + ', ' + p[1].toFixed(6) + '}'; }
 
+  /* 【第414轮（作者：Lead）】Krita 源的压力曲线 → Procreate 的 dynamicsPressure*Curve。
+     Krita 的曲线是 *Sensor 里的 0..1 归一化点集（krita.js 收进 brush.kritaCurves.Size/Opacity/Flow），
+     Procreate 同语义字段是 `{points:{NS.objects:['{x, y}',…]}}`，同样是 0..1 归一化，
+     所以只做端点顺序与精度转换，不做单位换算（这条链路的刻度没有任何一侧需要标定）。
+     只桥 Size/Opacity：Procreate 没有 Flow 曲线键（procreateDefaults.js 的曲线族里没有 Flow）。
+     直线（0,0)/(1,1）不写 —— readPressureCurves 也把直线当「没有自定义曲线」，两边口径一致。
+     原生 Procreate 源的曲线本来就在 procreatePressureCurves 里，这里直接跳过。 */
+  const KRITA_CURVE_BRIDGE = { Size: 'dynamicsPressureSizeCurve', Opacity: 'dynamicsPressureOpacityCurve' };
+  function kritaCurvesAsProcreate(brush) {
+    const kc = brush && brush.kritaCurves;
+    if (!kc || brush.source === 'procreate') return null;
+    const out = {};
+    Object.keys(KRITA_CURVE_BRIDGE).forEach(function (k) {
+      const pts = kc[k];
+      if (!Array.isArray(pts) || pts.length < 2 || pts.length > 64) return;
+      const clean = [];
+      for (const p of pts) {
+        const x = Array.isArray(p) ? Number(p[0]) : Number(p && p.x);
+        const y = Array.isArray(p) ? Number(p[1]) : Number(p && p.y);
+        if (!isFinite(x) || !isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) return;
+        clean.push([x, y]);
+      }
+      clean.sort(function (a, b) { return a[0] - b[0]; });
+      if (clean.length < 2) return;
+      const linear = clean.length === 2 && clean[0][0] === 0 && clean[0][1] === 0 &&
+        clean[1][0] === 1 && clean[1][1] === 1;
+      if (linear) return;
+      out[KRITA_CURVE_BRIDGE[k]] = clean;
+    });
+    return Object.keys(out).length ? out : null;
+  }
+
   // Procreate SilicaBlendMode codes, including the Photoshop aliases accepted by the writer.
   const dualBlendCodes = Object.freeze({ nrml: 0, normal: 0, mltp: 1, multiply: 1, scrn: 2, screen: 2, add: 3,
     lghn: 4, lighten: 4, excl: 5, exclusion: 5, dfrn: 6, difference: 6,
@@ -1480,8 +1512,9 @@
     // 【第302轮（作者：Claude）R302-01】新字段跟着旧字段走，见 BLEND_TWINS
     syncBlendTwins(params, brush._procreateBlendExt);
     // 【第302轮（作者：Claude）R302-04】源里的自定义压感曲线写回（新建档案原本只有模板直线）
-    const curves = brush.procreatePressureCurves;
-    if (curves && typeof curves === 'object') {
+    // 【第414轮】Krita 源（kritaCurves）在这里并入同一张表；原生 Procreate 曲线的同名键优先。
+    const curves = Object.assign({}, kritaCurvesAsProcreate(brush), brush.procreatePressureCurves || {});
+    if (Object.keys(curves).length) {
       Object.keys(curves).forEach(function (key) {
         const pts = curves[key];
         if (!PRESSURE_CURVE_RE.test(key) || !Array.isArray(pts) || pts.length < 2) return;

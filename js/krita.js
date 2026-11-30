@@ -531,6 +531,19 @@
     return a === b;
   }
 
+  /* 从源 XML 出发时的曲线改写：源里的 Sensor 曲线与目标点集数值等价就**一个字节都不动**
+     （`.kpp → .kpp` 往返不该让曲线文本抖动）；源里没有这条传感器就凭空不造
+     （换 paintop 形态 / 老 preset 根本没有该族时，补一条可能被 Krita 判成别的语义）。
+     有曲线但源里缺 UseSameCurve/curveMode 的，也不补——patch 路径只改值，不改形状。 */
+  function syncCurveFamily(xml, prefix, pts) {
+    if (!pts) return xml;
+    const sensor = paramOf(xml, prefix + 'Sensor');
+    if (!sensor) return xml;
+    const cur = /<curve>([^<]*)<\/curve>/.exec(sensor);
+    if (cur && sameCurveText(cur[1], pts)) return xml;
+    return setParam(xml, prefix + 'Sensor', curveSensorInner(pts));
+  }
+
   /* 从源 XML 出发做最小改写。只动这些：名字 / auto_brush 的几何 / 压力与不透明度等标量。
      资源型笔形（png_brush / gbr_brush，靠 filename 引用外部资源）不重算几何——
      `.kpp` 单文件里没有地方放那份资源，改了 scale/diameter 反而和资源对不上。 */
@@ -598,6 +611,11 @@
         xml = upsertBool(xml, 'Scatter/Enabled', false, false, was.scatterOn);
       }
     }
+    /* 曲线：源里已有同一组点就原样保留（put 不抖动），点集来源于 kritaCurves / pressureCurve / Procreate。 */
+    for (const prefix of CURVE_PREFIXES) {
+      const pts = sensorPointsFor(brush, prefix);
+      if (pts) xml = syncCurveFamily(xml, prefix, pts);
+    }
     return xml;
   }
 
@@ -651,14 +669,11 @@
       ['PressureSize', 'string', cdata(pressureSize ? 'true' : 'false')],
       ['PressureOpacity', 'string', cdata(pressureOpacity ? 'true' : 'false')],
       ['PressureSpacing', 'string', cdata('false')],
-      ['SizeSensor', 'string', sensorCurveCdata(brush, 'dynamicsPressureSizeCurve', curve)],
-      ['SizeUseCurve', 'string', cdata('true')],
       ['SizeValue', 'string', cdata(pressureSize ? num(Math.max(0.01, Math.min(1, brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio)), 0.2) : '1')],
-      ['OpacitySensor', 'string', sensorCurveCdata(brush, 'dynamicsPressureOpacityCurve', curve)],
-      ['OpacityUseCurve', 'string', cdata('true')],
       ['requiredBrushFile', 'string', cdata('')],
       ['requiredBrushFilesList', 'string', cdata('')]
     ];
+    curveRowPush(params, brush, curve);
     let xml = '<Preset name="' + name + '" paintopid="' + safePaintop(brush.paintop) + '"> ';
     for (const p of params) {
       xml += '<param name="' + p[0] + '" type="' + p[1] + '">' + p[2] + '</param> ';
@@ -704,7 +719,139 @@
     const fmt = function (v) { return String(Math.round(v * 1e6) / 1e6); };
     return '<!DOCTYPE params> <params id="pressure"> <curve>' + ok.map(function (p) { return fmt(p[0]) + ',' + fmt(p[1]) + ';'; }).join('') + '</curve> </params> ';
   }
-  function sensorCurveCdata(brush, nativeKey, fallback) {
+  /* 传感器曲线「六件套」写侧（第414轮）。
+     原生 Krita 5 安装目录 16 个内置 preset 逐条核对（_probe/r414-krita-curve/dump_two.py）：
+        <X>Sensor        string+CDATA  <!DOCTYPE params> <params id="pressure"> <curve>x,y;…</curve> </params>
+        <X>UseCurve      string+CDATA  true/false
+        <X>UseSameCurve  string+CDATA  true/false（曲线编辑器「使用同一曲线」勾选；与两条曲线是否真的相同无关——
+                                       j)_WaterC_Basic_Lines-Wet-Pattern 的 Size/Opacity 曲线不同、两项却都是 true）
+        <X>Value         string+CDATA  数值
+        <X>commonCurve   string+CDATA  x,y;…（**可选**：a)_Eraser_Circle 与 b)_Basic-5_Size_default 这两个最老的
+                                       内置 preset 整个文件里没有 commonCurve，所以这里也不发，免得和 Sensor 打架）
+        <X>curveMode     string+CDATA  0（内置 16 个 + `_dl` 78 个里全是 0）
+     没有曲线的传感器，原生写的是**空**传感器 `<params id="pressure"/>`（见 b) 的 Scatter/Ratio/Mirror…），
+     不是直线——所以「没有曲线」时一个 param 都不补，保持与改动前逐字节一致。
+     写侧以前只发 <X>Sensor（Flow 整族缺失、UseSameCurve/curveMode 从来没有），
+     Krita 界面曲线控件读的正是这一族，缺项时曲线显示为空白。 */
+
+  const CURVE_PREFIXES = ['Size', 'Opacity', 'Flow'];
+  /* Procreate 侧没有 Flow 曲线键，所以 Flow 只能来自 Krita 源。 */
+  const PROCREATE_CURVE_KEY = { Size: 'dynamicsPressureSizeCurve', Opacity: 'dynamicsPressureOpacityCurve' };
+
+  /* 点集两种写法都收（[x,y] 与 {x,y}），一律钳到 0..1 并按 x 升序、去重。
+     坐标越界直接整条拒绝：GoPaint 的 brush.pressureCurve 是 0..255 的 JSON 点集，
+     和 Krita 的 0..1 归一化点同名，硬缩放等于替它猜单位。 */
+  function sanitizeCurvePoints(points) {
+    if (!Array.isArray(points) || points.length < 2 || points.length > 64) return null;
+    const pts = [];
+    for (const p of points) {
+      const x = Array.isArray(p) ? Number(p[0]) : Number(p && p.x);
+      const y = Array.isArray(p) ? Number(p[1]) : Number(p && p.y);
+      if (!isFinite(x) || !isFinite(y)) return null;
+      if (x < -1e-3 || x > 1.001 || y < -1e-3 || y > 1.001) return null;
+      pts.push({ x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) });
+    }
+    pts.sort(function (a, b) { return a.x - b.x; });
+    const out = [];
+    for (const p of pts) {
+      if (out.length && Math.abs(p.x - out[out.length - 1].x) < 1e-6) { out[out.length - 1] = p; continue; }
+      out.push(p);
+    }
+    return out.length >= 2 ? out : null;
+  }
+  function curveIsLinear(pts) {
+    return !!(pts && pts.length === 2 &&
+      Math.abs(pts[0].x) < 1e-6 && Math.abs(pts[0].y) < 1e-6 &&
+      Math.abs(pts[1].x - 1) < 1e-6 && Math.abs(pts[1].y - 1) < 1e-6);
+  }
+  function curvePointsText(pts) {
+    const fmt = function (v) { return String(Math.round(v * 1e6) / 1e6); };
+    return pts.map(function (p) { return fmt(p.x) + ',' + fmt(p.y) + ';'; }).join('');
+  }
+  function curveSensorInner(pts) {
+    return '<!DOCTYPE params> <params id="pressure"> <curve>' + curvePointsText(pts) + '</curve> </params> ';
+  }
+  /* 源文本里的曲线点与目标点集是否数值等价（源常写 0.413655，我们 round 到 1e-6，字符串比会误判）。 */
+  function sameCurveText(text, pts) {
+    const got = [];
+    for (const seg of String(text || '').split(';')) {
+      const ab = seg.split(',');
+      if (ab.length !== 2) continue;
+      const x = Number(ab[0]), y = Number(ab[1]);
+      if (isFinite(x) && isFinite(y)) got.push({ x: x, y: y });
+    }
+    if (got.length !== pts.length) return false;
+    for (let i = 0; i < pts.length; i++) {
+      if (Math.abs(got[i].x - pts[i].x) > 1e-5 || Math.abs(got[i].y - pts[i].y) > 1e-5) return false;
+    }
+    return true;
+  }
+
+  /* 一条传感器曲线的点集来源优先级：
+       ① 该传感器自己的 Krita 原生曲线（kritaCurves.Size/Opacity/Flow）
+       ② 统一模型的 pressureCurve（**仅当源不是 Krita**：Krita 源的 pressureCurve 是「Size 或 Opacity 二选一」
+          的兜底值，拿它回填 Size 会把 Opacity 曲线写进 SizeSensor）
+       ③ Procreate 源曲线（只有 Size/Opacity 两键） */
+  function sensorPointsFor(brush, prefix) {
+    if (!brush) return null;
+    const kc = brush.kritaCurves;
+    if (kc && kc[prefix]) {
+      const p = sanitizeCurvePoints(kc[prefix]);
+      if (p) return p;
+    }
+    if (!kc && prefix === 'Size') {
+      const p = sanitizeCurvePoints(brush.pressureCurve);
+      if (p) return p;
+    }
+    const key = PROCREATE_CURVE_KEY[prefix];
+    if (key) {
+      const all = brush.procreatePressureCurves;
+      if (all && all[key]) {
+        const p = sanitizeCurvePoints(all[key]);
+        if (p) return p;
+      }
+    }
+    return null;
+  }
+
+  /* 模板用：某条传感器的完整曲线族。
+     `legacyFallback` 是改动前模板里那一行 Sensor 的 CDATA 兜底（直线）。传了它就意味着
+     「这条传感器原来恒定发一行 Sensor+UseCurve=true」——即使没有曲线也要原样保留，
+     只额外补 UseSameCurve/curveMode 两项，绝不悄悄删掉旧行。 */
+  function curveFamilyRows(brush, prefix, legacyFallback) {
+    const pts = sensorPointsFor(brush, prefix);
+    if (!pts) {
+      if (!legacyFallback) return [];
+      return [
+        [prefix + 'Sensor', 'string', legacyFallback],
+        [prefix + 'UseCurve', 'string', '<![CDATA[true]]>'],
+        [prefix + 'UseSameCurve', 'string', '<![CDATA[true]]>'],
+        [prefix + 'curveMode', 'string', '<![CDATA[0]]>']
+      ];
+    }
+    return [
+      [prefix + 'Sensor', 'string', '<![CDATA[' + curveSensorInner(pts) + ']]>'],
+      [prefix + 'UseCurve', 'string', '<![CDATA[true]]>'],
+      [prefix + 'UseSameCurve', 'string', '<![CDATA[true]]>'],
+      [prefix + 'curveMode', 'string', '<![CDATA[0]]>']
+    ];
+  }
+
+  /* 三个模板共用的收尾：把 Size/Opacity 的曲线族（带改动前的直线兜底）与 Flow 的曲线族
+     （只在真有 Flow 曲线时才发，否则保持改动前「没有 Flow 族」的样子）追加到 param 行数组尾部。
+     行顺序不影响 Krita 解析。 */
+  function curveRowPush(params, brush, legacyFallback) {
+    const push = function (rows) { for (const r of rows) params.push(r); };
+    push(curveFamilyRows(brush, 'Size', legacyFallback));
+    push(curveFamilyRows(brush, 'Opacity', legacyFallback));
+    push(curveFamilyRows(brush, 'Flow', null));
+  }
+
+  function sensorCurveCdata(brush, nativeKey, fallback) {    /* 先查统一来源（kritaCurves / pressureCurve / procreate），再退回旧的 Procreate 单键查找 */
+    const prefix = nativeKey === 'dynamicsPressureOpacityCurve' ? 'Opacity'
+      : (nativeKey === 'dynamicsPressureFlowCurve' ? 'Flow' : 'Size');
+    const pts = sensorPointsFor(brush, prefix);
+    if (pts) return '<![CDATA[' + curveSensorInner(pts) + ']]>';
     const inner = procreateSensorCurveInner(brush, nativeKey);
     return inner ? '<![CDATA[' + inner + ']]>' : fallback;
   }
@@ -740,14 +887,11 @@
       ['PressureSize', 'string', cdata(pressureSize ? 'true' : 'false')],
       ['PressureOpacity', 'string', cdata(pressureOpacity ? 'true' : 'false')],
       ['PressureSpacing', 'string', cdata('false')],
-      ['SizeSensor', 'string', sensorCurveCdata(brush, 'dynamicsPressureSizeCurve', curve)],
-      ['SizeUseCurve', 'string', cdata('true')],
       ['SizeValue', 'string', cdata((pressureSize ? Math.max(0.01, Math.min(1, brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio)) : 1).toFixed(3))],
-      ['OpacitySensor', 'string', sensorCurveCdata(brush, 'dynamicsPressureOpacityCurve', curve)],
-      ['OpacityUseCurve', 'string', cdata('true')],
       ['requiredBrushFile', 'string', cdata('')],
       ['requiredBrushFilesList', 'string', cdata('')]
     ];
+    curveRowPush(params, brush, curve);
     let xml = '<Preset name="' + xmlEsc(brush.name || 'brush') + '" paintopid="' + safePaintop(brush.paintop) + '"> ';
     for (const p of params) xml += '<param name="' + p[0] + '" type="' + p[1] + '">' + p[2] + '</param> ';
     xml += '</Preset>';
@@ -778,14 +922,11 @@
       ['PressureSize', 'string', cdata(pressureSize ? 'true' : 'false')],
       ['PressureOpacity', 'string', cdata(pressureOpacity ? 'true' : 'false')],
       ['PressureSpacing', 'string', cdata('false')],
-      ['SizeSensor', 'string', sensorCurveCdata(brush, 'dynamicsPressureSizeCurve', curve)],
-      ['SizeUseCurve', 'string', cdata('true')],
       ['SizeValue', 'string', cdata(pressureSize ? '0.200' : '1')],
-      ['OpacitySensor', 'string', sensorCurveCdata(brush, 'dynamicsPressureOpacityCurve', curve)],
-      ['OpacityUseCurve', 'string', cdata('true')],
       ['requiredBrushFile', 'string', cdata(gbrName)],
       ['requiredBrushFilesList', 'string', cdata(gbrName)]
     ];
+    curveRowPush(params, brush, curve);
     let xml = '<Preset name="' + xmlEsc(brush.name || 'brush') + '" paintopid="' + safePaintop(brush.paintop) + '"> ';
     for (const p of params) xml += '<param name="' + p[0] + '" type="' + p[1] + '">' + p[2] + '</param> ';
     xml += '</Preset>';
@@ -886,6 +1027,17 @@
     if (sizeCurve) xml = setParam(xml, 'SizeSensor', sizeCurve);
     const opacityCurve = pressureOpacity ? procreateSensorCurveInner(brush, 'dynamicsPressureOpacityCurve') : null;
     if (opacityCurve) xml = setParam(xml, 'OpacitySensor', opacityCurve);
+    /* 第414轮：曲线族补齐。模板文件里本来只有 Size/Opacity 的 Sensor+UseCurve，
+       UseSameCurve / curveMode / Flow 整族都缺，Krita 界面曲线控件读这一族。
+       点集来源统一走 sensorPointsFor（kritaCurves → pressureCurve → Procreate 曲线）。 */
+    for (const prefix of CURVE_PREFIXES) {
+      const pts = sensorPointsFor(brush, prefix);
+      if (!pts) continue;
+      xml = setParam(xml, prefix + 'Sensor', curveSensorInner(pts));
+      xml = setParam(xml, prefix + 'UseCurve', 'true');
+      xml = setParam(xml, prefix + 'UseSameCurve', 'true');
+      xml = setParam(xml, prefix + 'curveMode', '0');
+    }
     xml = setParam(xml,'ColorRateValue',Math.max(0, Math.min(1, brush.smudgeOn ? (brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount) : 0)).toFixed(3));
     if (brush.scatterOn) {
       xml = setParam(xml, 'ScatterValue', Math.max(0, Math.min(10, (brush.scatterPct || 0) / 100)).toFixed(3));

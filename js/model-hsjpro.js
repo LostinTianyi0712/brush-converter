@@ -132,6 +132,14 @@
   m.compensateScatterPct = function (brush, opts, subFlatInk) {
     if (subFlatInk) return 0;
     if (!brush || brush.scatterPct === undefined) return undefined;
+    /* 【第419轮（作者：Antigravity）】Procreate Overlay（dualBlend=11）烘焙双笔，若副笔本身无散布（scatterPct<1），
+       在原软件中副笔将主笔约束在窄带内（如 #25 锡主 35.3% 配副 0%）；烘焙合并为单笔后保留主笔大散布会爆宽 +153%。 */
+    if (brush.source === 'procreate' && !brush._bruExtra && brush.dualOn && !brush.bruDualRefUuid &&
+        brush._params && Number(brush.procreateDualBlendMode) === 11 &&
+        brush.dualSubBrush && brush.dualSubBrush._params &&
+        (!brush.dualSubBrush.scatterOn || Number(brush.dualSubBrush.scatterPct || 0) < 1)) {
+      return 0;
+    }
     let sc = 1;
     if (brush.source !== 'bru') {
       if (opts && opts.scatterScale !== undefined) sc = opts.scatterScale;
@@ -141,6 +149,23 @@
       }
     }
     return Math.min(1000, brush.scatterPct * sc);
+  };
+
+  /* 【第424轮（作者：Antigravity）】第366轮真机实测已证：画世界Pro 3.4.5 的 f59（数量）扩宽系数
+     K_hsj(cnt) 独立于 f58（散布），即使 f58 低至 0.25% 仍会按 cnt 将线宽拉爆 +14%~+59%
+     （实测 #06 cnt=7 +39%、#13/#14 cnt=3 +15%、#15/#16 cnt=8 +59%）。
+     Procreate 源在极小散布（<=6%）下多数量仅用于同点叠墨而不扩宽，且密集间距（0.8%~5%）
+     已可保证充分覆盖，此处将 f59 归并至 1 消除画世界虚假扩宽。 */
+  m.compensateScatterCount = function (brush) {
+    if (!brush || brush.scatterCount === undefined) return brush && brush.scatterCount;
+    const cnt = Math.round(Number(brush.scatterCount) || 1);
+    if (brush.source === 'procreate' && !brush._bruExtra && !brush._pcLinkedSecondary && !!brush._params &&
+        cnt >= 3 && (brush.sizePx || 0) >= 60 &&
+        Number(brush.scatterPct || 0) <= 6 &&
+        Number(brush.spacingPct || 0) >= 0.8 && Number(brush.spacingPct || 0) <= 5) {
+      return 1;
+    }
+    return brush.scatterCount;
   };
 
   /* ---------- 轴 2：textureScale / f24（第366轮精确恒等 tile_px = tex_w × f24） ----------
@@ -265,13 +290,68 @@
     return baseFlow;
   };
 
-  /* ---------- 低载荷浅釉不透明度补偿（第356轮） ---------- */
+  /* ---------- 低载荷浅釉 / 极密浅釉纹理层 / 亮色叠加 / 递归混色多数量不透明度补偿（第356/419/420轮） ---------- */
   m.compensateOpacity = function (brush, baseOp, match) {
     const isLowLoadGlaze = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
       !!brush._params.renderingModulatedTransfer && Number(brush._params.dynamicsLoad) > 0 &&
       Number(brush._params.dynamicsLoad) <= 0.15 && Number(brush._params.dynamicsPressureOpacity) > 0.1 &&
       !(match && match.grainLayer);
-    return isLowLoadGlaze ? Math.max(0.05, baseOp * 0.65) : baseOp;
+    if (isLowLoadGlaze) return Math.max(0.05, baseOp * 0.65);
+    /* 【第420轮（作者：Antigravity）】Procreate 浅釉模式（MaxTransfer + ModulatedTransfer + 非递归）在极低间距（<=1%）
+       且低载荷（<=0.20）+ 压力不透明度（>0.1）下即使挂载了独立纹理层，画世界逐点累加仍会把半透明水彩压成死黑
+       （实测 #08 圣匣 gray -89.9、#11 槲寄生 gray -42.8）。按压力不透明度与载荷连续折算整笔不透明度封顶。 */
+    const sp = Number(brush.spacingPct);
+    const dynLoad = brush._params ? Number(brush._params.dynamicsLoad) : 0;
+    const pOp = brush._params ? Number(brush._params.dynamicsPressureOpacity) : 0;
+    const isDenseLightGlazeGrain = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
+      !!(match && match.grainLayer) &&
+      !!brush._params.renderingMaxTransfer && !!brush._params.renderingModulatedTransfer &&
+      !brush._params.renderingRecursiveMixing &&
+      sp > 0 && sp <= 1.0 && dynLoad > 0 && dynLoad <= 0.20 && pOp > 0.1;
+    if (isDenseLightGlazeGrain) {
+      const glazeScale = Math.max(0.45, Math.min(0.82, 1 - 0.95 * pOp * (1 - dynLoad)));
+      return Math.max(0.05, Math.round(baseOp * glazeScale * 1000) / 1000);
+    }
+    /* 【第420轮（作者：Antigravity）】Procreate 亮色/相加画笔混合（blendMode=3）配 Overlay 双笔在浅底上呈通透薄罩染，
+       画世界正常模式按 1.00 不透明度直出显著偏深（#25 锡 gray -61/-71）。 */
+    const isAddOverlayWash = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
+      Number(brush._params.blendMode) === 3 && !!brush.dualOn && Number(brush.procreateDualBlendMode) === 11 &&
+      baseOp > 0.7;
+    if (isAddOverlayWash) return Math.max(0.05, Math.round(baseOp * 0.55 * 1000) / 1000);
+    /* 【第421轮（作者：Antigravity）】Procreate 差值（dualBlend=6）双笔按 |a1-a2| 镂空减墨，而画世界 f122=9
+       在黑墨细线上不削减整笔透明度（实测 #03 糸｜用力空心 gray -106.3 死黑）。按副笔不透明度折算净透度上限。 */
+    const hollowSub = brush.dualSubBrush || brush.bruDualSubBrush;
+    if (brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
+        (brush.dualOn || brush.bruDualEnabled) &&
+        Number(brush.procreateDualBlendMode) === 6 && hollowSub && baseOp > 0.6) {
+      const subOp = hollowSub.opacity === undefined ? 1 : Number(hollowSub.opacity);
+      if (subOp >= 0.4) {
+        return Math.max(0.25, Math.round(baseOp * Math.max(0.35, 1 - subOp * 0.75) * 1000) / 1000);
+      }
+    }
+    /* 【第421轮（作者：Antigravity）】Procreate 固定画布正片叠底暗纸纹（texApp=1, grainBlend=1, depth>=0.99, mean<120）
+       在极低间距（<=1.5%）满不透明满流量下由纸纹亮度封顶，画世界按逐笔尖叠印会把非零纸纹区全部压成死黑
+       （实测 #07 游离 gray -51.7、#13 潺潺 gray -31.0）。按暗纸纹平均亮度封顶 f13（保留含星点拆对的独立路径）。 */
+    const effFlowOp = brush.flowPct === undefined ? 1 : Number(brush.flowPct);
+    if (brush.source === 'procreate' && !brush._bruExtra && !!brush._params && !brush.bruDualRefUuid &&
+        !!(match && match.grainLayer && match.plain && match.plain.gray && match.plain.gray.length) &&
+        Number(brush._params.textureApplication) === 1 && Number(brush.grainBlendMode) === 1 &&
+        Number(brush.textureDepth) >= 0.99 && sp > 0 && sp <= 1.5 && baseOp >= 0.95 && effFlowOp >= 0.95) {
+      const g = match.plain.gray, n = g.length, step = Math.max(1, Math.floor(n / 65536));
+      let s = 0, k = 0;
+      for (let i = 0; i < n; i += step) { s += g[i]; k++; }
+      const gMean = k > 0 ? s / k : 255;
+      if (gMean < 120) {
+        return Math.max(0.55, Math.min(0.75, Math.round((gMean / 255 + 0.28) * 1000) / 1000));
+      }
+    }
+    /* 【第419轮（作者：Antigravity）】Procreate 递归混色 + 多数量（cnt>=8）低不透明度（<0.75）会随同点多次叠印
+       向上累积不透明度，而画世界 f13 是整笔硬封顶（实测 #22 流光纱2 op=0.49/cnt=16 配合纹理层直接发白 +90 灰阶）。 */
+    const isRecursiveMultiCount = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
+      !!brush._params.renderingRecursiveMixing && Math.round(Number(brush.scatterCount) || 1) >= 8 &&
+      baseOp > 0.1 && baseOp < 0.75;
+    if (isRecursiveMultiCount) return Math.min(0.88, Math.round((1 - Math.pow(1 - baseOp, 2)) * 1000) / 1000);
+    return baseOp;
   };
 
   /* ---------- 淡入淡出默认护栏 f134（第356轮）与方形笔触 f41（第289/350轮） ---------- */
