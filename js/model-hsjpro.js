@@ -113,6 +113,24 @@
     return m.GRAIN_BAKE_FLOW_RATIO_FLOOR;
   };
 
+  /* ---------- 烘焙深度截断（第435轮） ----------
+   * 与 bakeAlphaFloor 同一目标的另一条手段：floor 是「等比减弱衰减」，代价是把纹理调制幅度压到
+   * s=(1-floor)/(1-rawRatio) 倍；rawRatio 越低，纹理被抹得越干净（✨流光纱2 rawRatio 0.169 ⇒ s 0.401）。
+   * 对 rawRatio < BAKE_DEPTH_CAP_RATIO 的笔刷，改成把「纹理深度」本身降到 0.35 重烘（衰减变轻），
+   * 并在 compensateOpacity 里把不透明度按源 1.0 处理 —— 真机对照见 _probe/r435-muse-ink-topup。 */
+  m.BAKE_DEPTH_CAP_RATIO = 0.35;
+  m.BAKE_DEPTH_CAP_VALUE = 0.35;
+
+  m.textureDepthCap = function (brush, rawRatio) {
+    if (!brush || brush.source !== 'procreate' || brush._bruExtra) return null;
+    if (!brush.hasTexture) return null;
+    const r = Number(rawRatio);
+    if (!(r > 0) || r >= m.BAKE_DEPTH_CAP_RATIO) return null;
+    const depth = brush.textureDepth === undefined ? 0.35 : Number(brush.textureDepth);
+    if (!(depth > m.BAKE_DEPTH_CAP_VALUE)) return null;
+    return m.BAKE_DEPTH_CAP_VALUE;
+  };
+
   m.grainLayerMinScale = function (brush) {
     const isTexturized = !!(brush && brush._params && Number(brush._params.textureApplication) === 1);
     if (isTexturized && !brush.dualOn && (brush.sizePx || 0) >= 16) {
@@ -229,15 +247,53 @@
   m.compensateTextureBrightness = function (brush, match, mappedGrainTone, absent35) {
     if (absent35) return undefined;
     if (match && match.neutralTone) return ir ? ir.NEUTRAL.brightness : 51;
+    /* 【第436轮（作者：Lead）】暗颗粒补偿：`f35=51` 这个「中性」是在纸纹类颗粒（mean≈128±20）
+       上标定的；网点/格子这类暗格纹（实测 布鲁格子plus 30 的颗粒 mean=87.8）用同一个 51 等于
+       整体提亮一档 —— MuMu 实测 meanGray 144.8（源颗粒 87.8）、深色像素只剩 5.2%（源 11.7%），
+       把 f35 压到 34 就回到 127.7 / 15.0%。规则：只对**独立纹理层**、只压不抬，斜率 0.42
+       （128−87.8=40.2 → 51−16.9=34.1，正是实测最优档）；亮颗粒（mean≥128）完全不动。
+       注意不能只改 `custom` 分支：Procreate 源带 `_params` 的笔刷走的是 `mappedGrainTone` 分支，
+       那里的亮度同样是 `canonicalBrightness(0)=51` —— 普查时 4 套包 0 命中就是这么发现的。 */
+    const darkAdjust = function (v, neutralSource) {
+      if (v === undefined || !neutralSource || !match || !match.grainLayer) return v;
+      /* 只认「硬图案」：纹理深度拉满(≥0.99) 且颗粒本身对比高(std≥40) —— 网点/格子这一族。
+         纸纹/织物（std≈10–20）与已经过真机标定的双笔副笔尖都不在射程内。 */
+      if (Number(brush.textureDepth) < 0.99 || !match.plain) return v;
+      if (m.grainStd(match.plain) < m.GRAIN_TONE_DARK_MIN_STD) return v;
+      const mean = m.textureMeanOfPlain(match.plain);
+      if (mean === null) return v;
+      const drop = Math.min(m.GRAIN_TONE_DARK_MAX_DROP, Math.max(0, 128 - mean) * m.GRAIN_TONE_DARK_SLOPE);
+      if (drop <= 0) return v;
+      return Math.max(10, Math.min(100, Math.round((v - drop) * 100) / 100));
+    };
     if (mappedGrainTone) {
-      return Math.round(ir ? ir.canonicalBrightness(mappedGrainTone.brightness, false)
+      const v = Math.round(ir ? ir.canonicalBrightness(mappedGrainTone.brightness, false)
         : Math.max(10, Math.min(100, 51 + mappedGrainTone.brightness * 0.5)));
+      /* 源自己给了色调（brightness≠0）就不动 —— 那是它要的，再压就是双重计数。 */
+      return darkAdjust(v, Math.abs(Number(mappedGrainTone.brightness) || 0) < 1e-6);
     }
     if (match && match.custom && !brush._nativeTexFromBru && !brush._bruTexParams) {
       const n = Number(brush.textureBrightness) || 0;
-      return Math.round(ir ? ir.canonicalBrightness(n, false) : Math.max(10, Math.min(100, 51 + n * 0.5)));
+      return darkAdjust(Math.round(ir ? ir.canonicalBrightness(n, false) : Math.max(10, Math.min(100, 51 + n * 0.5))),
+        Math.abs(n) < 1e-6);
     }
     return m.bruTexBrightness(brush);
+  };
+
+  /* 独立纹理层暗颗粒补偿的斜率/上限与灰度均值工具（第436轮）
+     上限 20：缪斯 `✨晶冻_副笔尖` 的颗粒接近纯黑（mean≈31），不设上限会被压到 clamp 底 10，
+     那是「改笔」不是「纠偏」；限到 20 后最暗也只到 31，仍在画世界可解释范围内。 */
+  m.GRAIN_TONE_DARK_SLOPE = 0.42;
+  m.GRAIN_TONE_DARK_MAX_DROP = 20;
+  /* 只认「硬图案」：颗粒自身对比 std ≥ 40 —— 网点/格子这一族（布鲁30 = 47.2、布鲁38 = 104）；
+     纸纹/织物 std≈10–20，不动。 */
+  m.GRAIN_TONE_DARK_MIN_STD = 40;
+  m.textureMeanOfPlain = function (plain) {
+    if (!plain || !plain.gray || !plain.gray.length) return null;
+    let s = 0;
+    const g = plain.gray;
+    for (let i = 0; i < g.length; i++) s += g[i];
+    return s / g.length;
   };
 
   m.compensateTextureContrast = function (brush, match, mappedGrainTone, absent33) {
@@ -292,6 +348,10 @@
 
   /* ---------- 低载荷浅釉 / 极密浅釉纹理层 / 亮色叠加 / 递归混色多数量不透明度补偿（第356/419/420轮） ---------- */
   m.compensateOpacity = function (brush, baseOp, match) {
+    /* 【第435轮（作者：Lead）】烘焙深度被截断（`_bakeDepthCap`）的笔刷：衰减已被降下来，源不透明度
+       不应再被烘焙压淡「省」掉。按源 1.0 进入下面的既有分支（isLowLoadGlaze / Overlay 罩染等仍生效，
+       与真机对照包里「源 opacity 置 1」完全同构）。 */
+    if (brush && brush._bakeDepthCap && baseOp > 0 && baseOp < 1) baseOp = 1;
     const isLowLoadGlaze = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
       !!brush._params.renderingModulatedTransfer && Number(brush._params.dynamicsLoad) > 0 &&
       Number(brush._params.dynamicsLoad) <= 0.15 && Number(brush._params.dynamicsPressureOpacity) > 0.1 &&

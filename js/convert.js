@@ -1002,7 +1002,14 @@
        【第420轮（作者：Antigravity）】但若 Procreate 副笔本身是**离散高散布外围云团**（sub.spacing>=15 且 scatter>=25，非 Overlay 遮罩）
        或**减色/排除星点挖空**（dualBlend=7/9，如 🌗潺潺 亮/暗色背景用、✨神奇涂抹），将其静烘进主笔尖会彻底抹掉所有离散星点与外围蕾丝；
        此类离散副笔不会压平主笔纹理，必须保持双笔关联对。 */
-    if (!grainLayerWillApply(brush, opts)) return true;
+    if (!grainLayerWillApply(brush, opts)) {
+      /* 【第436轮（作者：Lead）】不预测独立颗粒层时还要看一种例外：`fromSubGrain`（副笔固定画布颗粒
+         走独立层、主笔移动颗粒烘进笔尖）—— 这类笔刷的主笔侧颗粒必须留在笔尖里，拆对会得到一个
+         不透明无纹理的实心副笔尖，把主笔颗粒整片压平（第293轮 R293-01 同类）；真机实测拆对后
+         ✨流光纱2 band −2.1% → +45.2%、✨辉石岩 +1.2% → +60.9%，明确更差。 */
+      if (grainStaysInTip(brush, opts)) return false;
+      return true;
+    }
     const sub = brush.dualSubBrush;
     if (brush.source === 'procreate' && !brush._bruExtra && sub && sub._params) {
       const db = Number(brush.procreateDualBlendMode);
@@ -1427,6 +1434,26 @@
     if (isLargeBundledPaperBrush(brush, opts) && grainHasPattern(plain)) {
       return { custom: true, scale: 0.54, plain, grainLayer: true, uiDepthOverride: 0.75, neutralTone: true };
     }
+    /* 【第432轮（作者：Lead）】「颗粒本身就是图案」的 Procreate 笔刷（网点/格子：textureApplication=1、
+       深度 100%、颗粒是高对比的周期性网格）必须写成**固定画布的独立纹理层**。
+       旧的 `grainLayerCandidate` 把「深度 ≥ 1 且 grainBlend 不在 {1,8,10}」这类直接判否
+       （默认它们在 15% 以内的点距下烘焙就够像）；但网点族的点距是 22.5%，而且 2048² 网格被压进
+       几十像素的笔尖时会被**平均成一片实心** —— 真机实测：`网点(1).brushset` 画出来是一条
+       14px 实心线（自相关峰 0.205；正常格子笔 0.92）。判据用「高对比 + 有图案」卡住纸纹/织物
+       （它们 std 低），只放行网格/网点这种硬图案。 */
+    const appModeNow = brush._params ? Number(brush._params.textureApplication) : 0;
+    const highContrastPattern = grainHasPattern(plain) && grainStd(plain) >= 40;
+    /* 只在「点距本来就超过烘焙上限」时才接管：那一档旧判据靠「烘进笔尖」已经完全救不回来
+       （网点族 22.5% 点距、2048² 网格压进 46px 笔尖 → 平均成实心）。
+       点距 ≤15% 的那一档保持第293轮真机结论不动（鱼鱼鱼那 7 支改成纹理层反而更差，已回退）。 */
+    const spacingNow = Number(brush.spacingPct);
+    const beyondBakeSpacing = spacingNow > GRAIN_LAYER_MAX_SPACING;
+    if (brush.source === 'procreate' && !brush._bruExtra && appModeNow === 1 && beyondBakeSpacing &&
+        Number(brush.textureDepth) >= GRAIN_LAYER_MIN_DEPTH && highContrastPattern &&
+        opts.bruGrainLayer !== 'off' && opts.fidelity !== false &&
+        scale >= (hsjModel.grainLayerMinScale ? hsjModel.grainLayerMinScale(brush) : GRAIN_LAYER_MIN_SCALE)) {
+      return { custom: true, scale, plain, grainLayer: true };
+    }
     // 【第356轮】原生 Procreate 双笔主笔为 Moving(app=0) 非正片叠底、而 Sub01 携带画布锁定 Texturized(app=1) 颗粒
     // （如 #24 辉石岩 3.19MB 岩石裂纹）时，提升副笔 app=1 颗粒为画世界独立纹理层，避免双笔散布烘焙糊成纯色云。
     const sub = brush.dualSubBrush;
@@ -1475,18 +1502,37 @@
   const grainHasPattern = hsjModel.grainHasPattern;
   const grainLayerCandidate = hsjModel.grainLayerCandidate;
 
-  /* 用写出侧的匹配规则预测是否会走已标定的颗粒层。笔刷与选项可在下次导出前改变。 */
-  function grainLayerWillApply(brush, opts) {
-    if (brush.source !== 'procreate') return false;
+  /* 【第436轮（作者：Lead）】把「颗粒路由」拆成三态，让预测与 makeBru 的实际路由一致：
+   *   'layer'       —— 真的会写成画世界独立纹理层（bruIndependentTexture 返回 grainLayer 且非 fromSubGrain）；
+   *   'subGrainTip' —— fromSubGrain：副笔固定画布颗粒提升独立层、**主笔移动颗粒仍烘进笔尖**（第419轮双保留方案），
+   *                    所以主笔这一侧实际是「烘焙」，不是独立层；
+   *   'none'        —— 不涉及颗粒层。
+   * 旧写法把 'subGrainTip' 当成 'layer'，于是 dualNeedsPair 以为「颗粒要走独立层」而拒绝拆双笔。
+   * 第436轮真机对照证明「不拆」这个结论是对的（拆对后 #22 band −2.1% → +45.2%、#24 +1.2% → +60.9%），
+   * 所以这里不改结论、只把理由改对，并让它可测。 */
+  function grainRouting(brush, opts) {
+    if (!brush || brush.source !== 'procreate') return 'none';
     const normalized = sanitizeBrushNumbers(brush);
-    if (!normalized.hasTexture && !isLargeBundledPaperBrush(normalized, opts)) return false;
+    if (!normalized.hasTexture && !isLargeBundledPaperBrush(normalized, opts)) return 'none';
     const hasSubApp1 = !!(normalized.dualSubBrush && normalized.dualSubBrush._params &&
       Number(normalized.dualSubBrush._params.textureApplication) === 1 && normalized.dualSubBrush._rawGrain);
-    if (!hasSubApp1 && !grainLayerCandidate(normalized, opts) && !isLargeBundledPaperBrush(normalized, opts)) return false;
+    if (!hasSubApp1 && !grainLayerCandidate(normalized, opts) && !isLargeBundledPaperBrush(normalized, opts)) return 'none';
     try {
       const match = bruIndependentTexture(normalized, opts || {});
-      return !!(match && match.grainLayer);
-    } catch (e) { return false; }
+      if (!match || !match.grainLayer) return 'none';
+      return match.fromSubGrain ? 'subGrainTip' : 'layer';
+    } catch (e) { return 'none'; }
+  }
+
+  /* 用写出侧的匹配规则预测是否会走已标定的颗粒层（真实路由口径）。 */
+  function grainLayerWillApply(brush, opts) {
+    return grainRouting(brush, opts) === 'layer';
+  }
+
+  /* 颗粒留在主笔尖里（fromSubGrain 的主笔侧）—— 与 R293-01「颗粒要写独立层的笔刷不能拆双笔」同类，
+     拆出来会得到一个不透明无纹理的实心副笔尖把主笔颗粒压平。 */
+  function grainStaysInTip(brush, opts) {
+    return grainRouting(brush, opts) === 'subGrainTip';
   }
 
   function bruTextureBytes(brush, match) {
@@ -2580,8 +2626,15 @@
     const match = bruIndependentTexture(brush, opts);
     const customTexture = bruTextureBytes(brush, match);
     const disc = match && !match.custom && !bakingDual && isPlainHardDisc(rgba, w, h);
+    /* 【第432轮（作者：Lead）】Procreate 里没有真实 Shape 的笔刷（`_rawShape` 为空、笔尖是合成出来的），
+       内置纹理引用在 'auto' 模式下以前一律被「必须普通硬边圆」这条挡掉，于是纹理彻底消失：
+       `网点(1).brushset` 的 2048² 网格正好命中内置纹理表（matchKnown），引用被丢 → 只剩烘焙进合成笔尖的
+       一张平均成实心的图。真机实测：该笔刷画出来是一条 14px 实心线（自相关峰 0.205，正常格子笔 0.92）。
+       没有真实 Shape 时根本不存在「形状自己带纹样」这一说，放行引用是安全的。 */
+    const noRealShape = brush.source === 'procreate' && !brush._rawShape;
+    const texRefAllowed = disc || noRealShape;
     const texMatchId = match && (match.custom ? (customTexture && util.md5(customTexture).toUpperCase())
-      : ((brush._nativeTexFromBru || opts.bruTexMatch === 'always' || disc) && match.id));
+      : ((brush._nativeTexFromBru || opts.bruTexMatch === 'always' || texRefAllowed) && match.id));
     const texMatchNoShape = !!(texMatchId && disc && !opts._packMember);
     // The brushset shape is a stand-in for these BRU nibs. If it was edited
     // or the original texture must be baked, keep the resulting bitmap.
@@ -2605,6 +2658,9 @@
     let textureBaked = false;
     let edgeGammaOn = false;
     let unbakedTip;
+    /* 【第435轮（作者：Lead）】本次输出实际使用的纹理深度：烘焙深度被截断时（`_bakeDepthCap`）用它写
+       f123 / bcPG chunk，而不改 brush.textureDepth 本身。 */
+    let texDepthEff = brush.textureDepth;
     /* 【第401轮（作者：Lead）】#119：hardness 由笔尖 alpha 反推（L2847 hardnessFromAlpha），
        而烘焙会改变 alpha 分布 → 烘焙越强硬度越低。这里在烘焙前留一份原始笔尖引用，
        供硬度反推使用；单独开变量是为了不动 unbakedTip 的语义（它还给 writeProcreateGrainChunk 用）。 */
@@ -2616,8 +2672,9 @@
       if (texture) {
         if (brush.source === 'procreate' && procreateGrainPng(brush._rawGrain)) unbakedTip = { w, h, rgba };
         tipForHardness = rgba;   /* 【第401轮】烘焙前的原始笔尖（下一行起 rgba 会被换成副本） */
-        rgba = new Uint8Array(rgba);
-        bakeTextureIntoRGBA(rgba, w, h, {
+        const bakeDepth = brush.textureDepth === undefined ? 0.35 : brush.textureDepth;
+        /* 【第435轮（作者：Lead）】把烘焙参数提成变量，供「深度截断」重烘复用（原为内联字面量）。 */
+        const bakeOpts = {
           _patternPixels: { w: texture.w, h: texture.h, mode: 1, data: texture.gray },
           /* 以前这里只传像素， textureScale / grainDepthMinimum / textureRotation 全部丢失，
              导致「纹理缩放」在 BRU 路径上根本不生效（对着色世界就是这个路径）。 */
@@ -2625,14 +2682,40 @@
           grainDepthMinimum: brush.grainDepthMinimum,
           textureRotation: brush.textureRotation,
           textureRotationIsRadians: !!grainTone
-        }, brush.textureDepth === undefined ? 0.35 : brush.textureDepth, grainTone,
-          /* 【第400轮】只有 Procreate 源且纹理烘进笔尖时才限制烘焙强度；ABR 路径（L3599）不传，行为不变。 */
-          hsjModel.bakeAlphaFloor(brush));
+        };
+        /* 【第400轮】只有 Procreate 源且纹理烘进笔尖时才限制烘焙强度；ABR 路径（L3599）不传，行为不变。 */
+        const bakeFloor = hsjModel.bakeAlphaFloor(brush);
+        rgba = new Uint8Array(rgba);
+        bakeTextureIntoRGBA(rgba, w, h, bakeOpts, bakeDepth, grainTone, bakeFloor);
         textureBaked = true;
         /* 【第400轮】把阻尼信息挂到笔刷上，供测试与损失报告引用（不改任何输出字段）。
            rawRatio = 阻尼前的原始保留率；damp = 衰减被等比减弱的比例；ratio = 最终保留率。 */
         if (rgba.__bakeDampScale !== undefined && rgba.__bakeDampScale !== 1) {
           brush._bakeDamped = { rawRatio: rgba.__bakeRawRatio, damp: rgba.__bakeDampScale, ratio: rgba.__bakeAlphaRatio };
+        }
+        /* 【第435轮（作者：Lead）】烘焙深度截断 —— 与第400轮的「阻尼」是同一目标的两种手段：
+           阻尼保证最终 alpha 保留率 ≥ floor，但代价是纹理调制幅度被等比压到 s 倍；对满深度烘焙压掉
+           2/3 以上 alpha 的笔刷（rawRatio < 0.35），纹理几乎被抹平、墨量只能靠 f25 补，而 f25 已到
+           [0,1] 上限 ⇒ 笔迹成了均匀浅灰（✨流光纱2 就是极端例：rawRatio 0.169）。
+           做法：从烘焙前的笔尖重来一遍，把纹理深度降到 0.35（衰减变轻），并让 compensateOpacity 把
+           这支笔的不透明度按源 1.0 处理（`_bakeDepthCap` 标记）——墨量与纹理同时回来。
+           真机单变量对照见 `_probe/r435-muse-ink-topup/report.md`：✨流光纱2 gray +61.3/+81.0 →
+           +17.0/+36.6，极淡像素(>200) 159383 → 13594（iPad 原生 18487）。 */
+        const rawDepthRatio = rgba.__bakeRawRatio;
+        const capDepth = hsjModel.textureDepthCap(brush, rawDepthRatio);
+        if (capDepth !== null && capDepth < bakeDepth) {
+          rgba = new Uint8Array(tipForHardness);
+          bakeTextureIntoRGBA(rgba, w, h, bakeOpts, capDepth, grainTone, bakeFloor);
+          brush._bakeDepthCap = { rawRatio: rawDepthRatio, sourceDepth: bakeDepth, depth: capDepth };
+          /* 只把截断后的深度交给**本次输出**（f123 / bcPG chunk），绝不写回 brush.textureDepth ——
+             同一个 brush 对象会被多次转换（关纹理、开纹理、打包），写回会让后一次调用读到被改过的源值
+             （`bru_periodic_grain_test` 第 61 行就是这么被打红的）。 */
+          texDepthEff = capDepth;
+          if (rgba.__bakeDampScale !== undefined && rgba.__bakeDampScale !== 1) {
+            brush._bakeDamped = { rawRatio: rawDepthRatio, damp: rgba.__bakeDampScale, ratio: rgba.__bakeAlphaRatio };
+          } else {
+            delete brush._bakeDamped;
+          }
         }
       }
     }
@@ -2672,14 +2755,15 @@
     // 把源预粒深度映射到 UI 70%~90%（源 0 → 70%，源 1 → 90%）再取反写回。
     // 真机实测：UI 64% → hf 6.08，UI 79% → hf 7.05（同支笔刷无纹理时只有 2.69）。
     const texUiDepth = texAssetId
-      ? Math.max(0, Math.min(0.9, 0.70 + 0.25 * Math.max(0, Math.min(1, brush.textureDepth === undefined ? 0.35 : brush.textureDepth)))) : null;
-    const outTextureDepth = texAssetId ? (1 - texUiDepth) : brush.textureDepth;
+      ? Math.max(0, Math.min(0.9, 0.70 + 0.25 * Math.max(0, Math.min(1, texDepthEff === undefined ? 0.35 : texDepthEff)))) : null;
+    const outTextureDepth = texAssetId ? (1 - texUiDepth) : texDepthEff;
     // 没有纹理层（非原生 BRU、也没有内置材质 id）时不要写 f123：
     // 画世界会把它当成「有纹理深度」而套默认材质，笔迹会比原笔刷花。
     let effectiveTextureDepth = (texAssetId || brush.source === 'bru') ? outTextureDepth : undefined;
     /* 【第366轮 Phase 2】纹理深度计算与 f123=1-uiDepth 换算归口至 core/model-hsjpro.js + core/ir.js。 */
     if (texMatchId) {
-      const uiDepth = hsjModel.computeGrainUiDepth(brush, match);
+      const uiDepth = hsjModel.computeGrainUiDepth(
+        texDepthEff === brush.textureDepth ? brush : Object.assign({}, brush, { textureDepth: texDepthEff }), match);
       effectiveTextureDepth = hsjModel.depthToF123(uiDepth);
     }
     const nativeGrainJitter = brush.source === 'bru' ||
