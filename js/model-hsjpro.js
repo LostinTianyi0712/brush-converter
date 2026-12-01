@@ -259,6 +259,12 @@
       /* 只认「硬图案」：纹理深度拉满(≥0.99) 且颗粒本身对比高(std≥40) —— 网点/格子这一族。
          纸纹/织物（std≈10–20）与已经过真机标定的双笔副笔尖都不在射程内。 */
       if (Number(brush.textureDepth) < 0.99 || !match.plain) return v;
+      /* 【第441轮（作者：Lead）】再加一条边界：**只对正片叠底（`grainBlendMode === 1`）**下压。
+         第440/441 轮真机 A/B 实证：`grainBlend=1` 的族（布鲁 4 支、缪斯锡）f35 一压就变深
+         （Δgray −11～−15）；而 `grainBlend=7` 的网点族不但 f35 无效（Δgray +1.4/+4.1），
+         连「同时压 f33」都是反向的（f33 80→0 使 meanGray +15.1、std −24.7）。
+         这两族在规则里混着走，等于给网点 20 行改了个不生效的旋钮。 */
+      if (Number(brush.grainBlendMode) !== 1) return v;
       if (m.grainStd(match.plain) < m.GRAIN_TONE_DARK_MIN_STD) return v;
       const mean = m.textureMeanOfPlain(match.plain);
       if (mean === null) return v;
