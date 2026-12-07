@@ -327,12 +327,60 @@
     return result;
   }
 
+  /* 【第473轮】提取 brush_*.info 的 0xD0 资源块内嵌高清 PNG（shape / gray_shape / grain）。
+     华为天生会画原生导出的 .gobrush 外层 shape_*.png / grain_*.png 常仅为 10x10 占位图，
+     真正的高清笔尖（512²/800²，8-bit 黑底白图灰度）与纸纹（800²/1024²）嵌在 0xD0 记录的 tag 0x15 中。 */
+  function extractResourcePngs(info) {
+    const block = recordWalkPayload(info, 0xd0);
+    const out = { shape: null, grayShape: null, grain: null };
+    if (!block) return out;
+    let p = 0;
+    while (p + 6 <= block.length) {
+      const tag = block[p], flag = block[p + 1], len = le32(block, p + 2), end = p + 6 + len;
+      if (end > block.length || flag !== 0xd0) break;
+      if (tag === 0x10) {
+        let q = p + 6, name = '', data = null;
+        while (q + 6 <= end) {
+          const t2 = block[q], f2 = block[q + 1], l2 = le32(block, q + 2), e2 = q + 6 + l2;
+          if (e2 > end || f2 !== 0xd0) break;
+          if (t2 === 0x11) name = textAt(block, q + 6, e2).replace(/\u0000+$/, '');
+          else if (t2 === 0x15 && l2 >= 8) data = block.subarray(q + 6, e2);
+          q = e2;
+        }
+        if (data && png.isPng(data)) {
+          if (/^shape_.*\.png$/i.test(name)) out.shape = data;
+          else if (/^gray_shape_.*\.png$/i.test(name)) out.grayShape = data;
+          else if (/^grain_.*\.png$/i.test(name)) out.grain = data;
+        }
+      }
+      p = end;
+    }
+    return out;
+  }
+
   function decodePng(bytes, mask) {
     try {
       if (!png.isPng(bytes)) return null;
       const img = png.decode(bytes);
       if (!img.width || !img.height) return null;
-      return { w: img.width, h: img.height, rgba: mask === false ? img.rgba : png.toMaskRgba(img.rgba) };
+      if (mask === false) return { w: img.width, h: img.height, rgba: img.rgba };
+      if (mask === 'lum') {
+        const rgba = img.rgba;
+        let hasClearBg = false;
+        for (let i = 3; i < rgba.length; i += 4) {
+          if (rgba[i] < 16) { hasClearBg = true; break; }
+        }
+        if (hasClearBg) return { w: img.width, h: img.height, rgba: png.toMaskRgba(rgba) };
+        const out = new Uint8Array(rgba.length);
+        for (let i = 0; i < rgba.length; i += 4) {
+          const lum = Math.max(rgba[i], rgba[i + 1], rgba[i + 2]);
+          const a = rgba[i + 3];
+          out[i] = 255; out[i + 1] = 255; out[i + 2] = 255;
+          out[i + 3] = a === 255 ? lum : Math.round(lum * a / 255);
+        }
+        return { w: img.width, h: img.height, rgba: out };
+      }
+      return { w: img.width, h: img.height, rgba: png.toMaskRgba(img.rgba) };
     } catch (e) {
       return null;
     }
@@ -367,6 +415,18 @@
       infoFiles.filter(function (x) { return x.uuid === grainUuid; })[0] ||
       infoFiles[0] || null;
     if (picked) { infoFile = picked.data; brushUuid = picked.uuid; }
+    if (infoFile) {
+      const resPngs = extractResourcePngs(infoFile);
+      const embShapeBytes = resPngs.shape || resPngs.grayShape;
+      if (embShapeBytes) {
+        const embShape = decodePng(embShapeBytes, 'lum');
+        if (embShape && (!shape || embShape.w * embShape.h > shape.w * shape.h)) shape = embShape;
+      }
+      if (resPngs.grain) {
+        const embGrain = decodePng(resPngs.grain, false);
+        if (embGrain && (!grain || embGrain.w * embGrain.h > grain.w * grain.h)) grain = embGrain;
+      }
+    }
     let name = infoFile ? nameFromInfo(infoFile) : '';
     if (!name) name = (fileName || 'gobrush').replace(/\.[^.]+$/, '');
     const params = infoFile ? extractParams(infoFile) : { size: 0, spacing: 0 };

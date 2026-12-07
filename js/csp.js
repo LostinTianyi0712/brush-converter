@@ -230,7 +230,13 @@
         if (!(mf.FileData instanceof Uint8Array)) continue;
         let files = [];
         try { files = readTar(mf.FileData); } catch (e) { continue; }
-        const entry = {tip:null, mask:null, approximate:false};
+        const entry = {tip:null, mask:null, approximate:false, role:'unknown'};
+        const xmlFile = files.filter(function(f){return /layerData\.xml$/i.test(f.name);})[0];
+        if (xmlFile) {
+          const xmlText = util.utf8Decode(xmlFile.data);
+          if (/<data>\s*BrushPattern\s*<\/data>/i.test(xmlText)) entry.role = 'pattern';
+          else if (/<data>\s*PaperTexture\s*<\/data>/i.test(xmlText)) entry.role = 'texture';
+        }
         const layer = files.filter(function(f){return /data\/material(?:_\d+)?\.layer$/i.test(f.name);})[0];
         if (layer && cspMaterial) {
           try {
@@ -289,18 +295,43 @@
       seenSig[s] = true;
       uniqueVariants.push(v);
     }
+    const legacyPatterns = legacyMaterials.filter(function (e) { return e.role === 'pattern'; });
+    const legacyTextures = legacyMaterials.filter(function (e) { return e.role === 'texture'; });
+    const legacyNonTex = legacyMaterials.filter(function (e) { return e.role !== 'texture'; });
     const variantTotal = uniqueVariants.length;
     uniqueVariants.forEach(function (v, idx) {
       const tipPath = cspMaterial.referencePath(v.BrushPatternImageArray);
       const texturePath = cspMaterial.referencePath(v.TextureImage);
-      const tipMaterial = v.BrushUsePatternImage && (materials[tipPath] || legacyMaterials[0]);
-      const textureMaterial = materials[texturePath];
+      const dualTipPath = cspMaterial.referencePath(v.DualPatternImageArray);
+      const tipMaterial = v.BrushUsePatternImage && (materials[tipPath] || legacyPatterns[0] || legacyNonTex[0] || legacyMaterials[0]);
+      const textureMaterial = materials[texturePath] || (texturePath ? legacyTextures[0] : null);
+      const dualTipMaterial = (v.UseDualBrush && v.DualUsePatternImage)
+        ? (materials[dualTipPath] || legacyPatterns[1] || (legacyPatterns[0] && legacyPatterns[0] !== tipMaterial ? legacyPatterns[0] : null))
+        : null;
       const tip = tipMaterial ? tipMaterial.tip : null;
       if (v.BrushUsePatternImage && !tip) warnings.push('CSP 文件中没有可读的笔尖素材，转换时将自动生成圆头笔尖');
       if (tipMaterial && !materials[tipPath]) warnings.push('CSP 旧素材缺少 OriginalPath，无法准确定位笔尖；暂用首个素材预览，需核对图案');
       if (tipMaterial && tipMaterial.approximate) warnings.push('CSP 笔尖取自缩略图（原始 material.layer 加密或像素布局不支持，无法还原精确笔尖）');
       if (texturePath && !(textureMaterial && textureMaterial.mask)) warnings.push('CSP 纹理素材不可读，纹理未提取');
       if (textureMaterial && textureMaterial.approximate) warnings.push('CSP 纹理取自缩略图，分辨率与原始纹理可能不同');
+      const dualFields = readDualFields(v, clamp);
+      if (dualFields.dualBrush && dualTipMaterial && dualTipMaterial.tip) {
+        dualFields.dualBrush.tip = dualTipMaterial.tip;
+        dualFields.dualTip = dualTipMaterial.tip;
+      }
+      if (dualFields.dualOn && dualFields.dualBrush) {
+        const db = dualFields.dualBrush;
+        dualFields.dualSubBrush = {
+          name: (variantTotal > 1 ? baseName + ' #' + (idx + 1) : baseName) + ' (副)',
+          tip: db.tip || null,
+          sizePx: db.diameter || 30,
+          spacingPct: db.spacing || 10,
+          opacity: db.opacity === undefined ? 1 : db.opacity,
+          hardness: db.hardness === undefined ? 1 : db.hardness,
+          roundness: db.roundness === undefined ? 100 : db.roundness,
+          angle: db.angle || 0
+        };
+      }
       const sizeRaw = typeof v.BrushSize === 'number' ? v.BrushSize : 80;
       const unit = v.BrushSizeUnit || 0;
       let sizePx = sizeRaw;
@@ -342,7 +373,7 @@
         cspVersion: version,
         // 回写原生 SUT 时用于定位这一支对应的 Variant 行（同一 SUT 的“当前/初始”副本）
         _rawSutVariantId: v.VariantID
-      }, readExtraCspFields(v, clamp), readDualFields(v, clamp)));
+      }, readExtraCspFields(v, clamp), dualFields));
     });
     return { brushes: brushes, warnings: warnings };
   }

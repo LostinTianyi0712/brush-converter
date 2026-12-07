@@ -88,9 +88,7 @@
     let spacing = num(head, ['spacing'], 0.1);
     if (spacing > 0 && spacing <= 2) spacing = spacing * 100; // always a fraction -> percent
     const spacingPct = clamp(isFinite(spacing) ? spacing : 10, 1, 1000);
-    const opacityRaw = num(stroke, ['paint-opacity'], 1);
-    const blendOpacity = num(stroke, ['blend-opacity'], 1);
-    const opacity = clamp(opacityRaw * (blendOpacity > 0 ? Math.max(0.1, blendOpacity) : 1), 0, 1);
+    const opacity = clamp(num(stroke, ['paint-opacity'], 1), 0, 1);
     const softness = clamp(num(head, ['softness'], 0), 0, 1);
     const hardness = 1 - softness;
     const angleRad = num(head, ['angle'], 0);
@@ -255,7 +253,7 @@
     ],
     'head-properties': ['angle', 'flow', 'softness', 'spacing'],
     'jitter-properties': ['angle', 'scatter', 'size'],
-    'stroke-properties': ['blend-opacity', 'paint-opacity', 'paint-size', 'wet-edges']
+    'stroke-properties': ['paint-opacity', 'paint-size', 'wet-edges']
   };
 
   function sortedJson(v) {
@@ -326,15 +324,7 @@
     if (!(src && src['stroke-properties'] && isFinite(Number(src['stroke-properties']['size-maximum'])))) {
       props['stroke-properties']['size-maximum'] = 1;
     }
-    /* 不透明度在 .prbr 里是 paint-opacity × blend-opacity 两级：
-       写侧过去把结果全塞进 paint-opacity 并把 blend-opacity 拉回 1，
-       两级分解方式（Hard Airbrush 0.81×0.48）就此丢失。改成反解：
-       blend-opacity 有源值就保留，paint-opacity = 目标 / 该值。 */
-    const opacityTarget = clamp(brush.opacity === undefined ? 1 : brush.opacity, 0, 1);
-    const srcBlendOpacity = src && src['stroke-properties'] ? Number(src['stroke-properties']['blend-opacity']) : NaN;
-    const blendKeep = isFinite(srcBlendOpacity) && srcBlendOpacity > 0.001 ? clamp(srcBlendOpacity, 0.1, 1) : 1;
-    props['stroke-properties']['blend-opacity'] = blendKeep;
-    props['stroke-properties']['paint-opacity'] = clamp(opacityTarget / blendKeep, 0, 1);
+    props['stroke-properties']['paint-opacity'] = clamp(brush.opacity === undefined ? 1 : brush.opacity, 0, 1);
     const spacingPctVal = (brush.spacingPct === undefined || !isFinite(brush.spacingPct)) ? 10 : brush.spacingPct;
     props['head-properties']['spacing'] = Math.max(0.001, Math.min(2, spacingPctVal / 100));
     props['head-properties']['softness'] = Math.max(0, Math.min(1, 1 - (brush.hardness === undefined ? 1 : brush.hardness)));

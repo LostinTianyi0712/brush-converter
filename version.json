@@ -1,1 +1,5 @@
-{"version":"2.8.165","date":"2026-12-07T07:24:15.226Z"}
+{
+  "version": "2.8.166",
+  "updated": "2026-12-07",
+  "notes": "修复 GoPaint 0xD0 高清笔尖/纸纹、Krita 官方包与 RGBA .gbr 笔尖、CSP .sut 素材角色与三端双笔、Infinite Painter .prbr 不透明度、BRU 黑底白图转 ABR/Krita/GBR 亮度遮罩"
+}

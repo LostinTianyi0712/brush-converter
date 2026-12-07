@@ -128,6 +128,7 @@
       density: attr(attrs, 'density'),
       randomness: attr(attrs, 'randomness'),
       type: attr(maskAttrs, 'type') || attr(attrs, 'type'),
+      brushType: attr(attrs, 'type'),
       diameter: attr(maskAttrs, 'diameter'),
       ratio: attr(maskAttrs, 'ratio'),
       hfade: attr(maskAttrs, 'hfade'),
@@ -245,7 +246,56 @@
         warnings.push('Krita纹理亮度/对比度采用原生刻度，跨格式暂不映射其调色效果');
     }
 
-    // brush tip: embedded brush resource (Krita 4/5), else preview image
+    function normalizeKritaTipRgba(w, h, rgba, toMask) {
+      let hasClearBg = false, minL = 255;
+      for (let i = 0; i < rgba.length; i += 4) {
+        if (rgba[i + 3] < 16) hasClearBg = true;
+        const l = Math.round((rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3);
+        if (l < minL) minL = l;
+      }
+      if (!hasClearBg && minL < 250) {
+        const out = new Uint8Array(rgba.length);
+        for (let i = 0; i < rgba.length; i += 4) {
+          const l = Math.round((rgba[i] + rgba[i + 1] + rgba[i + 2]) / 3);
+          const a = rgba[i + 3];
+          const cov = 255 - l;
+          out[i] = 255; out[i + 1] = 255; out[i + 2] = 255;
+          out[i + 3] = a === 255 ? cov : Math.round(cov * a / 255);
+        }
+        return { w: w, h: h, rgba: out };
+      }
+      return { w: w, h: h, rgba: toMask ? png.toMaskRgba(rgba) : rgba };
+    }
+
+    function decodeKritaTipPng(pngBytes) {
+      const img = png.decode(pngBytes);
+      return normalizeKritaTipRgba(img.width, img.height, img.rgba, true);
+    }
+
+    function isGihData(data, resName) {
+      if (!data || data.length < 16) return false;
+      if (/\.gih$/i.test(resName || '')) return true;
+      const head = util.ascii(data, 0, Math.min(256, data.length));
+      return /\bncells:/i.test(head);
+    }
+
+    function decodeBrushResource(data, resName) {
+      if (!data) return null;
+      if (gimp.isGbr(data)) {
+        const parsed = gimp.parseGbr(data, resName);
+        const t = parsed.brushes[0] && parsed.brushes[0].tip;
+        if (t) return (t.bpp === 4 && t.rgba) ? normalizeKritaTipRgba(t.w, t.h, t.rgba, false) : t;
+      } else if (gimp.parseGih && isGihData(data, resName)) {
+        const parsed = gimp.parseGih(data, resName);
+        const t = parsed.brushes[0] && parsed.brushes[0].tip;
+        if (t) return (t.bpp === 4 && t.rgba) ? normalizeKritaTipRgba(t.w, t.h, t.rgba, false) : t;
+      } else if (png.isPng(data)) {
+        return decodeKritaTipPng(data);
+      }
+      return null;
+    }
+
+    // brush tip: embedded brush resource (Krita 4/5) -> bundle resourceMap (bd.filename + requiredBrushFiles)
     let tip = null;
     const resRe = /<resource\b([^>]*)>([\s\S]*?)<\/resource>/g;
     let rm;
@@ -255,54 +305,49 @@
       const type = typeM ? typeM[1] : '';
       if (!/brush/i.test(type)) continue;
       const data = b64ToBytes(rm[2].replace(/<!\[CDATA\[|\]\]>/g, ''));
-      if (!data) continue;
-      if (gimp.isGbr(data)) {
-        try {
-          const parsed = gimp.parseGbr(data, fileName);
-          if (parsed.brushes[0] && parsed.brushes[0].tip) { tip = parsed.brushes[0].tip; break; }
-        } catch (e) { /* try next */ }
-      } else if (png.isPng(data)) {
-        try {
-          const img = png.decode(data);
-          tip = { w: img.width, h: img.height, rgba: png.toMaskRgba(img.rgba) };
-          break;
-        } catch (e) { /* try next */ }
-      }
+      try {
+        const t = decodeBrushResource(data, fileName);
+        if (t) { tip = t; break; }
+      } catch (e) { /* try next */ }
     }
     if (!tip && resourceMap) {
-      // 资源包（.bundle）：按 requiredBrushFile 从包内其它条目找笔尖
+      // 资源包（.bundle）：同时检索 brush_definition.filename 与 requiredBrushFiles
       const wanted = [];
+      if (bd && bd.filename) wanted.push(bd.filename.trim());
       const nameRe = /name="requiredBrushFiles?(?:List)?"[^>]*>\s*<!\[CDATA\[([^\]]*)\]\]/g;
       let mm;
       while ((mm = nameRe.exec(xml))) {
-        String(mm[1] || '').split(/[,;]/).forEach(function (n) { n = n.trim(); if (n) wanted.push(n); });
+        String(mm[1] || '').split(/[,;]/).forEach(function (n) { n = n.trim(); if (n && wanted.indexOf(n) < 0) wanted.push(n); });
       }
       for (const name2 of wanted) {
-        const raw = resourceMap[name2] || resourceMap[name2.replace(/^.*\//, '')];
+        const base2 = name2.replace(/^.*\//, '');
+        const raw = resourceMap[name2] || resourceMap['brushes/' + base2] || resourceMap[base2];
         if (!raw) continue;
         try {
-          if (gimp.isGbr(raw)) {
-            const parsed2 = gimp.parseGbr(raw, name2);
-            if (parsed2.brushes[0] && parsed2.brushes[0].tip) { tip = parsed2.brushes[0].tip; break; }
-          } else if (png.isPng(raw)) {
-            const img = png.decode(raw);
-            tip = { w: img.width, h: img.height, rgba: png.toMaskRgba(img.rgba) };
-            break;
-          }
+          const t = decodeBrushResource(raw, name2);
+          if (t) { tip = t; break; }
         } catch (e) { /* next */ }
       }
     }
-    if (!tip) {
+    const isAutoBrush = !!(bd && bd.brushType === 'auto_brush');
+    if (!tip && !isAutoBrush) {
       try {
         const img = png.decode(bytes);
-        tip = { w: img.width, h: img.height, rgba: png.toMaskRgba(img.rgba) };
-        warnings.push('该 KPP 未内嵌笔尖资源，使用预设缩略图作为笔尖（可能偏小）');
+        let hasTransparent = false;
+        for (let i = 3; i < img.rgba.length; i += 4) {
+          if (img.rgba[i] < 255) { hasTransparent = true; break; }
+        }
+        // 全不透明 200x200 是 Krita 预设图标缩略图而非笔尖图，避免压成实心黑方块
+        if (hasTransparent || (img.width < 128 && img.height < 128)) {
+          tip = { w: img.width, h: img.height, rgba: png.toMaskRgba(img.rgba) };
+          warnings.push('该 KPP 未内嵌笔尖资源，使用预设缩略图作为笔尖（可能偏小）');
+        }
       } catch (e) { /* no tip */ }
     }
-    if (tip && bd && /^(png|gbr)_brush$/.test(bd.type) && Number(bd.scale)>0) {
-      // Krita's predefined-brush factory doubles legacy version-1 scale.
+    if (bd && /^(png|gbr)_brush$/.test(bd.type) && Number(bd.scale)>0) {
       const legacyScale = !bd.version || Number(bd.version) === 1 ? 2 : 1;
-      sizePx=Math.max(tip.w,tip.h)*Number(bd.scale)*legacyScale;
+      const baseDim = tip ? Math.max(tip.w, tip.h) : sizePx;
+      sizePx=baseDim*Number(bd.scale)*legacyScale;
     }
     if (!bd) warnings.push('未找到 Krita 5 的 brush_definition，按旧版参数尽力解析');
     /* 【第409轮（作者：Lead）】Krita 的压力曲线在 *Sensor 里：
@@ -1108,12 +1153,15 @@
       const base = brush.name || 'brush';
       const resourceId = util.md5(util.utf8Encode(util.brushFingerprint(brush))).slice(0, 20);
       const asciiBase = 'bc_mask3_' + resourceId + '_' + (++bundleIndex);
-      // 还原优先：源是 .kpp 时直接复用它的预设 XML（只替换笔尖文件名）
-      if (opts.fidelity !== false && !opts.forceRebuild && brush._rawXml && brush.tip) {
-        const tipName = asciiBase + '_tip.png';
-        const tipBytes = pngTipPng(prepareTipMask(grayTip(brush.tip)));
-        files.push({ name: 'brushes/' + tipName, data: tipBytes });
-        manifest.push({ path: 'brushes/' + tipName, type: 'brushes', md5: util.md5(tipBytes) });
+      // 还原优先：源是 .kpp 时直接复用它的预设 XML（有图片笔尖时才写新资源并替换文件名）
+      if (opts.fidelity !== false && !opts.forceRebuild && brush._rawXml) {
+        let tipName = null;
+        if (brush.tip) {
+          tipName = asciiBase + '_tip.png';
+          const tipBytes = pngTipPng(prepareTipMask(grayTip(brush.tip)));
+          files.push({ name: 'brushes/' + tipName, data: tipBytes });
+          manifest.push({ path: 'brushes/' + tipName, type: 'brushes', md5: util.md5(tipBytes) });
+        }
         let xml = brush._rawXml;
         if (brush.eraser !== undefined) xml = setParam(xml, 'EraserMode', brush.eraser ? 'true' : 'false');
         if (opts.noTextureBake === true) xml = setParam(xml, 'Texture/Pattern/Enabled', 'false');
@@ -1142,7 +1190,7 @@
               tag=tag.replace(/(\bspacing=")[^"]*(")/g,function(_,a,c){return a+(opts.spacingOverride/100).toFixed(4)+c;});
               tag=tag.replace(/\buseAutoSpacing="[^"]*"/g,'useAutoSpacing="0"');
             }
-            tag=tag.replace(/\bfilename="[^"]*"/g,function(){return 'filename="'+tipName+'"';});
+            if (tipName) tag=tag.replace(/\bfilename="[^"]*"/g,function(){return 'filename="'+tipName+'"';});
             return tag;
           });
           xml=setParam(xml,'brush_definition',patched);
@@ -1157,7 +1205,7 @@
           const m = /requiredBrushFile">\s*<!\[CDATA\[([^\]]*)\]\]/.exec(xml) || /requiredBrushFile">([^<]*)</.exec(xml);
           return m ? m[1].trim() : '';
         })();
-        if (oldName) xml = xml.split(oldName).join(tipName);
+        if (oldName && tipName) xml = xml.split(oldName).join(tipName);
         const kppNameRaw = asciiBase + '.kpp';
         const kppBytesRaw = png.injectText(presetPreviewPng(brush.tip), { version: '2.2', preset: asciiEntities(xml) });
         files.push({ name: 'paintoppresets/' + kppNameRaw, data: kppBytesRaw });

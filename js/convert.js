@@ -828,10 +828,41 @@
     return parseFile(name, bytes, opts);
   }
 
-  function tipToRGBA(brush) {
+  function resolveOpaqueBruRgba(w, h, rgba) {
+    const n = w * h;
+    let minA = 255, maxL = 0, borderL = 0, borderN = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const a = rgba[o + 3];
+        if (a < minA) minA = a;
+        if (minA < 250) return rgba;
+        const l = (rgba[o] + rgba[o + 1] + rgba[o + 2]) / 3;
+        if (l > maxL) maxL = l;
+        if (x === 0 || y === 0 || x === w - 1 || y === h - 1) { borderL += l; borderN++; }
+      }
+    }
+    if (borderN && borderL / borderN < 24 && maxL > 32) {
+      const out = new Uint8Array(n * 4);
+      for (let i = 0; i < n; i++) {
+        const o = i * 4;
+        out[o] = 255; out[o + 1] = 255; out[o + 2] = 255;
+        out[o + 3] = Math.round((rgba[o] + rgba[o + 1] + rgba[o + 2]) / 3);
+      }
+      return out;
+    }
+    return rgba;
+  }
+
+  function tipToRGBA(brush, opts) {
     const tip = brush.tip;
     if (!tip) return null;
-    if (tip.rgba) return { w: tip.w, h: tip.h, rgba: tip.rgba };
+    if (tip.rgba) {
+      const rgba = (opts && opts.resolveOpaqueBru && brush.source === 'bru')
+        ? resolveOpaqueBruRgba(tip.w, tip.h, tip.rgba)
+        : tip.rgba;
+      return { w: tip.w, h: tip.h, rgba };
+    }
     if (tip.data) {
       const w = tip.w, h = tip.h, data = tip.data;
       const bpp = tip.bpp || 1;
@@ -3680,7 +3711,7 @@ function makeBruPack(brushList, opts) {
       ['szVr','opVr','angleDynamics','roundnessDynamics','ttlVr','scatterDynamics','countDynamics','prVr'].forEach(p=>paths.add(p+'.fStp'));
     if(dualChanged || dualTipChanged){['useDualBrush','Brsh.Dmtr','Brsh.Angl','Brsh.Rndn','Brsh.Spcn','Brsh.sampledData','Brsh.flipX','Brsh.flipY','useScatter','Cnt ','bothAxes','scatterDynamics.jitter','countDynamics.jitter'].forEach(p=>paths.add('dualBrush.'+p));}
     if(brush.dualBlendMode!==before.dualBlendMode)paths.add('dualBrush.BlnM');
-    let tipImg = tipToRGBA(brush);
+    let tipImg = tipToRGBA(brush, { resolveOpaqueBru: true });
     if (!tipImg) tipImg = synthTip(brush, 256, opts);
     const synthesizeDual = brush.dualOn && brush.dualTip && (!keepRaw || !brush._rawDualObjc || dualTipChanged);
     const maxTip = Math.max(64, Math.min(2048, opts.maxTipSize || 2048));
@@ -4122,7 +4153,7 @@ function makeBruPack(brushList, opts) {
       p.UseDualBrush = 1;
       p.DualSizeUnit = 0;
       p.DualSize = clamp(Math.round(subPx || Math.max(1, mainPx * 0.5)), 1, 4000);
-      p.DualFlow = Math.round(clamp(num(sub.opacity, num(info.opacity, num(info.flowPct, num(info.flow, 1)))), 0, 1) * 100);
+      p.DualFlow = Math.round(clamp(num(info.opacity, num(sub.opacity, num(info.flowPct, num(info.flow, 1)))), 0, 1) * 100);
       p.DualHardness = Math.round(clamp(num(info.hardness, num(sub.hardness, 1)), 0, 1) * 100);
       p.DualInterval = clamp(Math.round(num(info.spacing, num(brush.spacingPct, 10)) * 10) / 10, 1, 1000);
       p.DualAutoIntervalType = 0; // 与主笔一致：手动间距，否则 CSP 忽略 DualInterval
@@ -4262,7 +4293,7 @@ function makeBruPack(brushList, opts) {
             patchFails.push((rawBrush && rawBrush.name || '未命名') + '：' + e.message);
           }
         }
-        let tip = tipToRGBA(brush);
+        let tip = tipToRGBA(brush, { resolveOpaqueBru: true });
         // 固定翻转烘进笔尖素材（CSP 侧没有翻转开关，素材像素就是唯一载体）
         if (tip && hasFlip) {
           const flipped = withFixedTipFlips({ tip: { w: tip.w, h: tip.h, rgba: tip.rgba }, flipX: !!brush.flipX, flipY: !!brush.flipY });
@@ -5065,7 +5096,7 @@ function makeBruPack(brushList, opts) {
   /* 把双笔刷的第二支笔尖按 alpha 合成进主笔尖（近似，非 PS 的双笔尖混合算法） */
   function bakedTipFor(brush, opts) {
     opts = opts || {};
-    let tip = tipToRGBA(brush) || synthTip(brush, 256, opts);
+    let tip = tipToRGBA(brush, { resolveOpaqueBru: true }) || synthTip(brush, 256, opts);
     if (opts.dualBake !== false && brush.dualOn && brush.dualTip && (brush.dualTip.rgba || brush.dualTip.data) && opts.noDualBake !== true) {
       tip = bakeDualTip(tip, brush, !!opts.bakeDualBlendLegacy);
     }
@@ -5250,7 +5281,7 @@ function makeBruPack(brushList, opts) {
   function withTipRGBA(brush, opts, flags) {
     opts = opts || {};
     flags = flags || {};
-    let tip = tipToRGBA(brush) || synthTip(flags.transform || flags.nativeGeometry
+    let tip = tipToRGBA(brush, { resolveOpaqueBru: true }) || synthTip(flags.transform || flags.nativeGeometry
       ? Object.assign({}, brush, { angle: 0, roundness: 100 }) : brush, 256, opts);
     // 目标格式没有"双笔刷"时：把第二支笔尖按 alpha 混合进主笔尖，保留大致外观
     if (flags.dual !== false && opts.dualBake !== false && brush.dualOn && brush.dualTip && (brush.dualTip.rgba || brush.dualTip.data)) {
@@ -5291,7 +5322,7 @@ function makeBruPack(brushList, opts) {
   // (double mirror == no mirror). Krita path already cleared them explicitly.
   function withFixedTipFlips(brush) {
     if ((!brush.flipX && !brush.flipY) || !brush.tip) return brush;
-    const tip = bakeTipTransform(tipToRGBA(brush), { flipX: brush.flipX, flipY: brush.flipY });
+    const tip = bakeTipTransform(tipToRGBA(brush, { resolveOpaqueBru: true }), { flipX: brush.flipX, flipY: brush.flipY });
     return Object.assign({}, brush, { tip, flipX: false, flipY: false });
   }
 
@@ -5620,7 +5651,7 @@ Write-Host 'restart MediBang Paint Pro'
       // Sampled Krita tips have a native angle but no common roundness/flip
       // mapping. Bake only the latter and retain original XML on its raw path.
       if (b.tip && !(b._rawXml && (!opts || (opts.fidelity !== false && !opts.forceRebuild)))) {
-        b.tip = bakeTipTransform(tipToRGBA(b), Object.assign({}, b, { angle: 0 }));
+        b.tip = bakeTipTransform(tipToRGBA(b, { resolveOpaqueBru: true }), Object.assign({}, b, { angle: 0 }));
         b.roundness = 100; b.flipX = false; b.flipY = false;
       }
       return b;
