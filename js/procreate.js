@@ -3,6 +3,7 @@
   'use strict';
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
   const util = isNode ? require('./util.js') : root.BC.util;
+  const ir = isNode ? require('./ir.js') : root.BC.ir;
   const zip = isNode ? require('./zip.js') : root.BC.zip;
   const png = isNode ? require('./png.js') : root.BC.png;
   const jpeg = isNode ? require('./jpeg.js') : root.BC.jpeg;
@@ -136,8 +137,39 @@
     MIN_UNCLAMPED_MAX_SIZE: 0.25,     // Procreate 5.4.15 小于此 maxSize 会触发内部下限钳位（64px）
     SPARSE_TIP_MIN_SPACING_PCT: 20,   // 仅对间距 ≥20% 的链条/花边/印章笔尖做有效包围盒折算
     SPARSE_TIP_MAX_SPAN_RATIO: 0.72,  // 非透明内容沿笔迹方向占比 <72% 才视为含大片透明留白
-    ALPHA_BBOX_THRESHOLD: 16          // 判定有效笔尖像素的 alpha 下限
+    ALPHA_BBOX_THRESHOLD: 16,         // 判定有效笔尖像素的 alpha 下限
+    SHADED_TIP_MIN_LUM_STD: 15,       // RGBA 立体灰度笔尖（如珍珠/金属配件）有效像素 RGB 亮度标准差下限
+    SHADED_TIP_MIN_OPAQUE_RATIO: 0.55,// 有效像素中 alpha >= 240 占比下限（说明明暗靠 RGB 而非 alpha 承载）
+    SHADED_TIP_MIN_PIXELS: 32         // 有效采样像素数下限
   });
+
+  /* 识别「靠 RGB 明暗承载立体光影、alpha 仅作外轮廓」的画世界 RGBA 笔尖（如珍珠/钻石/金属配件，
+     f42=false 但 RGB 亮度标准差显著）。Procreate Shape.png 只有单通道灰度，直接取 alpha 会把
+     所有高光与立体切面抹平为实心剪影；用 (255 - lum) * alpha 编码后，白底深色画笔可保留立体明暗。 */
+  function isShadedRgbaBruTip(tip) {
+    if (!tip || !(tip.w > 0) || !(tip.h > 0) || !tip.rgba) return false;
+    const rgba = tip.rgba;
+    const nPix = tip.w * tip.h;
+    const stride = nPix >= 65536 ? 4 : 1;
+    const thr = PROCREATE_CALIB.ALPHA_BBOX_THRESHOLD;
+    let vis = 0, opaque = 0, lSum = 0, lSq = 0;
+    for (let i = 0; i < nPix; i += stride) {
+      const o = i * 4;
+      const a = rgba[o + 3];
+      if (a > thr) {
+        vis++;
+        if (a >= 240) opaque++;
+        const l = (rgba[o] + rgba[o + 1] + rgba[o + 2]) / 3;
+        lSum += l;
+        lSq += l * l;
+      }
+    }
+    if (vis < PROCREATE_CALIB.SHADED_TIP_MIN_PIXELS) return false;
+    if (opaque / vis < PROCREATE_CALIB.SHADED_TIP_MIN_OPAQUE_RATIO) return false;
+    const mean = lSum / vis;
+    const std = Math.sqrt(Math.max(0, lSq / vis - mean * mean));
+    return std >= PROCREATE_CALIB.SHADED_TIP_MIN_LUM_STD;
+  }
 
   /* 计算笔尖图沿笔迹方向的有效内容包围盒占比（0..1）。
      画世界Pro 的链条/花边等装饰笔刷常在 1024² 画布中央只占 25%–35% 宽（四周大片透明留白），
@@ -183,13 +215,26 @@
     return base * ratio;
   }
 
+  /* 画世界 BRU 源若开启大小压感但 minSizeRatio >= 0.999（最小尺寸=100%），压力对尺寸无实际缩小作用；
+     若直接写 Procreate minSize = maxSize，既会锁死尺寸滑块，又会使 roundnessArchiveParam 的
+     [minSize, maxSize] 插值跨度坍缩为 0，把扁笔刷（如 24% 亮片、53% 铁锈铺）强行变成 100% 正圆。
+     改为写出 minSize=0 + dynamicsPressureSize=0（物理上同样恒为 sizePx 且滑块与圆度完全正常），
+     并在 brushConvBruExtra 记 fullMinSizeNoop 保证 BRU↔brushset 往返无损。 */
+  function bruFullMinSizeNoop(brush) {
+    if (!brush || brush.source !== 'bru' || brush._carriedProcreateGrain) return false;
+    const pressure = brush.pressureSize === undefined ? brush.pressure : brush.pressureSize;
+    if (!pressure) return false;
+    const ratio = brush.minSizeRatio === undefined ? 0.05 : brush.minSizeRatio;
+    return Number.isFinite(ratio) && ratio >= 0.999;
+  }
+
   function sizeArchiveParams(brush) {
     const effSpacingPct = bruToProcreateSpacingPct(brush);
     const spacing = Math.max(0, Math.min(10, effSpacingPct / (100 * PROCREATE_SPACING_SCALE)));
     const limit = 1 + 15 * Math.min(1, spacing / 0.02);
     const size = typeof brush.sizePx === 'number' && isFinite(brush.sizePx) && brush.sizePx > 0 ? brush.sizePx : 100;
     const targetHigh = Math.min(limit, Math.max(0.2, size) / 256);
-    const pressure = brush.pressureSize === undefined ? brush.pressure : brush.pressureSize;
+    const pressure = (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) && !bruFullMinSizeNoop(brush);
     const ratio = Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.05 : brush.minSizeRatio));
     const minMax = PROCREATE_CALIB.MIN_UNCLAMPED_MAX_SIZE;
     // 保持 maxSize >= minMax 并按 nativeSizeDiameter 公式反解 paintSize，避免小笔径被 Procreate 下限钳位。
@@ -722,6 +767,11 @@
       if (Number.isFinite(ex.spacingPct) && Number.isFinite(ex.procreatePlotSpacing) &&
           Math.abs(nv('plotSpacing', 0) - ex.procreatePlotSpacing) <= 1e-4) {
         brush.spacingPct = ex.spacingPct;
+      }
+      if (ex.fullMinSizeNoop === true && nv('minSize', 0) <= 1e-4 && nv('dynamicsPressureSize', 0) <= 1e-4) {
+        brush.pressureSize = true;
+        brush.pressure = true;
+        brush.minSizeRatio = Number.isFinite(ex.nativeMinSizeRatio) ? ex.nativeMinSizeRatio : 1;
       }
       if (Number.isFinite(ex.hardness)) brush.hardness = ex.hardness;
       if (Number.isFinite(ex.maxSizePx)) brush.maxSizePx = ex.maxSizePx;
@@ -1376,13 +1426,8 @@
     return Object.keys(out).length ? out : null;
   }
 
-  // Procreate SilicaBlendMode codes, including the Photoshop aliases accepted by the writer.
-  const dualBlendCodes = Object.freeze({ nrml: 0, normal: 0, mltp: 1, multiply: 1, scrn: 2, screen: 2,
-    add: 3, lineardodge: 3, lddg: 3, lghn: 4, lighten: 4, excl: 5, xclu: 5, exclusion: 5,
-    dfrn: 6, diff: 6, difference: 6, sub: 7, sbtr: 7, subtract: 7, linearburn: 8, lbrn: 8,
-    cddg: 9, cldg: 9, colordodge: 9, cbrn: 10, colorburn: 10, ovrl: 11, overlay: 11,
-    hrdl: 12, hardlight: 12, sftl: 17, softlight: 17, drkn: 19, darken: 19,
-    hmix: 25, hardmix: 25, div: 26, divide: 26 });
+  // Procreate SilicaBlendMode codes, sourced from core/ir.js single source of truth.
+  const dualBlendCodes = ir.DUAL_BLEND.PROCREATE_CODES;
   function archiveParams(brush, opts) {
     const D = defaultsApi.defaults();
     const sizeParams = sizeArchiveParams(brush);
@@ -1491,7 +1536,7 @@
       shapeInverted: false,
       shapeOrientation: 1,
       previewSize: 0.08,
-      dynamicsPressureSize: (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) ? 1 : 0,
+      dynamicsPressureSize: ((brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) && !bruFullMinSizeNoop(brush)) ? 1 : 0,
       dynamicsPressureOpacity: brush.pressureOpacity ? 1 : 0,
       dynamicsJitterSize: Math.max(0, Math.min(1, (brush.sizeJitterPct || 0) / 100)),
       dynamicsJitterOpacity: Math.max(0, Math.min(1, (brush.opacityJitterPct || 0) / 100)),
@@ -1553,8 +1598,7 @@
       blendMode: (typeof brush.blendMode === 'number' && isFinite(brush.blendMode) && brush.blendMode >= 0 && brush.blendMode <= 30) ? Math.round(brush.blendMode) : 0,
       dualBlendMode: (function () {
         if (typeof brush.dualBlendMode === 'number' && isFinite(brush.dualBlendMode) && brush.dualBlendMode >= 0 && brush.dualBlendMode <= 30) return Math.round(brush.dualBlendMode);
-        const nm = String(brush.dualBlendMode || (brush.dualBrush && brush.dualBrush.blend) || '').toLowerCase().replace(/[^a-z]/g, '');
-        return dualBlendCodes[nm] || 0;
+        return ir.DUAL_BLEND.toProcreateCode(brush.dualBlendMode || (brush.dualBrush && brush.dualBrush.blend) || '');
       })(),
       importedFromABR: brush.source === 'abr',
       name: brush.name || 'brush'
@@ -1684,6 +1728,7 @@
         procOmissions: brush._bruProceduralOmissions,
         nativeSmallWidth: brush._bruNativeSmallWidth,
         nativeMinSizeRatio: brush.minSizeRatio,
+        fullMinSizeNoop: bruFullMinSizeNoop(brush) ? true : undefined,
         sizeInfluence: brush.bruPressureSizeInfluence, flowInfluence: brush.bruPressureFlowInfluence,
         flowJitter: brush.flowJitterPct, fadeInOut: !!brush.bruFadeInOut,
         color: brush.bruColor, rgbOpacity: brush.bruShapeRgbOpacity,
@@ -2079,6 +2124,13 @@
         if (lum.rgba[i] > 0) { hasInk = true; break; }
       }
       if (hasInk) mask = lum;
+    } else if (brush.source === 'bru' && !brush._carriedProcreateGrain && isShadedRgbaBruTip(tip)) {
+      const shaded = luminanceToTip({ width: tip.w, height: tip.h, rgba: tip.rgba }, true);
+      let hasInk = false;
+      for (let i = 3; i < shaded.rgba.length; i += 4) {
+        if (shaded.rgba[i] > 0) { hasInk = true; break; }
+      }
+      if (hasInk) mask = shaded;
     }
     const omitCarriedShape = !!(brush._carriedProcreateGrain && brush._carriedProcreateGrain.noShape);
     const shape = shapePng(mask, opts.maxTipSize || 2048);
@@ -2174,7 +2226,7 @@
 
   const api = { isProcreate, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
     unchanged, isValidNativeArchive, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, dualBlendCodes,
-    orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, PROCREATE_CALIB };
+    orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, isShadedRgbaBruTip, PROCREATE_CALIB };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { procreate: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

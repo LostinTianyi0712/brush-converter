@@ -3,6 +3,7 @@
   'use strict';
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
   const util = isNode ? require('./util.js') : root.BC.util;
+  const ir = isNode ? require('./ir.js') : root.BC.ir;
   const png = isNode ? require('./png.js') : root.BC.png;
   function decodeBrushImage(bytes) {
     const jpeg = isNode ? require('./jpeg.js') : root.BC.jpeg;
@@ -13,34 +14,15 @@
 
   // Android 3.4.5 dual-brush menu order. Native exports establish f122:
   // normal omits it (0); changing only to Hard Mix adds d0 07 08 (122 = 8).
-  const DUAL_BLEND_NAMES = ['normal', 'multiply', 'darken', 'colorBurn', 'linearBurn',
-    'lighten', 'colorDodge', 'overlay', 'hardMix', 'difference', 'subtract', 'divide', 'linearHeight'];
-  // 【第352轮】Procreate SilicaBlendMode 枚举（经真机双端实绘核实：6=Difference 空心、11=Overlay 叠加、19=Darken、1=Multiply）
-  const PRO_DUAL_BLEND_NAMES = [
-    'normal', 'multiply', 'screen', 'add', 'lighten', 'exclusion',
-    'difference', 'subtract', 'linearBurn', 'colorDodge', 'colorBurn', 'overlay',
-    'hardLight', 'color', 'luminosity', 'hue', 'saturation', 'softLight',
-    'darken', 'darken', 'lighten', 'colorDodge', 'overlay', 'overlay',
-    'overlay', 'hardMix', 'divide', 'normal', 'normal'
-  ];
+  const DUAL_BLEND_NAMES = ir.DUAL_BLEND.BRU_NAMES;
+  const PRO_DUAL_BLEND_NAMES = ir.DUAL_BLEND.PROCREATE_NAMES;
   function dualBlendName(value) {
     return DUAL_BLEND_NAMES[value];
   }
   function dualBlendValue(value, fallback) {
-    if (typeof value === 'number') value = PRO_DUAL_BLEND_NAMES[value];
-    const aliases = { nrml: 'normal', mltp: 'multiply', drkn: 'darken', cbrn: 'colorburn', lbrn: 'linearburn',
-      lghn: 'lighten', cddg: 'colordodge', cldg: 'colordodge', ovrl: 'overlay', hmix: 'hardmix',
-      dfrn: 'difference', diff: 'difference', sub: 'subtract', sbtr: 'subtract', div: 'divide', lhgt: 'linearheight', hght: 'linearheight' };
-    let key = String(value === undefined ? '' : value).toLowerCase().replace(/[^a-z]/g, '');
-    key = aliases[key] || key;
-    const index = DUAL_BLEND_NAMES.findIndex(function (name) { return name.toLowerCase() === key; });
-    return index >= 0 ? index : (typeof fallback === 'number' ? fallback : 0);
+    return ir.DUAL_BLEND.toBruCode(value, fallback);
   }
-  /* 【第385轮（作者：Lead）】Procreate 副笔混合码里，画世界的 13 个混合模式**没有对应项**的 9 个：
-     2 screen / 3 add / 5 exclusion / 12 hardLight / 13 color / 14 luminosity / 15 hue / 16 saturation / 17 softLight。
-     这些码经 dualBlendValue() 会静默落到 0（normal）——写出的值保持既有行为不变，但必须**能被告知**，
-     不能悄悄降级。这里只回答「这个名字有没有画世界对应」，不做近似映射：近似值没有实画依据，猜着写会骗用户。 */
-  const PRO_DUAL_BLEND_UNMAPPED = [2, 3, 5, 12, 13, 14, 15, 16, 17];
+  const PRO_DUAL_BLEND_UNMAPPED = ir.DUAL_BLEND.PROCREATE_UNMAPPED_BRU;
   function dualBlendUnmappedName(code) {
     const n = Number(code);
     if (!Number.isInteger(n) || n < 0 || n >= PRO_DUAL_BLEND_NAMES.length) return null;

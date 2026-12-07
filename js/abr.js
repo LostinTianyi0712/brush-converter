@@ -4,6 +4,7 @@
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
   function req(p) { return require(p); }
   const util = isNode ? req('./util.js') : root.BC.util;
+  const ir = isNode ? req('./ir.js') : root.BC.ir;
   const desc = isNode ? req('./descriptor.js') : root.BC.descriptor;
   const patternTpl = isNode ? req('./abrPatternTemplate.js') : (root.BC.abrPatternTemplate || null);
 
@@ -869,10 +870,7 @@
 
   function buildDualObjc(o) {
     o = o || {};
-    const blendMap = { normal: 'Nrml', darken: 'Drkn', multiply: 'Mltp', colorburn: 'CBrn', linearburn: 'lBrn', lighten: 'Lghn', screen: 'Scrn', colordodge: 'Cldg', lineardodge: 'Lddg', hardmix: 'hMix', overlay: 'Ovrl', softlight: 'SftL', hardlight: 'HrdL', difference: 'Diff', exclusion: 'Xclu', subtract: 'Sbtr', divide: 'div ', linearheight: 'hMix' };
-    const aliases = { nrml: 'normal', mltp: 'multiply', drkn: 'darken', cbrn: 'colorburn', lbrn: 'linearburn', lghn: 'lighten', scrn: 'screen', cldg: 'colordodge', cddg: 'colordodge', add: 'lineardodge', lddg: 'lineardodge', hmix: 'hardmix', lhgt: 'linearheight', ovrl: 'overlay', sftl: 'softlight', hrdl: 'hardlight', diff: 'difference', dfrn: 'difference', xclu: 'exclusion', excl: 'exclusion', sub: 'subtract', sbtr: 'subtract', div: 'divide' };
-    const mode = String(o.blend || 'hardMix').toLowerCase().replace(/[^a-z]/g, '');
-    const blend = blendMap[aliases[mode] || mode] || 'hMix';
+    const blend = ir.DUAL_BLEND.toAbrEnum(o.blend, 'hMix');
     const brsh = _descObjc('', 'sampledBrush', [
       _descItem('Dmtr', 'UntF', _descUntF('#Pxl', Math.max(1, Math.round(o.diameter || 100)))),
       _descItem('Angl', 'UntF', _descUntF('#Ang', o.angle || 0)),

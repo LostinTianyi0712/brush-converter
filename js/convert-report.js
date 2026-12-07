@@ -1,0 +1,847 @@
+/* BrushConv conversion reports, install scripts, compare HTML, and tip hints (browser + node)
+ * Extracted from core/convert.js (Round 469) to keep convert.js focused on conversion pipeline.
+ */
+(function (root) {
+  "use strict";
+
+  function create(deps) {
+    const {
+      util, png, hsjModel, zip, abr, tpl, procreate, bru, mypaint, krita, medibang, gobrush, sai2,
+      pressureSizeOn, abrTaperFade, rawBrushUnchanged, rawSutGroup, withExportSettings,
+      builtinTipKey, synthTip, BRU_AUTO_SPACING_PCT, BRU_MIN_SPACING_PCT,
+      bruIndependentTexture, textureGray, usesBruDabTexture, dualBlendCode
+    } = deps;
+
+    /* ---------- 一键安装脚本（放进输出 ZIP，用户双击即可装进目标软件） ---------- */
+    function makeInstallScripts(target) {
+      const NL = String.fromCharCode(13, 10);
+      const files = [];
+      const mk = (name, text) => files.push({ name: name, data: util.utf8Encode(text) });
+      if (target === 'abr') {
+        mk('安装到Photoshop.ps1', [
+          '$ErrorActionPreference = "SilentlyContinue"',
+          '# 自动把 .abr 放进 Brushes、把 .pat 放进 Patterns（PS 启动时自动加载，无需手动导入）',
+          '$roots = @()',
+          '$roots += Join-Path $env:APPDATA "Adobe"',
+          '$roots += "C:\Program Files\Adobe"',
+          '$roots += "D:\Program Files\Adobe"',
+          '$roots += "H:\ps"',
+          'foreach ($root in $roots) {',
+          '  if (-not (Test-Path $root)) { continue }',
+          '  $psDirs = Get-ChildItem $root -Directory -Recurse -Depth 2 -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "Adobe Photoshop*" }',
+          '  foreach ($ps in $psDirs) {',
+          '    $br = Join-Path $ps.FullName "Presets\Brushes"',
+          '    $pt = Join-Path $ps.FullName "Presets\Patterns"',
+          '    if (Test-Path $br) { Get-ChildItem $PSScriptRoot -Filter *.abr -File | Copy-Item -Destination $br -Force; Write-Host ("画笔 -> " + $br) }',
+          '    if (Test-Path $pt) { Get-ChildItem $PSScriptRoot -Filter *.pat -File | Copy-Item -Destination $pt -Force; Write-Host ("图案 -> " + $pt) }',
+          '  }',
+          '}',
+          'Write-Host "完成。请重启 Photoshop，画笔在「画笔」面板，纹理图案在「图案」面板。"',
+          'Write-Host "（若提示找不到目录，请手动把 .abr 拖进 Brushes、.pat 拖进 Patterns）"'
+        ].join(NL));
+        mk('安装到Photoshop.bat', ['@echo off', 'chcp 65001 >nul', 'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0安装到Photoshop.ps1"', 'pause', ''].join(NL));
+        mk('安装说明.txt', [
+          'Photoshop 安装说明（一键）',
+          '1）运行「安装到Photoshop.bat」：自动把 .abr 放入 Brushes、.pat 放入 Patterns',
+          '2）重启 Photoshop：画笔面板能看到笔刷，图案面板能看到纹理图案',
+          '3）画笔设置 → 纹理里选中该图案，深度/缩放可调',
+          '',
+          '手动方式：',
+          '· 画笔：画笔面板 ☰ → 载入画笔 → 选 .abr',
+          '· 图案：图案面板 ☰ → 导入图案 → 先导入 .pat（必须在画笔之前）',
+          '提示：.pat 是纹理图案，.abr 里的纹理引用需要它先存在。'
+        ].join(NL));
+      } else if (target === 'gbr' || target === 'gih') {
+        mk('安装到GIMP.ps1', [
+          '$ErrorActionPreference = "Stop"',
+          '$dst = Join-Path $env:APPDATA "GIMP"',
+          '$dir = Get-ChildItem $dst -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1',
+          'if (-not $dir) { Write-Host "未找到 GIMP 用户目录（先运行一次 GIMP）"; exit 1 }',
+          '$brushes = Join-Path $dir.FullName "brushes"',
+          'if (-not (Test-Path $brushes)) { New-Item -ItemType Directory -Path $brushes | Out-Null }',
+          'Get-ChildItem -Path (Join-Path $PSScriptRoot \'*\') -Include *.gbr,*.gih -File | Copy-Item -Destination $brushes -Force',
+          'Write-Host ("已复制到 " + $brushes)',
+          'Write-Host "重启 GIMP 后生效"'
+        ].join(NL));
+        mk('安装到GIMP.bat', ['@echo off', 'chcp 65001 >nul', 'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0安装到GIMP.ps1"', 'pause', ''].join(NL));
+        mk('安装说明.txt', 'GIMP 笔刷安装说明' + NL + '运行「安装到GIMP.bat」，然后重启 GIMP；画笔面板里即可看到。' + NL + '（.gbr 是单支笔刷，.gih 是整包管道）');
+      } else if (target === 'myb') {
+        mk('安装到MyPaint.ps1', [
+          '$ErrorActionPreference = "SilentlyContinue"',
+          '$dst = Join-Path $env:APPDATA "mypaint/brushes"',
+          'if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }',
+          'Get-ChildItem $PSScriptRoot -Filter *.myb -File | Copy-Item -Destination $dst -Force',
+          'Write-Host ("已复制到 " + $dst)',
+          'Write-Host "重启 MyPaint 后：笔刷 -> 笔刷组 -> 失物招领(Lost & Found) 里查看"',
+          'Write-Host "想固定显示在独立分组，请再运行「登记到MyPaint分组.bat」"'
+        ].join(NL));
+        mk('安装到MyPaint.bat', ['@echo off', 'chcp 65001 >nul', 'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0安装到MyPaint.ps1"', 'pause', ''].join(NL));
+        /* 第167轮真机：MyPaint 2 用 brushes/order.conf 显式登记分组，未登记的 .myb
+           会被 brushmanager 放进 lost&found（失物招领），不会出现在默认网格。
+           旧说明写「重启后笔刷列表里即可看到」属误导，这里给出准确的分组入口，
+           并附一个可选的一键登记脚本（先备份 order.conf，再用无 BOM UTF-8 追加）。 */
+        mk('登记到MyPaint分组.ps1', [
+          '$ErrorActionPreference = "Stop"',
+          '$dst = Join-Path $env:APPDATA "mypaint/brushes"',
+          'if (-not (Test-Path $dst)) { Write-Host "brushes directory not found"; exit 1 }',
+          '$conf = Join-Path $dst "order.conf"',
+          'if (Test-Path $conf) { Copy-Item $conf ($conf + ".bak") -Force }',
+          '$names = @(Get-ChildItem $PSScriptRoot -Filter *.myb -File | ForEach-Object { $_.BaseName })',
+          '$block = @("Group: brushconv") + $names',
+          'if (Test-Path $conf) { $block = @(Get-Content $conf -Encoding UTF8) + $block }',
+          '$utf8 = New-Object System.Text.UTF8Encoding $false',
+          '[System.IO.File]::WriteAllLines($conf, [string[]]$block, $utf8)',
+          'Write-Host "order.conf updated; restart MyPaint -> Brush -> Brush Groups -> brushconv"'
+        ].join(NL));
+        mk('登记到MyPaint分组.bat', ['@echo off', 'chcp 65001 >nul', 'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0登记到MyPaint分组.ps1"', 'pause', ''].join(NL));
+        mk('安装说明.txt', [
+          'MyPaint 安装说明（MyPaint 2.x 实测）',
+          '1）运行「安装到MyPaint.bat」：把 .myb 复制到 %APPDATA%/mypaint/brushes',
+          '2）重启 MyPaint。注意：MyPaint 2 只把 order.conf 登记过的笔刷放进分组，',
+          '   直接复制的文件会进「笔刷 -> 笔刷组 -> 失物招领(Lost & Found)」，',
+          '   不会自动出现在默认笔刷网格里。这是 MyPaint 的机制，不是笔刷损坏。',
+          '3）想固定显示在独立分组：运行「登记到MyPaint分组.bat」（会先备份 order.conf），',
+          '   重启后在「笔刷 -> 笔刷组 -> brushconv」里查看。',
+          '',
+          '手动登记格式（brushes/order.conf，UTF-8 无 BOM）：',
+          '  Group: brushconv',
+          '  <笔刷文件名，不含 .myb>',
+          '说明：.myb 里的 parent_brush_name 带 brushconv/ 前缀是本工具用来保存显示名的，',
+          '不是 MyPaint 的父笔刷引用，不影响加载。'
+        ].join(NL));
+      } else if (target === 'kbundle') {
+        mk('安装到Krita.ps1', [
+          '$ErrorActionPreference = "SilentlyContinue"',
+          '$dst = Join-Path $env:APPDATA "krita"',
+          'if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }',
+          'Get-ChildItem $PSScriptRoot -Filter *.bundle -File | Copy-Item -Destination $dst -Force',
+          'Write-Host ("已复制到 " + $dst)',
+          'Write-Host "注意：Krita 5 不会因复制文件自动注册预设，必须走 GUI 导入"',
+          'Write-Host "Krita -> 设置 -> 管理资源库 -> + 导入 -> 选 .bundle -> 打开"'
+        ].join(NL));
+        mk('安装到Krita.bat', ['@echo off', 'chcp 65001 >nul', 'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0安装到Krita.ps1"', 'pause', ''].join(NL));
+        mk('安装说明.txt', [
+          'Krita 笔刷包安装说明（Krita 5.x 实测）',
+          '重要：Krita 5 改用 SQLite 资源库，直接把 .bundle 复制到用户目录只会在',
+          '「设置 -> 管理资源库」列表里显示，不会注册到画笔预设，必须走 GUI 导入：',
+          '1）Krita -> 设置 -> 管理资源库 -> 「+ 导入」',
+          '2）在文件对话框里选中本目录的 .bundle -> 打开',
+          '3）导入后在列表里选中该包确认状态；新建画布，在「画笔预设」里按名称搜索',
+          '',
+          '「安装到Krita.bat」只是把 .bundle 放到 %APPDATA%/krita/ 方便第 1 步选取，',
+          '不能代替 GUI 导入。把 .kpp 展开到 paintoppresets/ 同样不会自动注册。'
+        ].join(NL));
+      } else if (target === 'medibang') {
+        mk('安装说明.txt', [
+          'MediBang 笔刷安装说明',
+          '每个 zip 解压后运行里面的「安装.bat」，会写入 MediBang 笔刷目录',
+          '全部装完后重启 MediBang Paint Pro，笔刷列表末尾即可看到。'
+        ].join(NL));
+      } else if (target === 'brushset' || target === 'brush') {
+        mk('安装到Procreate.txt', [
+          'Procreate 笔刷安装说明',
+          '1. 把 .brush/.brushset 传到 iPad（AirDrop / iCloud / 文件 App）',
+          '2. 在「文件」里点该文件 → 用 Procreate 打开；或直接拖进 Procreate 画笔库',
+          '.brushset 是整包，会新增一个画笔组。'
+        ].join(NL));
+      } else if (target === 'gobrush' || target === 'gopaint_set') {
+        mk('安装到天生会画.txt', '天生会画：打开 App → 画笔 → 导入笔刷 → 选择 .gobrush（组文件选 .gobrushes）。');
+      } else if (target === 'painter') {
+        mk('安装到CorelPainter.txt', 'Corel Painter：笔刷选择器 → 导入 → 笔刷类别（.brushcategory）。');
+      }
+      return files;
+    }
+  
+    /* ---------- 转换差异报告：每支笔刷在目标格式里保留了哪些、丢了哪些 ---------- */
+    function reportTarget(target) {
+      return {tpl:'abr',udongman:'abr',udongman_sut:'sut',udongman_mtd:'mtd',gopaint:'gobrush',gopaint_set:'gobrush',gopaint_abr:'abr'}[target] || target;
+    }
+  
+    function formatSpacingPercent(value) {
+      const spacing = Number(value);
+      const rounded = spacing > 0 && spacing < 0.1 ? Number(spacing.toPrecision(3)) : Math.round(spacing * 10) / 10;
+      return rounded + '%';
+    }
+  
+    function conversionStatus(brush, target, key, supported, opts, rawCache) {
+      opts = opts || {};
+      if(opts.pressure===undefined && (opts.pressureMode==='off' || opts.pressureMode==='on')) {
+        opts=Object.assign({},opts,{pressure:opts.pressureMode==='on'});
+      }
+      target = reportTarget(target);
+      const raw = rawCache && rawCache.has(brush) ? rawCache.get(brush) : !opts.forceRebuild && opts.fidelity !== false &&
+        (((target === 'brush' || target === 'brushset') && procreate.unchanged(withExportSettings(brush,opts),opts)) ||
+         (target === 'abr' && opts.preserveRaw !== false && brush._rawPreset && rawBrushUnchanged(brush,opts)) ||
+         (target === 'gobrush' && opts.noTextureBake !== true && brush._rawGobrush && rawBrushUnchanged(brush, opts)) ||
+         (target === 'painter' && brush._painterRaw && brush._painterRaw.xml && brush._painterRaw.nib && rawBrushUnchanged(brush, opts)) ||
+         (target === 'gbr' && brush._rawKind === 'gbr' && brush._rawFile && rawBrushUnchanged(brush, opts)) ||
+         (target === 'myb' && brush._rawMyb && rawBrushUnchanged(brush, opts)));
+      if (rawCache) rawCache.set(brush, raw);
+      const sub=brush.dualSubBrush;
+      if ((target==='brush'||target==='brushset') && key==='dualOn' && sub && sub._rawArchive && !sub.tip &&
+          brush._rawDualTipState===util.brushFingerprint({tip:brush.dualTip})) {
+        if(opts.fidelity===false||opts.forceRebuild)return '近似（副笔缺少原图，重建使用计算圆头）';
+        if(sub.flipX||sub.flipY)return '未完整写入（副笔缺少内置原图，引用已保留，固定翻转未写出）';
+        return '原生副笔引用保留（缺少副笔原图，笔触待验证）';
+      }
+      if (raw) return '原样保留';
+      if ((target === 'sut' || target === 'mtd') && (key === 'flipX' || key === 'flipY')) {
+        // CSP 没有「固定翻转」字段；带翻转的源会被强制重建，把镜像烘进主笔尖素材像素。
+        if (!brush.tip) return '未写出（缺少笔尖图，内置圆形笔尖没有翻转）';
+        return '近似（固定翻转已烘焙进主笔尖素材，笔触待验证）';
+      }
+      if (['brush','brushset','sai2','painter'].indexOf(target) >= 0 && (key === 'flipX' || key === 'flipY')) {
+        if ((target === 'brush' || target === 'brushset') && brush._rawArchive && !brush.tip && opts.fidelity !== false && !opts.forceRebuild)
+          return '未写出（缺少内置笔尖原图，无法烘焙固定翻转）';
+        return '近似（固定翻转已烘焙进笔尖资源，角度/圆度继续使用原生参数；笔触待验证）';
+      }
+      if (target === 'png' && ['sizePx','spacingPct','opacity','pressureSize','pressureOpacity'].indexOf(key) >= 0)
+        return '未写入PNG（此项仅能随附在参数说明中，导入图片后需手动设置）';
+      if (['png','gobrush','medibang','mbini','gbr','gih'].indexOf(target) >= 0 && ['angle','roundness','flipX','flipY'].indexOf(key) >= 0)
+        return '近似（静态几何已烘焙进笔尖图，旋转/圆度动态未等价写入）';
+      if (target === 'kbundle' && ['roundness','flipX','flipY'].indexOf(key) >= 0 &&
+          !(brush._rawXml && opts.fidelity !== false && !opts.forceRebuild) && brush.tip)
+        return '近似（采样笔尖圆度/翻转已烘焙，角度由原生字段表达）';
+      if (target === 'abr' && (key === 'flipX' || key === 'flipY')) return '参数映射（PS笔尖翻转字段，笔触待验证）';
+      if (['medibang','mbini'].indexOf(target) >= 0 && key === 'spacingPct') return '未写入（当前位图INI没有等价间距映射，需在目标软件手动设置）';
+      if (target === 'gobrush' && key === 'textureDepth' && brush.hasTexture) {
+        if (opts.noTextureBake === true) return '未写出（已关闭纹理输出）';
+        if (opts.grainMode === 'tip') return '近似（按选项用笔尖生成纹理，未保留独立原纹理）';
+        return textureGray(brush) ? '近似（真实grain图已写入，比例/混合/压力动态待标定）' : '未写出（缺少原纹理图，已关闭纹理层）';
+      }
+      if (target === 'painter' && key === 'textureDepth' && brush.hasTexture) return '未完整写入（只有XML深度，未打包独立Painter材质）';
+      if (target === 'sut' || target === 'mtd') {
+        if (key === 'textureDepth' && brush.hasTexture) return textureGray(brush)
+          ? '近似（纹理已写入独立素材，强度/比例及混合需目标软件核对）' : '未写出（缺少可读纹理图）';
+        if (key === 'dualOn') return '未完整写入（副笔参数已写入，副笔尖使用内置圆形）';
+      }
+      if (key === 'sizePx' && target === 'gobrush') return '近似（按300dpi真机标定换算，尺寸百分比取整；其他DPI和真实压感笔迹待复测）';
+      if (key === 'colorDynamicsOn' && target === 'bru' && brush.source === 'procreate' &&
+          brush._params && brush._params.dynamicsPressureSecondaryColor > 0.001) {
+        return opts.pressure === false ? '参数映射（按导出设置关闭压力副色）'
+          : '近似（副色强度写入颜色压力，源压力曲线未映射）';
+      }
+      if (key === 'spacingPct' && target === 'bru') {
+        const override = opts.spacingOverride > 0 ? opts.spacingOverride : undefined;
+        const changes = [];
+        const reportSpacing = (label, spacing) => {
+          const value = override === undefined ? spacing : override;
+          if (value === 0) changes.push(label + '自动间距按' + BRU_AUTO_SPACING_PCT + '%写出');
+          else if (value > 0 && value < BRU_MIN_SPACING_PCT) {
+            changes.push(label + '间距按当前BRU写出下限设为' + BRU_MIN_SPACING_PCT + '%');
+          }
+        };
+        reportSpacing('主笔', brush.spacingPct);
+        const nativeDual = opts.embedSubTip === true || opts.bruEmbed === true || opts.dualPair !== false;
+        if (nativeDual && brush.dualOn && brush.dualTip) {
+          const info = brush.dualBrush || {};
+          reportSpacing('副笔', info.spacing === undefined ? brush.spacingPct : info.spacing);
+        }
+        if (changes.length) return '近似（' + changes.join('，') + '）';
+      }
+      if (brush.source === 'procreate' && target !== 'brush' && target !== 'brushset') {
+        if (key === 'angle') {
+          const native=brush._params||{}, rotation=Number(native.shapeRotation)||0;
+          const adjusted=withExportSettings(brush,opts),before=brush._rawNormalized;
+          if (before && (brush.bruRotationMode!==before.bruRotationMode || brush.dynamicsControlAngle!==before.dynamicsControlAngle)) {
+            if (adjusted.bruRotationMode===1) return '参数映射（按修改开启完整方向跟随）';
+            if (!adjusted.bruRotationMode && !adjusted.dynamicsControlAngle) return '参数映射（按修改关闭方向跟随）';
+          }
+          if (native.shapeAzimuth) return '未完整写入（原生手写笔方位角未映射，未替换为笔迹方向）';
+          if (Math.abs(rotation)>0.000001 && Math.abs(rotation-1)>0.000001) return '未完整写入（部分或反向方向跟随未映射，保留固定朝向）';
+          if (Math.abs(rotation-1)<0.000001) return '参数映射（完整跟随笔迹方向；原生轨迹效果仍需复测）';
+        }
+        if (key === 'opacity') return '近似（原生上下限插值；压力流量与叠色渲染未完全映射' + (target === 'bru' && opts.bruDensity === 'auto' ? '；已开启浓度归一' : '') + '）';
+        if (key === 'spacingPct') return '近似（保留间距滑块；原生采样步长含最小偏移，实际点距待标定）';
+        if (key === 'scatterPct' && brush.scatterPct > 0) return '近似（原生径向采样；位置散布幅度仍待目标引擎标定）';
+        if (key === 'angleJitterDeg') return '近似（原生弧度范围已换算；目标角度上限与随机分布不同）';
+        if (key === 'countJitterPct' && brush.countJitterPct > 0) return '近似（原生随机额外数量后加基础笔尖；目标数量分布不同）';
+      }
+      if (key === 'angle' && (target === 'brush' || target === 'brushset') && brush.source !== 'procreate' &&
+          ((brush.dynamicsControlAngle && brush.dynamicsControlAngle!==6) || (brush.bruRotationMode && brush.bruRotationMode!==1))) return '未完整写入（当前Procreate重建只映射完整方向跟随，其余角度控制仍需适配）';
+      if (key === 'opacity' && (target === 'brush' || target === 'brushset') && brush.opacity < 0.01) return '近似（Procreate原生不透明度计算最低1%，不能视为完全透明）';
+      if (key === 'roundness' && (target === 'brush' || target === 'brushset') && pressureSizeOn(brush) && brush.roundness < (brush.minSizeRatio || 0) * 100) return '近似（Procreate尺寸下限限制最小圆度，无法完全压扁）';
+      if (key === 'sizePx' && ['gbr','gih','bru','sai2','myb'].indexOf(target) >= 0) {
+        const requested = withExportSettings(brush, opts).sizePx;
+        if (target === 'bru' && (requested < 1 || requested > 3000)) return '近似（当前BRU转换写端限制1–3000px，实际为' + Math.max(1, Math.min(3000, requested)) + 'px；未据写端常量推定原生上限）';
+        if (target === 'gbr' || target === 'gih') {
+          const limit = Math.max(1, Math.min(2048, opts.maxTipSize || 2048));
+          const actual = Math.max(1, Math.min(limit, Math.round(requested)));
+          if (actual !== requested) return '近似（图像像素即尺寸，受笔尖最大边长' + limit + 'px及整数像素限制，当前单笔资源为' + actual + 'px；图像管还使用公共单元）';
+        }
+        if ((target === 'sai2' || target === 'myb') && requested < 1) return '近似（当前写端最小尺寸1px）';
+      }
+      if (key === 'sizePx' && (target === 'brush' || target === 'brushset')) {
+        const adjusted = withExportSettings(brush, opts);
+        const spacing = Math.max(0, Number(adjusted.spacingPct === undefined ? 10 : adjusted.spacingPct) || 0) / 100;
+        const limit = 256 * (1 + 15 * Math.min(1, spacing / 0.02));
+        if (adjusted.sizePx > limit) return '近似（超过Procreate当前间距下的尺寸上限，已缩小至上限）';
+      }
+      if (key === 'eraser' && target === 'kbundle' && brush.eraserAmount > 0 && brush.eraserAmount < 1) return '近似（连续橡皮强度映射为橡皮开关）';
+      if (target === 'sai2' && ['opacity','minSizeRatio','minOpacityRatio','hardness','pressureSize','pressureOpacity','smudgeOn','wetEdgesOn','smoothingStrength'].indexOf(key) >= 0) return opts.pressure === false && (key === 'pressureSize' || key === 'pressureOpacity')
+        ? '兼容参数（按导出设置关闭压感；写进包内 SAI2参数记录.txt，不是新版原生工具预设）'
+        : '兼容参数（写进包内 SAI2参数记录.txt，需在SAI2工具里设置；不是新版原生工具预设）';
+      if (target === 'sai2' && key === 'flowPct') return '参数映射（写入散布INI的Density与参数记录的bfval，笔触待验证）';
+      if (target === 'sai2' && brush.scatterOn === false && ['scatterCount','countJitterPct'].indexOf(key) >= 0) return '未启用';
+      if (key === 'scatterCount' && (target === 'brush' || target === 'brushset') && brush.scatterCount > 16) return '近似（目标写端最多16个笔尖，数量已限制为16）';
+      if (target === 'sai2' && key === 'angleJitterDeg') return '近似（转换为SAI2角度随机百分比，实际角度范围待原生标定）';
+      if (target !== 'sai2' && key === 'roundness' && brush._sai2AspectOriginalTip) return '近似（原始横扁宽高比已烘焙进笔尖，像素取样存在舍入）';
+      if (key === 'spacingPct' && ['kbundle','sai2','gbr','gih','myb'].indexOf(target) >= 0 && !(target === 'kbundle' && brush._rawXml && opts.fidelity !== false && !opts.forceRebuild)) {
+        const spacing = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
+        const min = target === 'kbundle' ? (brush.tip ? 0.5 : 1) : 1;
+        const max = target === 'kbundle' ? 500 : target === 'myb' ? 200 : 1000;
+        if (spacing < min || spacing > max) return '近似（间距超出当前写端范围，已限制为' + min + '–' + max + '%）';
+      }
+      if (key === 'smudgeOn' && target === 'kbundle') return '未完整写入（当前重建使用像素画笔，未建立专用混色引擎）';
+      if (key === 'sizePx' && target === 'bru' && brush.source === 'procreate') return '近似（按Procreate 5.3.8原生尺寸公式换算；画世界至少1px，倾斜/缩放及实际笔迹待真机复核）';
+      if (key === 'opacity' && target === 'bru' && brush.source !== 'bru' && opts.bruDensity === 'auto') return '近似（已开启浓度归一，可能调整整体不透明度）';
+      if (key === 'scatterPct' && target === 'bru' && brush.source === 'procreate' && brush.scatterPct === 0 && brush.scatterCount > 1) return '参数映射（源位置散布为0，开关用于笔尖数量；旋转散布另写旋转随机）';
+      if (key === 'scatterPct' && brush.scatterOn === false) return '未启用';
+      if (key === 'angleJitterDeg' && target === 'bru' && brush.source === 'abr') {
+        const unsupported = [1,3,4,7,8].indexOf(brush.dynamicsControlAngle) >= 0;
+        if (!brush.angleJitterDeg && !unsupported) return '参数映射（无角度随机，旋转方式按已知控制源写入）';
+        return '近似（PS角度随机百分比换算为BRU角度范围' + (unsupported ? '；源角度控制未映射，未强制跟随笔迹' : '；旋转方式按已知控制源映射') + '，实际笔迹待验证）';
+      }
+      if(opts.pressure===false && ['abr','brush','brushset','myb','kbundle','sai2','bru'].indexOf(target)>=0 &&
+          (key==='pressureSize' || key==='pressureOpacity')) return '参数映射（按导出设置关闭压感）';
+      if(supported && opts.fidelity!==false && !opts.forceRebuild &&
+        (((target==='brush'||target==='brushset')&&brush._rawArchive) || (target==='abr'&&opts.preserveRaw!==false&&brush._rawPreset)))return '原生参数局部更新（保留未知字段）';
+      if (target === 'myb' && (key === 'dualOn' || key === 'textureDepth')) return '丢失（MyPaint当前仅输出参数化笔尖）';
+      if (target === 'abr' && key === 'smudgeOn') return '丢失（当前转换路径未映射）';
+      if (target === 'abr' && key === 'taperOn') {
+        if (!brush.taperOn) return '未启用';
+        return abrTaperFade(brush).applied ? '近似（锥度按 PS 渐隐模拟收笔，笔触待验证）' : '丢失（笔压/倾斜已占用控制源，渐隐无法叠加）';
+      }
+      if (target === 'abr' && key === 'smoothingStrength') {
+        if (!brush.smoothingStrength) return '未启用';
+        return '参数映射（PS 原生平滑，CSP 是否读取待验证）';
+      }
+      if ((target === 'brush' || target === 'brushset') && key === 'flowPct') return '丢失（流量尚无独立映射）';
+      if ((target === 'brush' || target === 'brushset') && key === 'hardness') return '近似（由笔尖图像表现硬度）';
+      if (key === 'dualOn') {
+        if (target === 'abr' && brush.source === 'bru' && brush.dualBlendMode === 'linearHeight' &&
+            (brush.dualTip || (sub && sub.bruProceduralTip))) {
+          return '近似（线性高度改为实色混合，描边笔触需在目标软件核对）';
+        }
+        if (!brush.dualTip) return '未完整写入（缺少副笔图像）';
+        if (target === 'abr' || target === 'brush' || target === 'brushset') return '原生双笔刷（待目标软件验证）';
+        if (target === 'bru' && (opts.embedSubTip === true || opts.bruEmbed === true)) return '原生内嵌副笔尖（待目标软件验证）';
+        if (target === 'bru' && opts.dualPair !== false) return '原生双笔刷对（待目标软件验证）';
+        return opts.dualBake === false ? '丢失（未启用近似合成）' : '近似（烘焙副笔）';
+      }
+      if (key === 'textureDepth') {
+        if (!brush.hasTexture) return '未启用';
+        const pixels = brush._rawGrain || brush._grainRgba || brush._patternPixels || brush.grain;
+        if (target === 'sai2') return opts.noTextureBake === true ? '未写出（已关闭纹理输出）'
+          : (textureGray(brush) ? '配套纹理BMP（需在SAI2手动选择纹理，未自动绑定新版工具预设）' : '未写出（缺少原纹理图）');
+        if (target === 'kbundle') {
+          if (opts.noTextureBake === true) return '未写出（已关闭纹理输出）';
+          if (!brush._rawXml || opts.forceRebuild || opts.fidelity === false) {
+            if (!brush.tip) return '未写出（当前过程笔尖分支未附加纹理图）';
+            return textureGray(brush) ? '近似（原纹理灰度图已打包；亮度/对比度和目标纹理引擎待标定）' : '未写出（缺少原纹理图，禁用纹理）';
+          }
+        }
+        if (target === 'abr') {
+          if (opts.textureMode === 'pattern') {
+            return textureGray(brush) ? '参数映射（图案引用，需配套图案验证）' : '未写出（缺少原纹理图，无法生成图案）';
+          }
+          if (!textureGray(brush)) return '未写出（缺少原纹理图，未伪造纹理）';
+          return opts.noTextureBake ? '未完整写入（未烘焙纹理，需配套图案）' : '近似（纹理烘焙进笔尖，不能恢复独立纹理层）';
+        }
+        if (target === 'brush' || target === 'brushset') {
+          if (!pixels) return '未写出（缺少原纹理图，重建时关闭纹理，不生成替代噪声）';
+          const raw = opts.fidelity !== false && brush._rawArchive && !opts.forceRebuild;
+          if (!raw && usesBruDabTexture(brush, opts)) return '近似（逐笔尖纹理合成到形状，混合和深度动态需实绘核对）';
+          return !raw && (opts.noTextureBake === true || opts.grainBake === false)
+            ? '未写出（已关闭纹理输出，重建时禁用纹理）' : '参数映射（原纹理图，笔触待验证）';
+        }
+        if (target === 'bru') {
+          if (brush.source !== 'bru') {
+            if (!(pixels && opts.noTextureBake !== true)) return '未写出（缺少原图或已关闭烘焙，禁用空纹理避免无墨）';
+            const match = bruIndependentTexture(brush, opts);
+            if (match && match.fromSubGrain) return '近似（主笔颗粒烘入笔尖，副笔颗粒写入固定在画布上的独立纹理层）';
+            if (match && match.grainLayer) return '近似（颗粒原图写入画世界独立纹理层、固定在画布；深度按真机标定 ×0.69）';
+            if (match && match.custom) return '近似（规则网点的原纹理图写入独立纹理；移动方式和缩放仍需实绘核对）';
+            if (match) return '参数映射（与画世界内置 ' + match.id + ' 逐像素相同；普通硬边圆可写独立纹理，非圆默认烘焙）';
+            return opts.bruTexAsset && opts.bruTexAsset !== 'off'
+              ? '近似（烘焙进笔尖 + 画世界内置材质纹理层，材质 id 依赖 App 版本）'
+              : '近似（真实纹理烘焙进笔尖，未开启单独纹理层）';
+          }
+          if (brush._rawBruTexture) return '原生写入（保留内嵌纹理原图）';
+          return '未完整写入（当前仅纹理参数）';
+        }
+      }
+      if (!supported) return '丢失（当前转换路径未映射）';
+      if (key === 'scatterPct' && target === 'bru' && brush.source !== 'bru') {
+        if (brush.scatterPct === 0) return '参数映射（位置散布强度为0，缩放不改变数值）';
+        return '近似（位置散布×' + (opts.scatterScale === undefined ? (brush.source === 'abr' ? 0.15 : 1) : opts.scatterScale) + '，目标刻度待验证）';
+      }
+      return '参数映射（笔触待验证）';
+    }
+  
+    /* 生成「参数对比页」HTML（原参数 vs 目标格式支持情况 + 笔尖缩略图），无需外部样本 */
+    function sai2ReportFields(fields, target) {
+      if (target !== 'sai2') return fields;
+      const pct = function (v) { return Math.round(v) + '%'; };
+      const ratio = function (v) { return Math.round(v * 100) + '%'; };
+      return fields.concat([['数量随机','countJitterPct',pct],['圆度随机','roundnessJitterPct',pct],
+        ['前背景色随机','colorJitterFgBg',ratio],['色相随机','colorJitterHue',ratio],['饱和度随机','colorJitterSat',ratio],['亮度随机','colorJitterVal',ratio]]);
+    }
+  
+    function buildCompareHtml(brushList, target, meta) {
+      const targetLabel = target === 'udongman' ? '优动漫 / CSP（ABR兼容）' : target === 'udongman_sut' ? '优动漫 / CSP 原生 .sut（实验）' : target === 'udongman_mtd' ? '优动漫 / .mtd 绘画助手包（实验）' : target;
+      const rawCache = new WeakMap();
+      target = reportTarget(target);
+      if (target === 'sut') brushList.forEach(function (b) { rawCache.set(b, !!rawSutGroup(b, brushList, meta && meta.options)); });
+      const NL = String.fromCharCode(10);
+      const fields = [
+        ['尺寸', 'sizePx', function (v) { return Math.round(v) + 'px'; }],
+        ['间距', 'spacingPct', formatSpacingPercent],
+        ['角度', 'angle', function (v) { return Math.round(v) + '°'; }],
+        ['圆度', 'roundness', function (v) { return Math.round(v) + '%'; }],
+        ['水平翻转', 'flipX', function () { return '开'; }],
+        ['垂直翻转', 'flipY', function () { return '开'; }],
+        ['不透明度', 'opacity', function (v) { return Math.round(v * 100) + '%'; }],
+        ['流量', 'flowPct', function (v) { return Math.round(v * 100) + '%'; }],
+        ['硬度', 'hardness', function (v) { return Math.round(v * 100) + '%'; }],
+        ['最小直径', 'minSizeRatio', function (v) { return Math.round(v * 100) + '%'; }],
+        ['最小不透明度', 'minOpacityRatio', function (v) { return Math.round(v * 100) + '%'; }],
+        ['大小随机', 'sizeJitterPct', function (v) { return Math.round(v) + '%'; }],
+        ['角度随机', 'angleJitterDeg', function (v) { return Math.round(v) + '°'; }],
+        ['散布', 'scatterPct', function (v) { return Math.round(v) + '%'; }],
+        ['散布数量', 'scatterCount', function (v) { return String(Math.round(v)); }],
+        ['纹理深度', 'textureDepth', function (v) { return Math.round(v * 100) + '%'; }],
+        ['锥度', 'taperOn', function () { return '开'; }],
+        ['湿边', 'wetEdgesOn', function () { return '开'; }],
+        ['混色/涂抹', 'smudgeOn', function () { return '开'; }],
+        ['橡皮模式', 'eraser', function () { return '开'; }],
+        ['颜色动态', 'colorDynamicsOn', function () { return '开'; }],
+        ['平滑', 'smoothingStrength', function (v) { return Math.round(v * 100) + '%'; }],
+        ['毛刷笔尖', 'bristle', function (v) { return v.shapeName === 'flatPoint' ? '平点形（扁凿近似）' : (v.shapeName === 'roundDull' ? '圆钝形' : ('形状' + v.shape)); }],
+        ['侵蚀/喷枪笔尖', 'dTips', function (v) { return (v.kind === 'erodible' ? '侵蚀·' : '喷枪·') + (v.shapeName || v.shape); }],
+        ['双笔刷', 'dualOn', function () { return '开'; }],
+        /* 【第279轮】锥度起笔/收笔长度：BRU 原生有（f75/f76，0~8 刻度），Procreate/ABR 的单位与语义
+           不同（0~1，且默认值 0.2/0.3），本轮不做换算映射；但**不能静默丢**，进报告里明说。 */
+        ['锥度起笔长度', 'taperStartLength', function (v) { return String(Math.round(v * 100) / 100); }],
+        ['锥度收笔长度', 'taperEndLength', function (v) { return String(Math.round(v * 100) / 100); }]
+      ];
+      const support = {
+        sut: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','纹理深度','双笔刷'],
+        mtd: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','纹理深度','双笔刷'],
+        abr: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理深度','锥度','湿边','混色/涂抹','颜色动态','平滑','双笔刷'],
+        bru: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理深度','锥度','湿边','混色/涂抹','颜色动态','平滑','双笔刷'],
+        brushset: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理深度','锥度','湿边','混色/涂抹','颜色动态','平滑'],
+        brush: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理深度','锥度','湿边','混色/涂抹','颜色动态','平滑'],
+        kbundle: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','散布','纹理深度','混色/涂抹','颜色动态'],
+        gbr: ['尺寸','间距','硬度'], gih: ['尺寸','间距','硬度'],
+        myb: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','硬度','最小直径','最小不透明度','大小随机','散布','混色/涂抹','颜色动态'],
+        painter: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','大小随机','散布'], sai2: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','数量随机','圆度随机','湿边','混色/涂抹','颜色动态','前背景色随机','色相随机','饱和度随机','亮度随机','平滑','纹理深度'], png: ['尺寸','间距','角度','圆度','不透明度'],
+        medibang: ['尺寸','不透明度','最小直径','压感尺寸','压感不透明度'], mbini: ['尺寸','不透明度','最小直径','压感尺寸','压感不透明度'],
+        gobrush: ['尺寸','间距','不透明度','最小直径','最小不透明度','流量','散布','纹理深度'],
+        gopaint_set: ['尺寸','间距','不透明度','散布','纹理深度'], gopaint_abr: ['尺寸','间距','不透明度','纹理深度']
+      };
+      const keep = support[target] || [];
+      const esc = function (x) { return String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
+      const b64 = function (bytes) {
+        if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
+        let s2 = '';
+        for (let i = 0; i < bytes.length; i += 8192) s2 += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+        return btoa(s2);
+      };
+      const thumb = function (brush) {
+        if (!brush) return '';
+        let tp = brush.tip;
+        if (!tp || !tp.rgba) { try { tp = synthTip(brush); } catch (e) { tp = null; } }
+        if (!tp || !tp.rgba) return '';
+        try {
+          let w = tp.w, h = tp.h, rgba = tp.rgba;
+          const max = 96;
+          if (Math.max(w, h) > max) {
+            const sc = max / Math.max(w, h);
+            const nw = Math.max(1, Math.round(w * sc)), nh = Math.max(1, Math.round(h * sc));
+            rgba = png.resize(rgba, w, h, nw, nh); w = nw; h = nh;
+          }
+          const p = png.encode(w, h, rgba);
+          return '<img alt="tip" src="data:image/png;base64,' + b64(p) + '">';
+        } catch (e) { return ''; }
+      };
+      const out = [];
+      out.push('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">');
+      out.push('<title>参数对比 · ' + esc(targetLabel) + '</title>');
+      out.push('<style>');
+      out.push('body{font:14px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:24px;color:#222;background:#fafafa}');
+      out.push('h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:24px 0 8px}');
+      out.push('.meta{color:#666;margin-bottom:16px}');
+      out.push('.card{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:16px;margin-bottom:16px;display:flex;gap:16px;flex-wrap:wrap}');
+      out.push('.tip{width:120px;text-align:center;color:#888}.tip img{max-width:96px;max-height:96px;background:#f0f0f0;border-radius:6px}');
+      out.push('table{border-collapse:collapse;flex:1;min-width:320px}');
+      out.push('th,td{border:1px solid #eee;padding:5px 8px;text-align:left;font-size:13px}');
+      out.push('th{background:#f7f7f7;font-weight:600}');
+      out.push('.ok{color:#2a7a2a;font-weight:600}.no{color:#b03030;font-weight:600}.off{color:#777}');
+      out.push('</style></head><body>');
+      out.push('<h1>参数对比</h1>');
+      out.push('<div class="meta">目标格式：<b>' + esc(targetLabel) + '</b> · 笔刷数：' + brushList.length + (meta && meta.fileName ? ' · 来源：' + esc(meta.fileName) : '') + '</div>');
+      out.push('<div class="meta">状态按当前写出路径判断；参数映射不等于笔触一致，目标软件效果仍需验证。</div>');
+      out.push('<div class="meta">双笔刷：ABR / Procreate 写出原生结构，画世界默认输出「单支内嵌副笔尖」或可选「主笔+辅助条目」原生布局；其它目标按选项近似合成。</div>');
+      if (MANUAL_ADVICE[target]) out.push('<div class="meta">手动补全建议：' + esc(MANUAL_ADVICE[target]) + '</div>');
+      brushList.forEach(function (b, idx) {
+        out.push('<div class="card">');
+        out.push('<div class="tip">' + thumb(b) + '<div>' + esc(b.name || ('笔刷 ' + (idx + 1))) + '</div></div>');
+        out.push('<table><tr><th>参数</th><th>原值</th><th>状态</th></tr>');
+        for (const f of sai2ReportFields(fields, target)) {
+          const v = b[f[1]];
+          if (v === undefined || v === null || v === '' || v === false) continue;
+          let text = f[2] ? f[2](v) : String(v);
+          if (f[0] === '双笔刷') text = dualDesc(b);
+          if (f[1] === 'angleJitterDeg' && b.source === 'abr') text = Math.round(v) + '%（PS）';
+          const status = conversionStatus(b, target, f[1], keep.indexOf(f[0]) >= 0, meta && meta.options, rawCache);
+          const ok = /^(原样|原生|参数映射)/.test(status);
+          out.push('<tr><td>' + esc(f[0]) + '</td><td>' + esc(text) + '</td><td class="' + (status === '未启用' ? 'off' : ok ? 'ok' : 'no') + '">' + esc(status) + '</td></tr>');
+        }
+        out.push('</table></div>');
+      });
+      out.push('</body></html>');
+      return out.join(NL);
+    }
+  
+    function dualDesc(brush) {
+      const d = brush.dualBrush || {};
+      const parts = [];
+      if (d.name) parts.push(d.name);
+      if (d.blend) parts.push(d.blend);
+      if (d.diameter) parts.push(Math.round(d.diameter) + 'px');
+      if (d.useScatter) parts.push('散布' + Math.round(d.scatterPct || 0) + '%×' + (d.count || 1));
+      return parts.length ? parts.join(' · ') : '开';
+    }
+  
+    const MANUAL_ADVICE = {
+      abr: '纹理：先在 PS 图案面板导入配套 .pat；双笔刷：导入后核对混合模式和笔触',
+      bru: '散布：画世界刻度更小，可用「散布换算系数」微调；双笔刷：默认输出画世界 3.0 原生「单支内嵌副笔尖」，高级设置可切回「主笔+辅助条目」',
+      brushset: '双笔刷写入 Sub01，倾斜/速度动态分别映射；请在 Procreate 验证笔触',
+      brush: '双笔刷写入 Sub01，倾斜/速度动态分别映射；请在 Procreate 验证笔触',
+      kbundle: '不透明度/流量曲线：在 Krita「画笔设置」里手动调；双笔刷：已合成近似',
+      gbr: '不透明度/圆度：在 GIMP 画笔选项里手动设；散布/动态：GIMP 不支持',
+      gih: '不透明度/圆度：在 GIMP 管道画笔选项里手动设',
+      myb: '当前仅输出参数化圆形/椭圆笔尖，不写入自定义采样笔尖、双笔或纹理图；速度/倾斜需手动配置',
+      painter: '笔尖/半径：Painter 里按 PNG/nib 手动微调；双笔刷：已合成近似',
+      sai2: '输出可直接拖进 文档\\SYSTEMAX Software Development 的 SAIv2/settings 目录；包内 SAI2参数记录.txt 是兼容参数文本，不是新版.saitdat原生预设。工具尺寸/浓度/压感与配套纹理需在SAI2中设置',
+      png: '仅笔尖图 + 参数文本，需在目标软件里手动建笔刷',
+      medibang: '位图笔刷导入后可在 MediBang 里调间距/压感',
+      mbini: '复制到 CloudAlpaca 后重启；程序笔刷已转成位图笔刷',
+      gobrush: '压力曲线按模板写入，可在天生会画里手动调曲线',
+      gopaint_set: '压力曲线按模板写入，可在天生会画里手动调曲线',
+      gopaint_abr: '文本参数有限，需在目标软件里补全'
+    };
+  
+    /* 转出前审计：哪些笔刷**源文件没有 shape（笔尖/形状）图片**。
+       这类笔刷转出时只能按参数生成圆形/椭圆笔尖（computed），或只有纹理图（grain）。
+       用户要求「转出时明确提示」，所以判断集中在这里，UI 只负责显示。 */
+    function tipSourceAudit(brushList) {
+      /* 【第271轮】noTip 再拆一层，因为「缺笔尖」有兩種完全不同的成因，提示也该不同：
+         · noTipRef   源里**引用了**内置笔尖图（oldTexId/ptN），但这次没取到像素 → 导入素材库能解决
+         · paramOnly  源里**根本没有引用任何图**（纯参数化画出来的笔尖）→ 任何图库都补不了，
+                      转出后按参数生成圆/椭圆笔尖。这种情况不该报「缺图库」，用户会以为导库没生效。 */
+      const out = { noTip: [], noTipRef: [], paramOnly: [], noTipOther: [], procedural: [], grainOnly: [], bruTexOnly: [], bruTexMissing: [], procreateBundledMissing: [], procreateNoTip: 0 };
+      for (const b of (brushList || [])) {
+        if (!b || b.enabled === false) continue;
+        /* 【第272轮】Procreate 的 shape/grain 常常是「引用 App 内置素材库」（bundledShapePath /
+           bundledGrainPath），笔刷包里不带图。没导素材库时这些引用解析不出像素，纹理就全丢——
+           这是**可修**的，必须提示去导库（以前完全静默，用户只能看到「转出来是实色」）。 */
+        let procreatePending = false;
+        if (b.source === 'procreate') {
+          const wantShape = b.bundledShapePath && b.bundledShapePath !== '$null';
+          const wantGrain = b.bundledGrainPath && b.bundledGrainPath !== '$null';
+          if ((wantShape && !b.tip) || (wantGrain && !(b._grainRgba && b._grainRgba.w))) {
+            out.procreateBundledMissing.push(b.name);
+            procreatePending = true;
+          }
+        }
+        const hasTip = !!b.tip; // A secondary image cannot replace the missing primary.
+        /* 已归到「等素材库」的 Procreate 笔刷不再重复报「没有笔尖图」：
+           它们不是没有图，是图在 App 内置库里、这次没取到。两条一起提示只会互相打脸。 */
+        if (procreatePending && !hasTip) continue;
+        if (!hasTip) {
+          /* 【第198轮】画世界官方「小方块/网点」类：文件里没有笔尖图，图案全靠内置纹理 ptN。
+             这不是「缺笔尖」——单独归类，下载纹理库后应提示已补上，而不是继续报缺图。 */
+          if (b.source === 'bru' && !b.oldTexId && b.texAssetId && b.hasTexture !== false) {
+            if (textureGray(b)) out.bruTexOnly.push(b.name);
+            else out.bruTexMissing.push(b.name);
+            continue;
+          }
+          out.noTip.push(b.name);
+          if (builtinTipKey(b)) out.noTipRef.push(b.name);
+          else if (b.source === 'bru') out.paramOnly.push(b.name);
+          else out.noTipOther.push(b.name);
+          if (b.computed || b.bruProceduralTip) out.procedural.push(b.name);
+          if (b.source === 'procreate') out.procreateNoTip++;
+        } else if (b.tipSource === 'grain') {
+          out.grainOnly.push(b.name);
+        }
+      }
+      return out;
+    }
+  
+    function tipSourceHint(audit) {
+      /* 【第271轮】只留**需要用户动手**的提示。用户反馈（截图）：导入图库后仍看到
+         「源文件没有笔尖图片…」和「已读取源文件内的纹理或从纹理库补上…」这类话，
+         既没有可执行动作、又让人以为图库没生效。现在的口径：
+           · 引用了内置图但没取到 → 提示导入图库（可解决）
+           · 源里压根没有图（参数化笔尖）→ 不提示（补不了，说了也没用）
+           · 纹理已补上 → 不提示（既成事实）
+           · 只有纹理图没有形状图 → 不提示（导出照常，差异由转换报告覆盖）
+         真正要保留的是「图案来自内置纹理但库里没有」——那一步会转成实心圆，必须提示。 */
+      const msgs = [];
+      const list = Object.assign({ noTip: [], noTipRef: [], paramOnly: [], noTipOther: [], procedural: [], grainOnly: [], bruTexOnly: [], bruTexMissing: [], procreateBundledMissing: [], procreateNoTip: 0 }, audit || {});
+      function names(arr, n) {
+        const head = arr.slice(0, n).join('、');
+        return arr.length > n ? head + ' 等' : head;
+      }
+      if (list.noTipRef.length) {
+        msgs.push(list.noTipRef.length + ' 支笔刷的笔尖图在素材库里没取到：' + names(list.noTipRef, 3) +
+          '；到「高级设置 → 素材库」导入笔尖图库后重新导入，否则会按参数生成近似圆形笔尖');
+      }
+      if (list.bruTexMissing.length) {
+        msgs.push(list.bruTexMissing.length + ' 支画世界内置笔刷的图案来自内置纹理，但纹理库里没找到：' + names(list.bruTexMissing, 3) +
+          '；请在「高级设置 → 素材库」下载画世界纹理库后重新导入，否则只能转出实心圆笔尖');
+      }
+      if (list.procreateBundledMissing.length) {
+        msgs.push(list.procreateBundledMissing.length + ' 支 Procreate 笔刷的笔尖/纹理引用的是 App 内置素材（包里不带图）：' + names(list.procreateBundledMissing, 3) +
+          '；到「高级设置 → 素材库」导入 Procreate 笔尖图库后重新导入这套笔刷，否则形状/颗粒会丢、画出来是实色');
+      }
+      /* 画世界的参数化笔尖（源里没有图、也没有引用）只归类不提示：补不了，说了也没用。
+         其它来源（abr/prbr…）真的没有笔尖图属于异常，仍要提一句「会按参数生成」。 */
+      if (list.noTipOther.length) {
+        msgs.push(list.noTipOther.length + ' 支笔刷没有笔尖图：' + names(list.noTipOther, 3) + '；会按参数生成近似笔尖');
+      }
+      return msgs;
+    }
+  
+    /* 【第302轮（作者：Claude）R302-04】Procreate「Apple Pencil → 压力」自定义曲线的报告口径。
+       brushset/brush：原样或写回；Krita / MyPaint：尺寸、不透明度两条按曲线形状近似；其它目标与其余曲线：丢失。 */
+    const PRESSURE_CURVE_LABELS = {
+      dynamicsPressureSizeCurve: '尺寸', dynamicsPressureOpacityCurve: '不透明度', dynamicsPressureHueCurve: '色相',
+      dynamicsPressureSaturationCurve: '饱和度', dynamicsPressureBrightnessCurve: '亮度', dynamicsPressureSecondaryColorCurve: '副色',
+      dynamicsPressureBleedCurve: '渗色', dynamicsPressureShapeRoundnessCurve: '圆度', dynamicsPressureTransferModulationCurve: '流量调制',
+      dynamicsPressurePlotJitterCurve: '散布', dynamicsPressurePlotJitterLongitudinalCurve: '纵向散布', dynamicsPressurePlotSpacingJitter: '间距抖动',
+      dynamicsPressureStampCountCurve: '数量', dynamicsPressureStampCountJitterCurve: '数量抖动', dynamicsPressureShapeScatterCurve: '旋转散布',
+      dynamicsPressureSizeJitterCurve: '尺寸抖动', dynamicsPressureOpacityJitterCurve: '不透明度抖动', dynamicsPressureHueJitterCurve: '色相抖动',
+      dynamicsPressureShapeRoundessVerticalJitterCurve: '圆度纵向抖动', dynamicsPressureGrainDepthCurve: '纹理深度',
+      dynamicsPressureGrainDepthJitterCurve: '纹理深度抖动', dynamicsPressureGrainMovementCurve: '纹理移动', dynamicsPressureGrainScaleCurve: '纹理缩放',
+      dynamicsPressureGrainZoomCurve: '纹理缩放(zoom)', dynamicsPressureSmudgePullCurve: '涂抹拉力', dynamicsPressureWetPullCurve: '湿混拉力',
+      dynamicsPressureCharge: '湿混载色', dynamicsPressureDilutionCurve: '湿混稀释', dynamicsPressureAttackCurve: '湿混起笔',
+      dynamicsPressureGradeCurve: '湿混层次', dynamicsPressureBlurCurve: '湿混模糊'
+    };
+    /* 【第385轮（作者：Lead，第399轮事故后重新落地）】Procreate 副笔混合在画世界 13 个混合模式里
+       没有对应项的有 9 个（screen/add/exclusion/hardLight/color/luminosity/hue/saturation/softLight）。
+       写出的值仍是 normal（保持既有行为不变），但报告必须说清楚，不能静默降级。
+       只做「如实告知」，不写近似映射：近似值没有实画依据。 */
+    const DUAL_BLEND_ZH = {
+      screen: '滤色', add: '线性减淡（添加）', exclusion: '排除', hardLight: '强光',
+      color: '颜色', luminosity: '明度', hue: '色相', saturation: '饱和度', softLight: '柔光'
+    };
+    /* 【第443轮（作者：Lead）】副混合损失报告改正：改前说「画世界无对应模式，已按正常写入」，
+       但写侧并不写「正常」—— 双笔被**烘焙进主笔笔尖**，按 `PROCREATE_BAKED_DUAL_MODES` 的族合成。
+       改前那张表只有 3 条，其余码落到 BRU 编号数组上（difference→screen、subtract→multiply…），
+       报告文案与实际行为两头都对不上。现在：能精确表达的说「按 X 合成」，只能近似的说「近似为 X」。 */
+    const BAKED_FAMILY_ZH = {
+      nrml: '正常（并集）', mltp: '正片叠底', drkn: '变暗', scrn: '滤色', add: '线性减淡（加法）',
+      lghn: '变亮', ovrl: '叠加', sub: '减去', diff: '差值', excl: '排除'
+    };
+    const BAKED_FAMILY_APPROX_ZH = {
+      div: '滤色', cdiv: '滤色', hrdl: '叠加', sftl: '叠加',
+      nrml_only_color: '正常（颜色/明度在单 alpha 通道无对应）'
+    };
+    function dualBlendReport(b, target) {
+      if (!b || target !== 'bru') return [];
+      if (b.source !== 'procreate' || !b.dualOn) return [];
+      const name = bru.dualBlendUnmappedName ? bru.dualBlendUnmappedName(b.procreateDualBlendMode) : null;
+      if (!name) return [];
+      const code = Number(b.procreateDualBlendMode);
+      const fam = dualBlendCode(code, 'procreate') || 'mltp';
+      const approx = BAKED_FAMILY_APPROX_ZH[fam];
+      const label = '副笔混合「' + (DUAL_BLEND_ZH[name] || name) + '」（Procreate ' + code + '）';
+      if (approx) {
+        return [{
+          kept: false,
+          text: label + '：画世界无该模式，烘焙时近似为「' + approx + '」'
+        }];
+      }
+      return [{
+        kept: false,
+        text: label + '：画世界无该模式，已按「' + (BAKED_FAMILY_ZH[fam] || fam) + '」合成进主笔笔尖'
+      }];
+    }
+    /* 【第399轮（作者：Lead）】画布混合（f69）无对应项时必须进损失报告 —— 第389轮全 12 项标定后，
+       剩下的强光(12)/排除(5)/滤色(2)… 在画世界没有对应 f69，写侧按 normal 落库，
+       这里如实告知，不静默降级（与 dualBlendReport 同构）。 */
+    function canvasBlendReport(b, target) {
+      if (!b || target !== 'bru') return [];
+      if (b.source !== 'procreate') return [];
+      const name = hsjModel.canvasBlendUnmappedName ? hsjModel.canvasBlendUnmappedName(b) : null;
+      if (!name) return [];
+      return [{
+        kept: false,
+        text: '画布混合「' + name + '」（Procreate ' + Number(b.blendMode) + '）：画世界无对应模式，已按「正常」写出'
+      }];
+    }
+    function pressureCurveReport(b, target) {
+      const curves = b && b.procreatePressureCurves;
+      if (!curves || typeof curves !== 'object') return [];
+      return Object.keys(curves).sort().map(function (key) {
+        const label = '压感曲线·' + (PRESSURE_CURVE_LABELS[key] || key);
+        const sizeOrOpacity = key === 'dynamicsPressureSizeCurve' || key === 'dynamicsPressureOpacityCurve';
+        if (target === 'brushset' || target === 'brush') return { kept: true, text: label + '：原生结构' };
+        if (sizeOrOpacity && target === 'kbundle') return { kept: false, text: label + '：近似（Krita 传感器曲线，只换形状）' };
+        if (sizeOrOpacity && target === 'myb') return { kept: false, text: label + '：近似（MyPaint 压力输入折线）' };
+        return { kept: false, text: label + '：丢失（目标格式没有对应曲线）' };
+      });
+    }
+  
+    function brushLossReport(brushList, targets, opts) {
+      const NL = String.fromCharCode(10);
+      if (!Array.isArray(targets)) targets = [targets]; // 防呆：传字符串时按字符迭代会生成逐字符假报告
+      const fields = [
+        ['尺寸', 'sizePx', function (v) { return Math.round(v) + 'px'; }],
+        ['间距', 'spacingPct', formatSpacingPercent],
+        ['角度', 'angle', function (v) { return Math.round(v) + '°'; }],
+        ['圆度', 'roundness', function (v) { return Math.round(v) + '%'; }],
+        ['水平翻转', 'flipX', function () { return '开'; }],
+        ['垂直翻转', 'flipY', function () { return '开'; }],
+        ['不透明度', 'opacity', function (v) { return Math.round(v * 100) + '%'; }],
+        ['流量', 'flowPct', function (v) { return Math.round(v * 100) + '%'; }],
+        ['硬度', 'hardness', function (v) { return Math.round(v * 100) + '%'; }],
+        ['最小直径', 'minSizeRatio', function (v) { return Math.round(v * 100) + '%'; }],
+        ['最小不透明度', 'minOpacityRatio', function (v) { return Math.round(v * 100) + '%'; }],
+        ['大小随机', 'sizeJitterPct', function (v) { return Math.round(v) + '%'; }],
+        ['角度随机', 'angleJitterDeg', function (v) { return Math.round(v) + '°'; }],
+        ['散布', 'scatterPct', function (v) { return Math.round(v) + '%'; }],
+        ['散布数量', 'scatterCount', function (v) { return String(Math.round(v)); }],
+        ['纹理', 'textureDepth', function (v) { return '深度' + Math.round(v * 100) + '%'; }],
+        ['压感尺寸', 'pressureSize', function () { return '开'; }],
+        ['压感不透明度', 'pressureOpacity', function () { return '开'; }],
+        ['锥度', 'taperOn', function () { return '开'; }],
+        ['湿边', 'wetEdgesOn', function () { return '开'; }],
+        ['混色/涂抹', 'smudgeOn', function () { return '开'; }],
+        ['橡皮模式', 'eraser', function () { return '开'; }],
+        ['颜色动态', 'colorDynamicsOn', function () { return '开'; }],
+        ['平滑', 'smoothingStrength', function (v) { return Math.round(v * 100) + '%'; }],
+        ['毛刷笔尖', 'bristle', function (v) { return v.shapeName === 'flatPoint' ? '平点形（扁凿近似）' : (v.shapeName === 'roundDull' ? '圆钝形' : ('形状' + v.shape)); }],
+        ['侵蚀/喷枪笔尖', 'dTips', function (v) { return (v.kind === 'erodible' ? '侵蚀·' : '喷枪·') + (v.shapeName || v.shape); }],
+        ['双笔刷', 'dualOn', function () { return '开'; }],
+        /* 【第279轮】锥度起笔/收笔长度：BRU 原生有（f75/f76，0~8 刻度），Procreate/ABR 的单位与语义
+           不同（0~1，且默认值 0.2/0.3），本轮不做换算映射；但**不能静默丢**，进报告里明说。 */
+        ['锥度起笔长度', 'taperStartLength', function (v) { return String(Math.round(v * 100) / 100); }],
+        ['锥度收笔长度', 'taperEndLength', function (v) { return String(Math.round(v * 100) / 100); }]
+      ];
+      const support = {
+        sut: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','纹理','双笔刷'],
+        mtd: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','纹理','双笔刷'],
+        abr: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理','压感尺寸','压感不透明度','湿边','平滑','双笔刷'],
+        bru: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理','压感尺寸','压感不透明度','锥度','湿边','混色/涂抹','颜色动态','平滑'],
+        brushset: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理','压感尺寸','压感不透明度','锥度','湿边','混色/涂抹','颜色动态','平滑'],
+        brush: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理','压感尺寸','压感不透明度','锥度','湿边','混色/涂抹','颜色动态','平滑'],
+        kbundle: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','散布','纹理','压感尺寸','压感不透明度','混色/涂抹','颜色动态'],
+        gbr: ['尺寸','间距','硬度'], gih: ['尺寸','间距','硬度'],
+        myb: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','硬度','最小直径','最小不透明度','大小随机','散布','压感尺寸','压感不透明度','混色/涂抹','颜色动态'],
+        painter: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','大小随机','散布'], sai2: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','压感尺寸','压感不透明度','大小随机','角度随机','散布','散布数量','数量随机','圆度随机','湿边','混色/涂抹','颜色动态','前背景色随机','色相随机','饱和度随机','亮度随机','平滑','纹理深度'], png: ['尺寸','间距','角度','圆度','不透明度'],
+        medibang: ['尺寸','不透明度','最小直径','压感尺寸','压感不透明度'], mbini: ['尺寸','不透明度','最小直径','压感尺寸','压感不透明度'],
+        gobrush: ['尺寸','间距','不透明度','最小直径','最小不透明度','流量','散布','纹理'],
+        gopaint_set: ['尺寸','间距','不透明度','散布','纹理'], gopaint_abr: ['尺寸','间距','不透明度','纹理']
+      };
+      const reason = {
+        abr: 'ABR 支持这些；纹理需配合 .pat 图案（目标 PS 里要有同名图案）',
+        bru: '规则软网点可写入独立原纹理；匹配到的内置纹理可直接引用。其它自定义纹理按选项烘焙，实际笔触需验证',
+        brushset: 'Procreate 原生双笔刷、倾斜/速度分开写出；不同引擎效果需验证',
+        brush: 'Procreate 原生双笔刷、倾斜/速度分开写出；不同引擎效果需验证',
+        kbundle: 'Krita 6 元组曲线/颜色率未映射',
+        gbr: 'GIMP 格式只有「笔尖 + 间距 + 硬度」',
+        gih: 'GIMP 管道格式只有「笔尖 + 间距 + 硬度」',
+        myb: '当前MyPaint导出不写入自定义采样笔尖、双笔或纹理图；速度/倾斜未映射',
+        painter: 'Painter写出基础XML和有损JPEG笔尖；独立材质及复杂引擎未还原',
+        sai2: 'SAI2输出 SAIv2/settings 目录树（拖进去即用）；参数记录仅为兼容文本，新版原生.saitdat工具预设尚未验证',
+        png: 'PNG 只导出笔尖图 + 参数文本',
+        medibang: 'MediBang 只写基础字段', mbini: 'MediBang 云笔刷只写基础字段',
+        gobrush: '天生会画保留原样单支，重建映射主要数值和已知独立压力曲线；原生笔触待验证',
+        gopaint_set: '天生会画组写了主要数值参数',
+        gopaint_abr: '天生会画 ABR 只写基础参数'
+      };
+      const lines = [];
+      lines.push('转换差异报告（参数级，自动生成）');
+      lines.push('========================================');
+      lines.push('状态：原样保留 / 原生结构 / 参数映射 / 近似 / 未完整写入 / 丢失');
+      lines.push('说明：参数映射不保证笔触一致；ABR/Procreate 支持原生双笔刷，画世界默认输出单支内嵌副笔尖（另可选主笔+辅助条目）。');
+      lines.push('');
+      for (const requestedTarget of targets) {
+        const target = reportTarget(requestedTarget);
+        const keep = support[target] || [];
+        const rawCache = new WeakMap();
+        if (target === 'sut') brushList.forEach(function (b) { rawCache.set(b, !!rawSutGroup(b, brushList, opts)); });
+        lines.push('【目标格式：' + (requestedTarget === 'udongman' ? '优动漫 / CSP（ABR兼容）' : requestedTarget === 'udongman_sut' ? '优动漫 / CSP 原生 .sut（实验）' : requestedTarget === 'udongman_mtd' ? '优动漫 / .mtd 绘画助手包（实验）' : target) + '】');
+        if (requestedTarget === 'udongman') lines.push('  兼容说明：导出ABR，不是原生SUT；在子工具面板导入，动态/混色/双笔/纹理效果需目标软件核对。');
+        if (requestedTarget === 'udongman_sut') lines.push(brushList.every(function (b) { return rawSutGroup(b, brushList, opts); }) ? '  兼容说明：原生 SUT 完整选择且未改动，整个文件原样保留。' : '  兼容说明：原生SUT导出（实验）；未改动的完整原生SUT可原样保留；重建时有图主笔尖/纹理写入单色素材，无笔尖图时用内置圆形；压感等动态、彩色和复杂混合尚未还原。');
+        if (requestedTarget === 'udongman_mtd') lines.push('  兼容说明：.mtd=zip+sut绘画助手素材包（实验，未真机验证）；素材与参数限制同.sut目标；无笔尖图时用内置圆形；如绘画助手拒绝导入请改用.sut或ABR兼容目标。');
+        if (reason[target]) lines.push('  说明：' + reason[target]);
+        let lostTotal = 0, keptTotal = 0, manualTotal = 0;
+        brushList.forEach(function (b, i) {
+          const has = [], lost = [], manual = [];
+          for (const f of sai2ReportFields(fields, target)) {
+            const v = b[f[1]];
+            const present = v !== undefined && v !== null && v !== '' && v !== false;
+            if (!present) continue;
+            let text = f[2] ? f[2](v) : String(v);
+            if (f[0] === '双笔刷') text = dualDesc(b);
+            if (f[1] === 'angleJitterDeg' && b.source === 'abr') text = Math.round(v) + '%（PS）';
+            const status = conversionStatus(b, target, f[1], keep.indexOf(f[0]) >= 0, opts, rawCache);
+            if (status === '未启用') continue;
+            const entry = f[0] + '(' + text + ')：' + status;
+            if (/^(兼容参数|配套)/.test(status)) { manual.push(entry); manualTotal++; }
+            else if (/^(原样|原生|参数映射)/.test(status)) { has.push(entry); keptTotal++; }
+            else { lost.push(entry); lostTotal++; }
+          }
+          /* 【第302轮（作者：Claude）R302-04】Procreate 自定义压感曲线：以前不读，这里逐条说清去向 */
+          pressureCurveReport(b, target).forEach(function (e) {
+            if (e.kept) { has.push(e.text); keptTotal++; } else { lost.push(e.text); lostTotal++; }
+          });
+          dualBlendReport(b, target).forEach(function (e) {
+            if (e.kept) { has.push(e.text); keptTotal++; } else { lost.push(e.text); lostTotal++; }
+          });
+          canvasBlendReport(b, target).forEach(function (e) {
+            if (e.kept) { has.push(e.text); keptTotal++; } else { lost.push(e.text); lostTotal++; }
+          });
+          lines.push('  ' + (i + 1) + '. ' + (b.name || '未命名'));
+          /* 【第190轮】内置纹理库补位要在参数报告里明说：只有 textureGray 带
+             builtinTexture 时才加这一行；源文件自带像素（_patternPixels / grain 等）
+             与无纹理都不加，避免把用户自己的纹理误标成「画世界自带」。 */
+          const texSrc = textureGray(b);
+          if (texSrc && texSrc.builtinTexture) {
+            lines.push('     纹理：内置库 ' + texSrc.builtinTexture + '（画世界自带，非源文件自带像素）');
+          }
+          lines.push('     写入：' + (has.length ? has.join('、') : '（基础字段）'));
+          if (lost.length) lines.push('     丢失：' + lost.join('、'));
+          if (manual.length) lines.push('     旁带/手动设置：' + manual.join('、'));
+        });
+        lines.push('  小结：写入参数 ' + keptTotal + ' 项，近似/未完整写入/丢失 ' + lostTotal + ' 项' + (manualTotal ? '，另有旁带/手动设置 ' + manualTotal + ' 项' : ''));
+        if (requestedTarget === 'udongman') lines.push('  手动补全建议：通过子工具/工具组面板导入ABR后检查尺寸、间距与纹理，不把PS图案安装步骤视为优动漫原生流程。');
+        else if (requestedTarget === 'udongman_sut' && !brushList.every(function (b) { return rawSutGroup(b, brushList, opts); })) lines.push('  手动补全建议：重建的笔刷导入后核对素材、纹理强度/比例，压感等动态在「子工具详情」面板手动开启。');
+        else if (requestedTarget === 'udongman_mtd') lines.push('  手动补全建议：双击 .mtd 用绘画助手导入，核对素材及动态；如绘画助手拒绝导入请改用 .sut 或 ABR 兼容目标。');
+        else if (MANUAL_ADVICE[target]) lines.push('  手动补全建议：' + MANUAL_ADVICE[target]);
+        lines.push('');
+      }
+      return lines.join(NL);
+    }
+
+    return {
+      makeInstallScripts,
+      conversionStatus,
+      buildCompareHtml,
+      tipSourceAudit,
+      tipSourceHint,
+      canvasBlendReport,
+      brushLossReport
+    };
+  }
+
+  const api = { create };
+  if (typeof module !== "undefined" && module.exports && typeof process !== "undefined") module.exports = api;
+  else root.BC = Object.assign(root.BC || {}, { convertReport: api });
+})(typeof globalThis !== "undefined" ? globalThis : this);

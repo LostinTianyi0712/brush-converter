@@ -159,6 +159,126 @@
     return out;
   };
 
+  /* ---------- 跨格式双笔刷混合模式单一事实源（第469轮收拢） ----------
+     统一 abr.js / bru.js / procreate.js / convert.js 四处双笔混合码与别名映射。 */
+  const DUAL_BLEND_PROCREATE_NAMES = Object.freeze([
+    'normal', 'multiply', 'screen', 'add', 'lighten', 'exclusion',
+    'difference', 'subtract', 'linearBurn', 'colorDodge', 'colorBurn', 'overlay',
+    'hardLight', 'color', 'luminosity', 'hue', 'saturation', 'softLight',
+    'darken', 'darken', 'lighten', 'colorDodge', 'overlay', 'overlay',
+    'overlay', 'hardMix', 'divide', 'normal', 'normal'
+  ]);
+  const DUAL_BLEND_PROCREATE_UNMAPPED_BRU = Object.freeze([2, 3, 5, 12, 13, 14, 15, 16, 17]);
+  const DUAL_BLEND_BRU_NAMES = Object.freeze([
+    'normal', 'multiply', 'darken', 'colorBurn', 'linearBurn',
+    'lighten', 'colorDodge', 'overlay', 'hardMix', 'difference', 'subtract', 'divide', 'linearHeight'
+  ]);
+  const DUAL_BLEND_BRU_INDEX = (function () {
+    const map = {};
+    for (let i = 0; i < DUAL_BLEND_BRU_NAMES.length; i++) map[DUAL_BLEND_BRU_NAMES[i].toLowerCase()] = i;
+    return Object.freeze(map);
+  })();
+  const DUAL_BLEND_ALIASES = Object.freeze({
+    nrml: 'normal', normal: 'normal',
+    mltp: 'multiply', multiply: 'multiply',
+    drkn: 'darken', darken: 'darken',
+    cbrn: 'colorburn', colorburn: 'colorburn',
+    lbrn: 'linearburn', linearburn: 'linearburn',
+    lghn: 'lighten', lighten: 'lighten',
+    scrn: 'screen', screen: 'screen',
+    cldg: 'colordodge', cddg: 'colordodge', cdiv: 'colordodge', colordodge: 'colordodge',
+    add: 'lineardodge', lddg: 'lineardodge', lineardodge: 'lineardodge',
+    ovrl: 'overlay', overlay: 'overlay',
+    sftl: 'softlight', softlight: 'softlight',
+    hrdl: 'hardlight', hardlight: 'hardlight',
+    hmix: 'hardmix', hardmix: 'hardmix',
+    diff: 'difference', dfrn: 'difference', difference: 'difference',
+    xclu: 'exclusion', excl: 'exclusion', exclusion: 'exclusion',
+    sub: 'subtract', sbtr: 'subtract', subtract: 'subtract',
+    div: 'divide', divide: 'divide',
+    lhgt: 'linearheight', hght: 'linearheight', linearheight: 'linearheight'
+  });
+  const DUAL_BLEND_PROCREATE_CODES = Object.freeze({
+    nrml: 0, normal: 0, mltp: 1, multiply: 1, scrn: 2, screen: 2,
+    add: 3, lineardodge: 3, lddg: 3, lghn: 4, lighten: 4, excl: 5, xclu: 5, exclusion: 5,
+    dfrn: 6, diff: 6, difference: 6, sub: 7, sbtr: 7, subtract: 7, linearburn: 8, lbrn: 8,
+    cddg: 9, cldg: 9, colordodge: 9, cbrn: 10, colorburn: 10, ovrl: 11, overlay: 11,
+    hrdl: 12, hardlight: 12, sftl: 17, softlight: 17, drkn: 19, darken: 19,
+    hmix: 25, hardmix: 25, div: 26, divide: 26
+  });
+  const DUAL_BLEND_ABR_ENUMS = Object.freeze({
+    normal: 'Nrml', darken: 'Drkn', multiply: 'Mltp', colorburn: 'CBrn', linearburn: 'lBrn',
+    lighten: 'Lghn', screen: 'Scrn', colordodge: 'Cldg', lineardodge: 'Lddg', hardmix: 'hMix',
+    overlay: 'Ovrl', softlight: 'SftL', hardlight: 'HrdL', difference: 'Diff', exclusion: 'Xclu',
+    subtract: 'Sbtr', divide: 'div ', linearheight: 'hMix'
+  });
+  const DUAL_BLEND_PROCREATE_BAKE = Object.freeze({
+    0: 'nrml', 27: 'nrml', 28: 'nrml',
+    1: 'mltp', 10: 'cbrn', 18: 'drkn', 19: 'drkn', 8: 'lbrn',
+    2: 'scrn', 3: 'add', 4: 'lghn', 20: 'lghn', 9: 'cdiv', 21: 'cdiv', 26: 'div',
+    5: 'excl', 6: 'diff', 7: 'sub',
+    11: 'ovrl', 22: 'ovrl', 23: 'ovrl', 24: 'ovrl', 12: 'hrdl', 17: 'sftl', 25: 'hmix',
+    13: 'nrml', 14: 'nrml', 15: 'nrml', 16: 'nrml'
+  });
+  const DUAL_BLEND_PROCREATE_BAKE_LEGACY = Object.freeze({ 1: 'mltp', 11: 'ovrl', 19: 'drkn' });
+  const DUAL_BLEND_CANONICAL_TO_BAKE = Object.freeze({
+    normal: 'nrml', multiply: 'mltp', darken: 'drkn', linearburn: 'lbrn', colorburn: 'cbrn',
+    screen: 'scrn', lineardodge: 'add', lighten: 'lghn', colordodge: 'cdiv', divide: 'div',
+    subtract: 'sub', difference: 'diff', exclusion: 'excl', overlay: 'ovrl',
+    hardlight: 'hrdl', softlight: 'sftl', hardmix: 'hmix'
+  });
+  function normalizeDualKey(value) {
+    return String(value === undefined || value === null ? '' : value).toLowerCase().replace(/[^a-z]/g, '');
+  }
+  function canonicalDualBlendName(value) {
+    const k = normalizeDualKey(value);
+    return DUAL_BLEND_ALIASES[k] || k;
+  }
+  ir.DUAL_BLEND = Object.freeze({
+    PROCREATE_NAMES: DUAL_BLEND_PROCREATE_NAMES,
+    PROCREATE_UNMAPPED_BRU: DUAL_BLEND_PROCREATE_UNMAPPED_BRU,
+    PROCREATE_CODES: DUAL_BLEND_PROCREATE_CODES,
+    BRU_NAMES: DUAL_BLEND_BRU_NAMES,
+    ALIASES: DUAL_BLEND_ALIASES,
+    canonicalName: canonicalDualBlendName,
+    toBruCode: function (value, fallback) {
+      if (typeof value === 'number') value = DUAL_BLEND_PROCREATE_NAMES[value];
+      const key = canonicalDualBlendName(value);
+      const index = DUAL_BLEND_BRU_INDEX[key];
+      return index !== undefined ? index : (typeof fallback === 'number' ? fallback : 0);
+    },
+    toProcreateCode: function (value) {
+      const k = normalizeDualKey(value);
+      if (DUAL_BLEND_PROCREATE_CODES[k] !== undefined) return DUAL_BLEND_PROCREATE_CODES[k];
+      const canon = DUAL_BLEND_ALIASES[k];
+      return (canon && DUAL_BLEND_PROCREATE_CODES[canon] !== undefined) ? DUAL_BLEND_PROCREATE_CODES[canon] : 0;
+    },
+    toAbrEnum: function (value, fallback) {
+      const canon = canonicalDualBlendName(value === undefined || value === null || value === '' ? (fallback || 'hardMix') : value);
+      return DUAL_BLEND_ABR_ENUMS[canon] || fallback || 'hMix';
+    },
+    toBakeFamily: function (m, source, legacy) {
+      if (m === undefined || m === null || m === '') return '';
+      if (typeof m === 'number') {
+        if (source === 'procreate') {
+          const tbl = legacy ? DUAL_BLEND_PROCREATE_BAKE_LEGACY : DUAL_BLEND_PROCREATE_BAKE;
+          if (tbl[m]) return tbl[m];
+          if (!legacy) return 'mltp';
+        }
+        return ['nrml', 'drkn', 'mltp', 'drkn', 'mltp', 'lghn', 'scrn', 'mltp', 'ovrl', 'mltp', 'mltp', 'mltp'][m] || '';
+      }
+      const s = normalizeDualKey(m);
+      const canon = DUAL_BLEND_ALIASES[s] || s;
+      if (DUAL_BLEND_CANONICAL_TO_BAKE[canon]) return DUAL_BLEND_CANONICAL_TO_BAKE[canon];
+      if (s.indexOf('nrml') >= 0 || s.indexOf('normal') >= 0) return 'nrml';
+      if (s.indexOf('scrn') >= 0 || s.indexOf('screen') >= 0) return 'scrn';
+      if (s.indexOf('lghn') >= 0 || s.indexOf('lighten') >= 0) return 'lghn';
+      if (s.indexOf('ovrl') >= 0 || s.indexOf('overlay') >= 0) return 'ovrl';
+      if (s.indexOf('drkn') >= 0 || s.indexOf('darken') >= 0) return 'drkn';
+      return '';
+    }
+  });
+
   if (typeof module !== 'undefined' && module.exports && typeof process !== 'undefined') module.exports = ir;
   else root.BC = Object.assign(root.BC || {}, { ir: ir });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
