@@ -28,8 +28,9 @@
   }
   function dualBlendValue(value, fallback) {
     if (typeof value === 'number') value = PRO_DUAL_BLEND_NAMES[value];
-    const aliases = { nrml: 'normal', mltp: 'multiply', drkn: 'darken', cbrn: 'colorburn',
-      lghn: 'lighten', cddg: 'colordodge', ovrl: 'overlay', hmix: 'hardmix', dfrn: 'difference' };
+    const aliases = { nrml: 'normal', mltp: 'multiply', drkn: 'darken', cbrn: 'colorburn', lbrn: 'linearburn',
+      lghn: 'lighten', cddg: 'colordodge', cldg: 'colordodge', ovrl: 'overlay', hmix: 'hardmix',
+      dfrn: 'difference', diff: 'difference', sub: 'subtract', sbtr: 'subtract', div: 'divide', lhgt: 'linearheight', hght: 'linearheight' };
     let key = String(value === undefined ? '' : value).toLowerCase().replace(/[^a-z]/g, '');
     key = aliases[key] || key;
     const index = DUAL_BLEND_NAMES.findIndex(function (name) { return name.toLowerCase() === key; });

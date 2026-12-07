@@ -34,9 +34,10 @@
     return s;
   };
 
+  const HEX_TABLE = Array.from({ length: 256 }, function (_, i) { return (i < 16 ? '0' : '') + i.toString(16); });
   u.toHex = function (b) {
     let s = '';
-    for (let i = 0; i < b.length; i++) s += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+    for (let i = 0; i < b.length; i++) s += HEX_TABLE[b[i]];
     return s;
   };
 
@@ -47,8 +48,13 @@
   };
 
   /* ---------- utf8 ---------- */
+  let _utf8Enc = null;
+  let _utf8Dec = null;
   u.utf8Encode = function (s) {
-    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s);
+    if (typeof TextEncoder !== 'undefined') {
+      if (!_utf8Enc) _utf8Enc = new TextEncoder();
+      return _utf8Enc.encode(s);
+    }
     if (isNode()) return new Uint8Array(Buffer.from(s, 'utf8'));
     const out = [];
     for (let i = 0; i < s.length; i++) {
@@ -67,7 +73,10 @@
   u.utf8Decode = function (b, start, end) {
     start = start || 0; end = end === undefined ? b.length : end;
     const slice = b.subarray(start, end);
-    if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(slice);
+    if (typeof TextDecoder !== 'undefined') {
+      if (!_utf8Dec) _utf8Dec = new TextDecoder('utf-8');
+      return _utf8Dec.decode(slice);
+    }
     if (isNode()) return Buffer.from(slice).toString('utf8');
     let s = '';
     for (let i = 0; i < slice.length;) {
@@ -101,10 +110,24 @@
     return (crc ^ -1) >>> 0;
   };
 
+  let _nodeCrypto = undefined;
+  let _md5K = null;
+  const _md5S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
   u.md5 = function (bytes) {
+    if (isNode()) {
+      if (_nodeCrypto === undefined) {
+        try { _nodeCrypto = require('crypto'); } catch (e) { _nodeCrypto = null; }
+      }
+      if (_nodeCrypto) return _nodeCrypto.createHash('md5').update(bytes).digest('hex');
+    }
     // minimal MD5 (RFC 1321) over Uint8Array -> hex lowercase
-    function add32(a, b) { return (a + b) >>> 0; }
-    function rol(x, n) { return ((x << n) | (x >>> (32 - n))) >>> 0; }
+    if (!_md5K) {
+      _md5K = new Uint32Array(64);
+      for (let i = 0; i < 64; i++) _md5K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+    }
     const msgLen = bytes.length;
     const withOne = new Uint8Array(((msgLen + 8) >> 6) * 64 + 64);
     withOne.set(bytes);
@@ -115,12 +138,7 @@
     dv.setUint32(last - 8, totalBits >>> 0, true);
     dv.setUint32(last - 4, Math.floor(totalBits / 0x100000000), true);
     let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-    const S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
-    const K = new Uint32Array(64);
-    for (let i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+    const S = _md5S, K = _md5K;
     const M = new Uint32Array(16);
     for (let off = 0; off < withOne.length; off += 64) {
       for (let i = 0; i < 16; i++) M[i] = dv.getUint32(off + i * 4, true);
@@ -128,19 +146,20 @@
       for (let i = 0; i < 64; i++) {
         let F, g;
         if (i < 16) { F = (B & C) | (~B & D); g = i; }
-        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
-        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
-        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
-        F = add32(F, add32(A, add32(K[i], M[g])));
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) & 15; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) & 15; }
+        else { F = C ^ (B | ~D); g = (7 * i) & 15; }
+        F = (F + A + K[i] + M[g]) >>> 0;
         A = D; D = C; C = B;
-        B = add32(B, rol(F, S[i]));
+        const s = S[i];
+        B = (B + (((F << s) | (F >>> (32 - s))) >>> 0)) >>> 0;
       }
-      a0 = add32(a0, A); b0 = add32(b0, B); c0 = add32(c0, C); d0 = add32(d0, D);
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
     }
-    function w(x) {
-      return [x & 255, (x >>> 8) & 255, (x >>> 16) & 255, (x >>> 24) & 255];
-    }
-    return u.toHex(new Uint8Array([].concat(w(a0), w(b0), w(c0), w(d0))));
+    return HEX_TABLE[a0 & 255] + HEX_TABLE[(a0 >>> 8) & 255] + HEX_TABLE[(a0 >>> 16) & 255] + HEX_TABLE[(a0 >>> 24) & 255] +
+      HEX_TABLE[b0 & 255] + HEX_TABLE[(b0 >>> 8) & 255] + HEX_TABLE[(b0 >>> 16) & 255] + HEX_TABLE[(b0 >>> 24) & 255] +
+      HEX_TABLE[c0 & 255] + HEX_TABLE[(c0 >>> 8) & 255] + HEX_TABLE[(c0 >>> 16) & 255] + HEX_TABLE[(c0 >>> 24) & 255] +
+      HEX_TABLE[d0 & 255] + HEX_TABLE[(d0 >>> 8) & 255] + HEX_TABLE[(d0 >>> 16) & 255] + HEX_TABLE[(d0 >>> 24) & 255];
   };
 
   /* ---------- ids ---------- */

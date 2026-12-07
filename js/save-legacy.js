@@ -6,12 +6,12 @@
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   function base64FromBytes(bytes) {
-    var s = '';
+    var parts = [];
     var CH = 0x8000;
     for (var i = 0; i < bytes.length; i += CH) {
-      s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CH)));
     }
-    return btoa(s);
+    return btoa(parts.join(''));
   }
 
   /* 手机浏览器：即使 showDirectoryPicker 存在，用户手势/系统策略也常常直接抛错，

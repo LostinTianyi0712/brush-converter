@@ -132,14 +132,74 @@
   const PROCREATE_SPACING_SCALE = Math.SQRT2;
   const PLOT_JITTER_PCT_PER_UNIT = 100 / Math.SQRT2;
 
+  const PROCREATE_CALIB = Object.freeze({
+    MIN_UNCLAMPED_MAX_SIZE: 0.25,     // Procreate 5.4.15 小于此 maxSize 会触发内部下限钳位（64px）
+    SPARSE_TIP_MIN_SPACING_PCT: 20,   // 仅对间距 ≥20% 的链条/花边/印章笔尖做有效包围盒折算
+    SPARSE_TIP_MAX_SPAN_RATIO: 0.72,  // 非透明内容沿笔迹方向占比 <72% 才视为含大片透明留白
+    ALPHA_BBOX_THRESHOLD: 16          // 判定有效笔尖像素的 alpha 下限
+  });
+
+  /* 计算笔尖图沿笔迹方向的有效内容包围盒占比（0..1）。
+     画世界Pro 的链条/花边等装饰笔刷常在 1024² 画布中央只占 25%–35% 宽（四周大片透明留白），
+     画世界按有效图形步进，而 Procreate 按整张 Shape.png 画布宽度的 √2×plotSpacing 步进，
+     直接透传 spacingPct 会导致链条在 Procreate 里拉稀 2.5–3.7 倍而断开。 */
+  function tipAlongSpanRatio(tip, angleDeg) {
+    if (!tip || !(tip.w > 0) || !(tip.h > 0)) return 1;
+    const w = tip.w, h = tip.h;
+    const rgba = tip.rgba, data = tip.data;
+    if (!rgba && !data) return 1;
+    const bpp = tip.bpp || 1;
+    const thr = PROCREATE_CALIB.ALPHA_BBOX_THRESHOLD;
+    let minX = w, maxX = -1, minY = h, maxY = -1;
+    const step = (w >= 512 || h >= 512) ? 2 : 1;
+    for (let y = 0; y < h; y += step) {
+      const row = y * w;
+      for (let x = 0; x < w; x += step) {
+        const idx = row + x;
+        const a = rgba ? rgba[idx * 4 + 3] : (bpp >= 3 ? Math.max(data[idx * bpp], data[idx * bpp + 1], data[idx * bpp + 2]) : data[idx]);
+        if (a > thr) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return 1;
+    const rx = Math.min(1, (maxX - minX + step) / w);
+    const ry = Math.min(1, (maxY - minY + step) / h);
+    const rad = ((Number(angleDeg) || 0) * Math.PI) / 180;
+    const ca = Math.abs(Math.cos(rad)), sa = Math.abs(Math.sin(rad));
+    const along = rx * ca + ry * sa;
+    return Math.max(Math.min(rx, ry), Math.min(Math.max(rx, ry), along));
+  }
+
+  function bruToProcreateSpacingPct(brush) {
+    const base = brush.spacingPct === undefined ? 10 : brush.spacingPct;
+    if (brush.source !== 'bru' || brush._carriedProcreateGrain) return base;
+    if (!(base >= PROCREATE_CALIB.SPARSE_TIP_MIN_SPACING_PCT)) return base;
+    const ratio = tipAlongSpanRatio(brush.tip, brush.angle);
+    if (!(ratio > 0.05 && ratio < PROCREATE_CALIB.SPARSE_TIP_MAX_SPAN_RATIO)) return base;
+    return base * ratio;
+  }
+
   function sizeArchiveParams(brush) {
-    const spacing = Math.max(0, Math.min(10, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / (100 * PROCREATE_SPACING_SCALE)));
+    const effSpacingPct = bruToProcreateSpacingPct(brush);
+    const spacing = Math.max(0, Math.min(10, effSpacingPct / (100 * PROCREATE_SPACING_SCALE)));
     const limit = 1 + 15 * Math.min(1, spacing / 0.02);
     const size = typeof brush.sizePx === 'number' && isFinite(brush.sizePx) && brush.sizePx > 0 ? brush.sizePx : 100;
-    const high = Math.min(limit, Math.max(0.2, size) / 256);
+    const targetHigh = Math.min(limit, Math.max(0.2, size) / 256);
     const pressure = brush.pressureSize === undefined ? brush.pressure : brush.pressureSize;
     const ratio = Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.05 : brush.minSizeRatio));
-    return {paintSize: 1, maxSize: high, minSize: pressure ? high * ratio : 0};
+    const minMax = PROCREATE_CALIB.MIN_UNCLAMPED_MAX_SIZE;
+    // 保持 maxSize >= minMax 并按 nativeSizeDiameter 公式反解 paintSize，避免小笔径被 Procreate 下限钳位。
+    if (brush.source === 'bru' && !brush._carriedProcreateGrain && targetHigh < minMax && limit >= minMax) {
+      const high = minMax;
+      const low = pressure ? targetHigh * ratio : 0;
+      const slider = Math.max(0, Math.min(1, (targetHigh - low) / (high - low)));
+      return { paintSize: slider, maxSize: high, minSize: low };
+    }
+    return { paintSize: 1, maxSize: targetHigh, minSize: pressure ? targetHigh * ratio : 0 };
   }
   function roundnessArchiveParam(brush, range) {
     const span = (range.high - range.low) * range.slider;
@@ -658,6 +718,10 @@
       if (Number.isFinite(ex.opacity) && Number.isFinite(ex.procreateMaxOpacity) &&
           Math.abs(maxOpacity - ex.procreateMaxOpacity) <= 1e-4) {
         brush.opacity = ex.opacity;
+      }
+      if (Number.isFinite(ex.spacingPct) && Number.isFinite(ex.procreatePlotSpacing) &&
+          Math.abs(nv('plotSpacing', 0) - ex.procreatePlotSpacing) <= 1e-4) {
+        brush.spacingPct = ex.spacingPct;
       }
       if (Number.isFinite(ex.hardness)) brush.hardness = ex.hardness;
       if (Number.isFinite(ex.maxSizePx)) brush.maxSizePx = ex.maxSizePx;
@@ -1313,11 +1377,12 @@
   }
 
   // Procreate SilicaBlendMode codes, including the Photoshop aliases accepted by the writer.
-  const dualBlendCodes = Object.freeze({ nrml: 0, normal: 0, mltp: 1, multiply: 1, scrn: 2, screen: 2, add: 3,
-    lghn: 4, lighten: 4, excl: 5, exclusion: 5, dfrn: 6, difference: 6,
-    subtract: 7, linearburn: 8, lbrn: 8, cddg: 9, colordodge: 9, cbrn: 10, colorburn: 10,
-    ovrl: 11, overlay: 11, hrdl: 12, hardlight: 12, sftl: 17, softlight: 17,
-    drkn: 19, darken: 19, hmix: 25, hardmix: 25, divide: 26 });
+  const dualBlendCodes = Object.freeze({ nrml: 0, normal: 0, mltp: 1, multiply: 1, scrn: 2, screen: 2,
+    add: 3, lineardodge: 3, lddg: 3, lghn: 4, lighten: 4, excl: 5, xclu: 5, exclusion: 5,
+    dfrn: 6, diff: 6, difference: 6, sub: 7, sbtr: 7, subtract: 7, linearburn: 8, lbrn: 8,
+    cddg: 9, cldg: 9, colordodge: 9, cbrn: 10, colorburn: 10, ovrl: 11, overlay: 11,
+    hrdl: 12, hardlight: 12, sftl: 17, softlight: 17, drkn: 19, darken: 19,
+    hmix: 25, hardmix: 25, div: 26, divide: 26 });
   function archiveParams(brush, opts) {
     const D = defaultsApi.defaults();
     const sizeParams = sizeArchiveParams(brush);
@@ -1354,8 +1419,9 @@
       renderingModulatedTransfer: bruLowOp ? false : D.renderingModulatedTransfer,
       renderingRecursiveMixing: bruLowOp ? true : D.renderingRecursiveMixing,
       // Procreate 间距允许 >100%（印章笔样本 121%），不要钳到 100；
-      // 第342轮实测点距 = √2 × D × plotSpacing，故写回时除以 √2 与跨格式 1.0×D 对齐。
-      plotSpacing: Math.max(0, Math.min(10, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / (100 * PROCREATE_SPACING_SCALE))),
+      // 第342轮实测点距 = √2 × D × plotSpacing，故写回时除以 √2 与跨格式 1.0×D 对齐；
+      // 画世界链条/花边等大片透明留白笔尖按有效内容包围盒占比折算，避免 Procreate 拉稀断开。
+      plotSpacing: Math.max(0, Math.min(10, bruToProcreateSpacingPct(brush) / (100 * PROCREATE_SPACING_SCALE))),
       // PS 圆度 0% 是合法值（扁线），不要抬到 5%
       shapeRoundness: roundnessArchiveParam(brush, {low:sizeParams.minSize, high:sizeParams.maxSize, slider:sizeParams.paintSize}),
       shapeAngle: ((brush.angle || 0) * Math.PI / 180),
@@ -1596,9 +1662,13 @@
        逐字段 `brushConvBruExtra` + 白名单外的未知字段原样透传。 */
     if (brush.source === 'bru') {
       const bruLowOpExtra = typeof brush.opacity === 'number' && isFinite(brush.opacity) && brush.opacity > 0 && brush.opacity < 1;
+      const rawSpacingPct = brush.spacingPct === undefined ? 10 : brush.spacingPct;
+      const bruScaledSpacingExtra = Math.abs(bruToProcreateSpacingPct(brush) - rawSpacingPct) > 1e-6;
       params.brushConvBruExtra = JSON.stringify({
         opacity: bruLowOpExtra ? brush.opacity : undefined,
         procreateMaxOpacity: bruLowOpExtra ? params.maxOpacity : undefined,
+        spacingPct: bruScaledSpacingExtra ? rawSpacingPct : undefined,
+        procreatePlotSpacing: bruScaledSpacingExtra ? params.plotSpacing : undefined,
         hardness: brush.hardness, maxSizePx: brush.maxSizePx,
         scatterPct: brush.scatterPct, scatterCount: brush.scatterCount,
         antialiasLevel: brush.antialiasLevel,
@@ -2104,7 +2174,7 @@
 
   const api = { isProcreate, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
     unchanged, isValidNativeArchive, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, dualBlendCodes,
-    orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars };
+    orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, PROCREATE_CALIB };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { procreate: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

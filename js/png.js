@@ -75,19 +75,36 @@
       if (ft > 4) throw new Error('PNG 扫描行过滤类型异常：' + ft);
       line.set(raw.subarray(pos, pos + stride));
       pos += stride;
-      for (let x = 0; x < stride; x++) {
-        const a = x >= bpp ? line[x - bpp] : 0;
-        const b = prev[x];
-        const c = x >= bpp ? prev[x - bpp] : 0;
-        let v = line[x];
-        if (ft === 1) v = (v + a) & 255;
-        else if (ft === 2) v = (v + b) & 255;
-        else if (ft === 3) v = (v + ((a + b) >> 1)) & 255;
-        else if (ft === 4) v = (v + paeth(a, b, c)) & 255;
-        line[x] = v;
+      if (ft === 1) {
+        for (let x = bpp; x < stride; x++) line[x] = (line[x] + line[x - bpp]) & 255;
+      } else if (ft === 2) {
+        for (let x = 0; x < stride; x++) line[x] = (line[x] + prev[x]) & 255;
+      } else if (ft === 3) {
+        for (let x = 0; x < bpp; x++) line[x] = (line[x] + (prev[x] >> 1)) & 255;
+        for (let x = bpp; x < stride; x++) line[x] = (line[x] + ((line[x - bpp] + prev[x]) >> 1)) & 255;
+      } else if (ft === 4) {
+        for (let x = 0; x < bpp; x++) line[x] = (line[x] + prev[x]) & 255;
+        for (let x = bpp; x < stride; x++) line[x] = (line[x] + paeth(line[x - bpp], prev[x], prev[x - bpp])) & 255;
       }
       prev.set(line);
       const rowOff = y * w * 4;
+      if (ct === 6 && bd === 8) {
+        out.set(line, rowOff);
+        continue;
+      }
+      if (ct === 2 && bd === 8 && !transparentRgb) {
+        for (let x = 0, si = 0, di = rowOff; x < w; x++, si += 3, di += 4) {
+          out[di] = line[si]; out[di + 1] = line[si + 1]; out[di + 2] = line[si + 2]; out[di + 3] = 255;
+        }
+        continue;
+      }
+      if (ct === 0 && bd === 8 && transparentGray < 0) {
+        for (let x = 0, di = rowOff; x < w; x++, di += 4) {
+          const v = line[x];
+          out[di] = v; out[di + 1] = v; out[di + 2] = v; out[di + 3] = 255;
+        }
+        continue;
+      }
       for (let x = 0; x < w; x++) {
         let r, g, bl, al = 255;
         if (ct === 6) {
@@ -153,70 +170,71 @@
     return out;
   }
 
-  /* Encode RGBA8 -> PNG bytes, with adaptive filtering (chooses best per row) */
-  function encode(width, height, rgba, level) {
-    const stride = width * 4;
+  /* Unified 8-bit PNG encoder (colorType: 6=RGBA, 2=RGB, 0=Grayscale) */
+  function encodeRaw(width, height, src, bpp, colorType, level) {
+    const stride = width * bpp;
     const raw = new Uint8Array((stride + 1) * height);
-    const prev = new Uint8Array(stride);
-    const cand = [new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride)];
+    const zeroRow = new Uint8Array(stride);
     /* 【第283轮·性能】大图用「前 3 行投票选一种滤波，整图沿用」：原实现每行都要生成 5 份候选
        并逐字节打分（2048² RGBA 每张要扫 5×8M 次）。大图相邻行高度相似，整图同一种滤波体积只差几个
        百分点，但省掉 4/5 的扫描；小图（<512²）继续逐行择优，**保证既有黄金样本字节不变**。
        任何 PNG 行滤波都是无损的（解码按行逆变换），像素一定还原。 */
     const adaptiveAllRows = (width * height) < 512 * 512;
     let forced = -1;
+    let cand = null;
     if (!adaptiveAllRows) {
       const probeRows = Math.min(3, height);
       const votes = [0, 0, 0, 0, 0];
-      const probePrev = new Uint8Array(stride);
+      let probePrev = zeroRow;
       for (let y = 0; y < probeRows; y++) {
-        const row = rgba.subarray(y * stride, (y + 1) * stride);
+        const row = src.subarray(y * stride, (y + 1) * stride);
         let bestScore = Infinity, bestFt = 0;
         for (let ft = 0; ft < 5; ft++) {
-          const cb = cand[ft];
           let score = 0;
           for (let x = 0; x < stride; x++) {
-            const aa = x >= 4 ? row[x - 4] : 0;
+            const aa = x >= bpp ? row[x - bpp] : 0;
             const bb = probePrev[x];
-            const c = x >= 4 ? probePrev[x - 4] : 0;
+            const c = x >= bpp ? probePrev[x - bpp] : 0;
             let v;
             if (ft === 0) v = row[x];
             else if (ft === 1) v = (row[x] - aa) & 255;
             else if (ft === 2) v = (row[x] - bb) & 255;
             else if (ft === 3) v = (row[x] - ((aa + bb) >> 1)) & 255;
             else v = (row[x] - paeth(aa, bb, c)) & 255;
-            cb[x] = v;
             score += v < 128 ? v : 256 - v;
           }
           if (score < bestScore) { bestScore = score; bestFt = ft; }
         }
         votes[bestFt]++;
-        probePrev.set(row);
+        probePrev = row;
       }
       let bestVote = -1;
       for (let ft = 0; ft < 5; ft++) if (votes[ft] > bestVote) { bestVote = votes[ft]; forced = ft; }
+    } else {
+      cand = [new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride)];
     }
+    let prev = zeroRow;
     let pos = 0;
     for (let y = 0; y < height; y++) {
-      const row = rgba.subarray(y * stride, (y + 1) * stride);
+      const row = src.subarray(y * stride, (y + 1) * stride);
       if (forced >= 0) {
-        const fb = cand[forced];
-        for (let x = 0; x < stride; x++) {
-          const aa = x >= 4 ? row[x - 4] : 0;
-          const bb = prev[x];
-          const c = x >= 4 ? prev[x - 4] : 0;
-          let v;
-          if (forced === 0) v = row[x];
-          else if (forced === 1) v = (row[x] - aa) & 255;
-          else if (forced === 2) v = (row[x] - bb) & 255;
-          else if (forced === 3) v = (row[x] - ((aa + bb) >> 1)) & 255;
-          else v = (row[x] - paeth(aa, bb, c)) & 255;
-          fb[x] = v;
-        }
         raw[pos++] = forced;
-        raw.set(fb, pos);
+        if (forced === 0) {
+          raw.set(row, pos);
+        } else if (forced === 1) {
+          for (let x = 0; x < bpp; x++) raw[pos + x] = row[x];
+          for (let x = bpp; x < stride; x++) raw[pos + x] = (row[x] - row[x - bpp]) & 255;
+        } else if (forced === 2) {
+          for (let x = 0; x < stride; x++) raw[pos + x] = (row[x] - prev[x]) & 255;
+        } else if (forced === 3) {
+          for (let x = 0; x < bpp; x++) raw[pos + x] = (row[x] - (prev[x] >> 1)) & 255;
+          for (let x = bpp; x < stride; x++) raw[pos + x] = (row[x] - ((row[x - bpp] + prev[x]) >> 1)) & 255;
+        } else {
+          for (let x = 0; x < bpp; x++) raw[pos + x] = (row[x] - prev[x]) & 255;
+          for (let x = bpp; x < stride; x++) raw[pos + x] = (row[x] - paeth(row[x - bpp], prev[x], prev[x - bpp])) & 255;
+        }
         pos += stride;
-        prev.set(row);
+        prev = row;
         continue;
       }
       let best = 0, bestScore = Infinity, bestBuf = null;
@@ -224,9 +242,9 @@
         const cb = cand[ft];
         let score = 0;
         for (let x = 0; x < stride; x++) {
-          const aa = x >= 4 ? row[x - 4] : 0;
+          const aa = x >= bpp ? row[x - bpp] : 0;
           const bb = prev[x];
-          const c = x >= 4 ? prev[x - 4] : 0;
+          const c = x >= bpp ? prev[x - bpp] : 0;
           let v;
           if (ft === 0) v = row[x];
           else if (ft === 1) v = (row[x] - aa) & 255;
@@ -241,13 +259,13 @@
       raw[pos++] = best;
       raw.set(bestBuf, pos);
       pos += stride;
-      prev.set(row);
+      prev = row;
     }
     const ihdr = new Uint8Array(13);
     const dv = new DataView(ihdr.buffer);
     dv.setUint32(0, width, false);
     dv.setUint32(4, height, false);
-    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    ihdr[8] = 8; ihdr[9] = colorType; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
     // 压缩级别：9 在纯 JS pako 下非常慢（512² 约 0.2~0.9s/张），大笔刷库转换会被
     // 拖到几十分钟。默认 6 在体积只增 5~15% 的前提下快约 5 倍；需要极限压缩可显式传 9。
     const idat = zlib.deflate(raw, level === undefined ? 6 : level);
@@ -257,216 +275,21 @@
       crcChunk('IDAT', idat),
       crcChunk('IEND', new Uint8Array(0))
     ]);
+  }
+
+  /* Encode RGBA8 -> PNG bytes, with adaptive filtering (chooses best per row) */
+  function encode(width, height, rgba, level) {
+    return encodeRaw(width, height, rgba, 4, 6, level);
   }
 
   /* Encode an 8-bit RGB image (no alpha; GoPaint grain resources use this) */
   function encodeRgb(width, height, rgb, level) {
-    const stride = width * 3;
-    const raw = new Uint8Array((stride + 1) * height);
-    const prev = new Uint8Array(stride);
-    const cand = [new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride)];
-    const src = rgb;
-    /* 【第283轮·性能】与 encode 同策略：大图（≥512²）用「前 3 行投票选一种滤波，整图沿用」，
-       省掉 4/5 的逐行扫描；小图继续逐行择优，保证既有黄金样本字节不变。滤波无损，像素必然还原。 */
-    const adaptiveAllRows = (width * height) < 512 * 512;
-    let forced = -1;
-    if (!adaptiveAllRows) {
-      const probeRows = Math.min(3, height);
-      const votes = [0, 0, 0, 0, 0];
-      const probePrev = new Uint8Array(stride);
-      for (let y = 0; y < probeRows; y++) {
-        const row = src.subarray(y * stride, (y + 1) * stride);
-        let bestScore = Infinity, bestFt = 0;
-        for (let ft = 0; ft < 5; ft++) {
-          const b = cand[ft];
-          let score = 0;
-          for (let x = 0; x < stride; x++) {
-            const a = x >= 3 ? row[x - 3] : 0;
-            const bb = probePrev[x];
-            const c = x >= 3 ? probePrev[x - 3] : 0;
-            let v;
-            if (ft === 0) v = row[x];
-            else if (ft === 1) v = (row[x] - a) & 255;
-            else if (ft === 2) v = (row[x] - bb) & 255;
-            else if (ft === 3) v = (row[x] - ((a + bb) >> 1)) & 255;
-            else v = (row[x] - paeth(a, bb, c)) & 255;
-            b[x] = v;
-            score += v < 128 ? v : 256 - v;
-          }
-          if (score < bestScore) { bestScore = score; bestFt = ft; }
-        }
-        votes[bestFt]++;
-        probePrev.set(row);
-      }
-      let bestVote = -1;
-      for (let ft = 0; ft < 5; ft++) if (votes[ft] > bestVote) { bestVote = votes[ft]; forced = ft; }
-    }
-    let pos = 0;
-    for (let y = 0; y < height; y++) {
-      const row = src.subarray(y * stride, (y + 1) * stride);
-      if (forced >= 0) {
-        const fb = cand[forced];
-        for (let x = 0; x < stride; x++) {
-          const a = x >= 3 ? row[x - 3] : 0;
-          const bb = prev[x];
-          const c = x >= 3 ? prev[x - 3] : 0;
-          let v;
-          if (forced === 0) v = row[x];
-          else if (forced === 1) v = (row[x] - a) & 255;
-          else if (forced === 2) v = (row[x] - bb) & 255;
-          else if (forced === 3) v = (row[x] - ((a + bb) >> 1)) & 255;
-          else v = (row[x] - paeth(a, bb, c)) & 255;
-          fb[x] = v;
-        }
-        raw[pos++] = forced;
-        raw.set(fb, pos);
-        pos += stride;
-        prev.set(row);
-        continue;
-      }
-      let best = 0, bestScore = Infinity, bestBuf = null;
-      for (let ft = 0; ft < 5; ft++) {
-        const b = cand[ft];
-        let score = 0;
-        for (let x = 0; x < stride; x++) {
-          const a = x >= 3 ? row[x - 3] : 0;
-          const bb = prev[x];
-          const c = x >= 3 ? prev[x - 3] : 0;
-          let v;
-          if (ft === 0) v = row[x];
-          else if (ft === 1) v = (row[x] - a) & 255;
-          else if (ft === 2) v = (row[x] - bb) & 255;
-          else if (ft === 3) v = (row[x] - ((a + bb) >> 1)) & 255;
-          else v = (row[x] - paeth(a, bb, c)) & 255;
-          b[x] = v;
-          score += v < 128 ? v : 256 - v;
-        }
-        if (score < bestScore) { bestScore = score; best = ft; bestBuf = b; }
-      }
-      raw[pos++] = best;
-      raw.set(bestBuf, pos);
-      pos += stride;
-      prev.set(row);
-    }
-    const ihdr = new Uint8Array(13);
-    const dv = new DataView(ihdr.buffer);
-    dv.setUint32(0, width, false);
-    dv.setUint32(4, height, false);
-    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-    // 压缩级别：9 在纯 JS pako 下非常慢（512² 约 0.2~0.9s/张），大笔刷库转换会被
-    // 拖到几十分钟。默认 6 在体积只增 5~15% 的前提下快约 5 倍；需要极限压缩可显式传 9。
-    const idat = zlib.deflate(raw, level === undefined ? 6 : level);
-    return util.concat([
-      new Uint8Array(PNG_SIG),
-      crcChunk('IHDR', ihdr),
-      crcChunk('IDAT', idat),
-      crcChunk('IEND', new Uint8Array(0))
-    ]);
+    return encodeRaw(width, height, rgb, 3, 2, level);
   }
 
   /* Encode an 8-bit grayscale image (Procreate Shape.png convention: white = opaque) */
   function encodeGray(width, height, gray, level) {
-    const stride = width;
-    const raw = new Uint8Array((stride + 1) * height);
-    const prev = new Uint8Array(stride);
-    const cand = [new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride), new Uint8Array(stride)];
-    const src = gray;
-    /* 【第283轮·性能】与 encode 同策略：大图（≥512²）用「前 3 行投票选一种滤波，整图沿用」，
-       省掉 4/5 的逐行扫描；小图继续逐行择优，保证既有黄金样本字节不变。滤波无损，像素必然还原。 */
-    const adaptiveAllRows = (width * height) < 512 * 512;
-    let forced = -1;
-    if (!adaptiveAllRows) {
-      const probeRows = Math.min(3, height);
-      const votes = [0, 0, 0, 0, 0];
-      const probePrev = new Uint8Array(stride);
-      for (let y = 0; y < probeRows; y++) {
-        const row = src.subarray(y * stride, (y + 1) * stride);
-        let bestScore = Infinity, bestFt = 0;
-        for (let ft = 0; ft < 5; ft++) {
-          const b = cand[ft];
-          let score = 0;
-          for (let x = 0; x < stride; x++) {
-            const a = x >= 1 ? row[x - 1] : 0;
-            const bb = probePrev[x];
-            const c = x >= 1 ? probePrev[x - 1] : 0;
-            let v;
-            if (ft === 0) v = row[x];
-            else if (ft === 1) v = (row[x] - a) & 255;
-            else if (ft === 2) v = (row[x] - bb) & 255;
-            else if (ft === 3) v = (row[x] - ((a + bb) >> 1)) & 255;
-            else v = (row[x] - paeth(a, bb, c)) & 255;
-            b[x] = v;
-            score += v < 128 ? v : 256 - v;
-          }
-          if (score < bestScore) { bestScore = score; bestFt = ft; }
-        }
-        votes[bestFt]++;
-        probePrev.set(row);
-      }
-      let bestVote = -1;
-      for (let ft = 0; ft < 5; ft++) if (votes[ft] > bestVote) { bestVote = votes[ft]; forced = ft; }
-    }
-    let pos = 0;
-    for (let y = 0; y < height; y++) {
-      const row = src.subarray(y * stride, (y + 1) * stride);
-      if (forced >= 0) {
-        const fb = cand[forced];
-        for (let x = 0; x < stride; x++) {
-          const a = x >= 1 ? row[x - 1] : 0;
-          const bb = prev[x];
-          const c = x >= 1 ? prev[x - 1] : 0;
-          let v;
-          if (forced === 0) v = row[x];
-          else if (forced === 1) v = (row[x] - a) & 255;
-          else if (forced === 2) v = (row[x] - bb) & 255;
-          else if (forced === 3) v = (row[x] - ((a + bb) >> 1)) & 255;
-          else v = (row[x] - paeth(a, bb, c)) & 255;
-          fb[x] = v;
-        }
-        raw[pos++] = forced;
-        raw.set(fb, pos);
-        pos += stride;
-        prev.set(row);
-        continue;
-      }
-      let best = 0, bestScore = Infinity, bestBuf = null;
-      for (let ft = 0; ft < 5; ft++) {
-        const b = cand[ft];
-        let score = 0;
-        for (let x = 0; x < stride; x++) {
-          const a = x >= 1 ? row[x - 1] : 0;
-          const bb = prev[x];
-          const c = x >= 1 ? prev[x - 1] : 0;
-          let v;
-          if (ft === 0) v = row[x];
-          else if (ft === 1) v = (row[x] - a) & 255;
-          else if (ft === 2) v = (row[x] - bb) & 255;
-          else if (ft === 3) v = (row[x] - ((a + bb) >> 1)) & 255;
-          else v = (row[x] - paeth(a, bb, c)) & 255;
-          b[x] = v;
-          score += v < 128 ? v : 256 - v;
-        }
-        if (score < bestScore) { bestScore = score; best = ft; bestBuf = b; }
-      }
-      raw[pos++] = best;
-      raw.set(bestBuf, pos);
-      pos += stride;
-      prev.set(row);
-    }
-    const ihdr = new Uint8Array(13);
-    const dv = new DataView(ihdr.buffer);
-    dv.setUint32(0, width, false);
-    dv.setUint32(4, height, false);
-    ihdr[8] = 8; ihdr[9] = 0; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-    // 压缩级别：9 在纯 JS pako 下非常慢（512² 约 0.2~0.9s/张），大笔刷库转换会被
-    // 拖到几十分钟。默认 6 在体积只增 5~15% 的前提下快约 5 倍；需要极限压缩可显式传 9。
-    const idat = zlib.deflate(raw, level === undefined ? 6 : level);
-    return util.concat([
-      new Uint8Array(PNG_SIG),
-      crcChunk('IHDR', ihdr),
-      crcChunk('IDAT', idat),
-      crcChunk('IEND', new Uint8Array(0))
-    ]);
+    return encodeRaw(width, height, gray, 1, 0, level);
   }
 
   /* Gray->RGBA with white RGB (brush tip convention) */
@@ -517,8 +340,9 @@
     const out = {};
     if (!isPng(bytes)) return out;
     let pos = 8;
-    while (pos + 8 <= bytes.length) {
+    while (pos + 12 <= bytes.length) {
       const len = util.u32(bytes, pos);
+      if (len > bytes.length - pos - 12) break;
       const type = util.ascii(bytes, pos + 4, 4);
       const data = bytes.subarray(pos + 8, pos + 8 + len);
       pos += 12 + len;
@@ -563,8 +387,9 @@
     const chunks = [];
     let pos = 8;
     let inserted = false;
-    while (pos + 8 <= bytes.length) {
+    while (pos + 12 <= bytes.length) {
       const len = util.u32(bytes, pos);
+      if (len > bytes.length - pos - 12) break;
       const type = util.ascii(bytes, pos + 4, 4);
       const end = pos + 12 + len;
       chunks.push(bytes.subarray(pos, end));
@@ -588,8 +413,9 @@
     const chunks = [];
     let pos = 8;
     let inserted = false;
-    while (pos + 8 <= bytes.length) {
+    while (pos + 12 <= bytes.length) {
       const len = util.u32(bytes, pos);
+      if (len > bytes.length - pos - 12) break;
       const type = util.ascii(bytes, pos + 4, 4);
       const end = pos + 12 + len;
       chunks.push(bytes.subarray(pos, end));

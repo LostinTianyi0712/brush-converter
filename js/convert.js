@@ -14,6 +14,16 @@
   const plist = isNode ? require('./plist.js') : root.BC.plist;
   const bplist = isNode ? require('./bplist.js') : root.BC.bplist;
   const bru = isNode ? require('./bru.js') : root.BC.bru;
+  /* 【第454轮（作者：Lead）】Procreate「尺寸滑块三个预设档」的唯一一份定义。
+     为什么需要它：Procreate 组合笔刷的 Sub01 常带着**合并前没动过滑块**的残留尺寸
+     （24% / 50% / 100%），那不是作者特意设的副笔尺寸，不能当成真实尺寸比去缩放。
+     以前这个判定在 `buildBruDualPairBrushes` 与 `bakeDualTip` 里各写一份、各用一套变量名，
+     改一处忘另一处就会让两条路径给出相反的结论 —— 收敛到这里，判据只有一处。
+     容差 1.5% 吸收 archive 的浮点噪声（实测 0.2399999 这类）。 */
+  /* 转发到 model-hsjpro.js 的唯一事实源，消除重复定义。 */
+  function isProcreateUiPresetSize(v) {
+    return hsjModel.isProcreateUiPresetSize(v);
+  }
   const gimp = isNode ? require('./gimp.js') : root.BC.gimp;
   const mypaint = isNode ? require('./mypaint.js') : root.BC.mypaint;
   const krita = isNode ? require('./krita.js') : root.BC.krita;
@@ -843,6 +853,12 @@
      Uses hardness (edge falloff) and roundness (ellipse) only — no style guessing. */
   function synthTip(brush, n, opts) {
     n = n || 256;
+    // Procreate 内置「Brush-Preset-Blank.png」是全白满格正方形（识别逻辑收拢在 model-hsjpro.js）。
+    if (hsjModel.isBlankSquareBundledShape(brush)) {
+      const sq = new Uint8Array(n * n * 4);
+      sq.fill(255);
+      return { w: n, h: n, rgba: sq };
+    }
     const hard = Math.max(0.05, Math.min(1, brush.hardness === undefined ? 0.75 : brush.hardness));
     const round = Math.max(0.05, Math.min(1, (brush.roundness === undefined ? 100 : brush.roundness) / 100));
     const rgba = new Uint8Array(n * n * 4);
@@ -1038,70 +1054,24 @@
     const priUuid = genUuid();
     const pkgUuid = genUuid();
     const sub = brush.dualSubBrush || {};
-    // 【第355轮实机对比】原生 Procreate 组合笔刷的 Sub01 往往带合并前的残留默认尺寸(如 0.24/0.50/1.00，#12 53px 配 422px、#22 347px 配 92px)
-    // 及无散布主笔下的大副笔散布(#23 主 0% 配副 46.8% → 爆高 3.4 倍)。仅对真 Procreate 解析对象同步副笔尺寸并裁剪无散主笔的副笔散布；
-    // difference 镂空内核(#03)、>500px 超大铺抹(#26/#30/#34)、BRU 往返(_nativeDualFromBru)与合成测试对象均不动。
     const isNativeProDual = brush.source === 'procreate' && !brush._nativeDualFromBru &&
       !!brush._params && !!(sub && sub._params);
-    const rawSubSize = Math.max(1, Math.round(info.diameter || brush.sizePx || 100));
-    const subPSz = Number(sub && sub._params && sub._params.paintSize);
-    const subHasStaleDefaultPSz = Number.isFinite(subPSz) &&
-      (Math.abs(subPSz - 0.24) < 0.015 || Math.abs(subPSz - 0.5) < 0.015 || Math.abs(subPSz - 1.0) < 0.015);
-    const isHollowDual = brush.procreateDualBlendMode === 6 || brush.procreateDualBlendMode === 7 ||
-      brush.dualBlendMode === 'difference' || brush.dualBlendMode === 'subtract';
-    /* 【第420轮（作者：Antigravity）】两处副笔尺寸同步修正：
-       ① 主笔为自动间距（spacingPct===0，如 ✨流光纱3）时不因 subHasStaleDefaultPSz 把更小的副笔向上放大到主笔尺寸（避免 54→88px 爆宽）；
-       ② >500px 超大组合笔刷（如 ✨神奇涂抹 1817px）若副笔停留于合并前默认 paintSize≈0.24 且原始尺寸不足主笔一半，
-          按主副 maxSize 比例对齐主笔当前滑块位置（5.27/7.10×1817≈1350px），避免外围副笔缩死成小点。 */
-    const isDiscreteOuterSub = isNativeProDual && Number(sub.spacingPct || 0) >= 15 && Number(sub.scatterPct || 0) >= 25;
-    const isSparkleSub = isNativeProDual && (Number(brush.procreateDualBlendMode) === 7 || Number(brush.procreateDualBlendMode) === 9);
-    const syncSubSize = isNativeProDual && !isHollowDual && brush.sizePx > 0 && brush.sizePx <= 500 &&
-      (rawSubSize > brush.sizePx || (subHasStaleDefaultPSz && Number(brush.spacingPct || 0) > 0));
-    const scaleLargeStaleSub = isDiscreteOuterSub && !isHollowDual && brush.sizePx > 500 &&
-      subHasStaleDefaultPSz && rawSubSize < brush.sizePx * 0.5 &&
-      Number(sub._params.maxSize) > 0 && Number(brush._params.maxSize) > 0;
-    const resolvedSubSize = syncSubSize ? Math.max(1, Math.round(brush.sizePx))
-      : (scaleLargeStaleSub
-        ? Math.max(1, Math.min(BRU_MAX_SIZE_PX, Math.round(brush.sizePx * (Number(sub._params.maxSize) / Number(brush._params.maxSize)))))
-        : rawSubSize);
-    const clipSubScatter = isNativeProDual && !isSparkleSub && (!brush.scatterOn || (brush.scatterPct || 0) < 2);
-    const isLowLoadGlaze = isNativeProDual && !!brush._params.renderingModulatedTransfer &&
-      Number(brush._params.dynamicsLoad) > 0 && Number(brush._params.dynamicsLoad) <= 0.15 &&
-      Number(brush._params.dynamicsPressureOpacity) > 0.1;
-    const isDenseGlitterDual = isNativeProDual && Math.round(Number(brush.scatterCount) || 1) >= 5 && Number(brush.spacingPct) >= 15;
-    /* 【第419/420轮（作者：Antigravity）】Procreate 组合笔刷只有主笔有颜色动态面板，副笔仅作形状/混合遮罩，
-       不会独立用前景色（纯黑）描画；拆成画世界独立双笔后若副笔 f114 为空，会在双色主笔外圈画出死黑毛边
-       （实测缪斯 #19 🌗忍冬、#20 ✨晶冻）。但离散高散布外围云团副笔（sub.spacing>=15 && scatter>=25，如 ✨神奇涂抹、偏光闪片）
-       本身即为独立色外围装饰云/闪片，保留源副笔颜色不强行继承。 */
-    const mainSecPressure = isNativeProDual && !isHollowDual && !isDiscreteOuterSub ? Number(brush._params.dynamicsPressureSecondaryColor) : 0;
-    const subSecPressure = isNativeProDual ? Number(sub._params.dynamicsPressureSecondaryColor) : 0;
-    const inheritedSecPressure = (Number.isFinite(mainSecPressure) && mainSecPressure > 0.001 &&
-      !(Number.isFinite(subSecPressure) && subSecPressure > 0.001)) ? Math.min(1, mainSecPressure) : undefined;
-    const secOpacityBase = sub.opacity === undefined ? 1 : sub.opacity;
-    const secFlowBase = sub.flowPct === undefined ? 1 : sub.flowPct;
-    /* 【第420轮（作者：Antigravity）】密集主笔（spacing<10%）搭配离散多数量副笔（cnt>=4, spacing>=15, scatter>=25）时，
-       副笔在画世界独立成笔若保持 opacity=1.0 会因多图章叠印冲出死黑云团（#34 神奇涂抹 gray -70.9）或过曝星点（#15 潺潺）；
-       按星点（0.65）与外围云团（0.45）折算副笔整笔不透明度上限，离散主笔闪片（如 #27 spacing=21%）不受影响。 */
-    const isDenseMainDiscreteSub = isDiscreteOuterSub && Math.round(Number(sub.scatterCount) || 1) >= 4 &&
-      Number(brush.spacingPct || 0) > 0 && Number(brush.spacingPct || 0) < 10;
-    const resolvedSecOpacity = isLowLoadGlaze ? Math.max(0.05, secOpacityBase * 0.65)
-      : (isDenseMainDiscreteSub
-        ? Math.max(0.05, Math.round(secOpacityBase * (isSparkleSub ? 0.65 : 0.45) * 1000) / 1000)
-        : secOpacityBase);
+    // 所有画世界Pro 双笔拆对补偿已收拢至 core/model-hsjpro.js: DUAL_PAIR_RULES
+    const pairAdj = hsjModel.computeDualPairAdjustments(brush, info, sub);
+    const clipSubScatter = pairAdj.clipSubScatter;
     const sec = Object.assign({}, info, sub, {
       _pcNativeArchiveEligible: nativeArchiveUntouched(sub),
       _pcLinkedSecondary: true,
-      _pcInheritedSecondaryColor: inheritedSecPressure,
+      _pcInheritedSecondaryColor: pairAdj.inheritedSecPressure,
       source: sub.source || brush.source,
       name: util.cutUtf16(sanitizeName(brush.name || 'brush', 0), 54) + '_副笔尖',
       tip: tip,
-      sizePx: resolvedSubSize,
-      _pcScalarSyncedSize: (syncSubSize || scaleLargeStaleSub) && !!sub._rawNormalized && sub.sizePx === sub._rawNormalized.sizePx &&
+      sizePx: pairAdj.subSize,
+      _pcScalarSyncedSize: pairAdj.sizeSynced && !!sub._rawNormalized && sub.sizePx === sub._rawNormalized.sizePx &&
         (info.diameter === undefined || info.diameter === sub._rawNormalized.sizePx),
       spacingPct: info.spacing !== undefined ? info.spacing : (brush.spacingPct === undefined ? 10 : brush.spacingPct),
-      opacity: resolvedSecOpacity,
-      flowPct: isLowLoadGlaze ? Math.max(0.05, secFlowBase * 0.65)
-        : (isDenseGlitterDual ? Math.max(0.05, secFlowBase * 0.65) : sub.flowPct),
+      opacity: pairAdj.secOpacity,
+      flowPct: pairAdj.secFlow,
       angle: info.angle || 0,
       roundness: info.roundness === undefined ? 100 : info.roundness,
       dualOn: false,
@@ -1180,6 +1150,8 @@
       dualOn: false,
       dualTip: undefined
     });
+    if (pairAdj.priFlow !== undefined) primary.flowPct = pairAdj.priFlow;
+    if (pairAdj.priOpacity !== undefined) primary.opacity = pairAdj.priOpacity;
     // 这两种满焦边、满压力副色的原生组合，画世界的变暗混边能保住双色笔的深外缘。
     // 记录此次生成的副笔身份，换关联后仍尊重用户选的新笔。
     if (isNativeProDual && brush.dualOn && brush.bruDualEnabled !== false && !brush.bruDualRefUuid &&
@@ -1188,8 +1160,9 @@
       const mode = brush._params.burntEdgesBlendModeExtended ?? brush._params.burntEdgesBlendMode;
       if (mode === 9 || mode === 19) primary._pcBurntBorderSubUuid = secUuid;
     }
-    if (primary._pcNativeArchiveEligible) primary._pcNativePairState = util.brushFingerprint(primary);
-    if (sec._pcNativeArchiveEligible) sec._pcNativePairState = util.brushFingerprint(sec);
+    const pixelHashes = new WeakMap();
+    if (primary._pcNativeArchiveEligible) primary._pcNativePairState = util.brushFingerprint(primary, pixelHashes);
+    if (sec._pcNativeArchiveEligible) sec._pcNativePairState = util.brushFingerprint(sec, pixelHashes);
     return { primary: primary, secondary: sec, primaryUuid: priUuid, secondaryUuid: secUuid, pkgUuid: pkgUuid };
   }
 
@@ -2548,10 +2521,10 @@
     // 【第356轮】Procreate 内置 Brush-Preset-Flat-Ink 缺失时若回退为斜椭圆会丢失扁平直方笔头（如 #25 锡｜亮色叠加）；
     // 主笔无 Shape.png 且自身或未拆双笔的 Sub01 引用 Flat-Ink 时合成水平扁平笔头，避免 554px 斜灰块失真。
     const subFlatInk = !!(synthesizedTip && brush.source === 'procreate' && !brush._bruExtra &&
-      brush.dualSubBrush && /flat[-_ ]?ink/i.test(String(brush.dualSubBrush.bundledShapePath || '')) &&
+      brush.dualSubBrush && hsjModel.isFlatInkBundledShape(brush.dualSubBrush) &&
       !dualNeedsPair(brush, opts));
     const selfFlatInk = !!(synthesizedTip && brush.source === 'procreate' && !brush._bruExtra &&
-      /flat[-_ ]?ink/i.test(String(brush.bundledShapePath || '')));
+      hsjModel.isFlatInkBundledShape(brush));
     if (!tipImg) {
       if (selfFlatInk || subFlatInk) {
         const n = 256, rgbaF = new Uint8Array(n * n * 4);
@@ -2584,7 +2557,7 @@
          画世界原生双笔（第181轮：会「重影」），烘焙掉一半以上墨量时直接不烘更接近原笔。
          阈值 0.5 依据：楠.bru 11 支带副笔的笔刷里，掉墨少的 4 支（#50 等）只掉 18%，
          其余全部掉 51%~96%，中间没有样本，落点不敏感。 */
-      const baked = bakeDualTip(tipImg, brush);
+      const baked = bakeDualTip(tipImg, brush, !!(opts && opts.bakeDualBlendLegacy));
       const before = tipAlphaStats(tipImg), after = tipAlphaStats(baked);
       /* 只在「笔尖有结构」时启用：均匀笔尖（整块实心/纯 alpha）相乘等于整体调不透明度，
          那是第237轮锁定的正常合成，不能拦。
@@ -2594,6 +2567,13 @@
       const isProcreateOverlayMask = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
         Number(brush.procreateDualBlendMode) === 11 && after.mean > 0.05;
       const isProcreateSmallerSubMask = !!(baked && baked._pcSmallerSubMask && after.mean > 0.015);
+      /* 【第444轮（作者：Lead）】曾经试过给减墨族（subtract/difference/exclusion）放行 50% 阈值，
+         **真机否掉，已回退**：残卷｜质感（subtract, 1075px）对 iPad 参照 #30 —— 横线
+         band +44.79%→+42.24%、gray +25.33→**+62.44**、cDE 9.533→**22.629**；
+         弧线 band +31.80%→−5.57%、gray +36.26→**+60.91**、cDE 11.453→**21.512**。
+         带误差变好但灰阶/颜色大退 —— Procreate 的 subtract 作用在**渲染后的笔迹颜色**上，
+         不是笔尖 alpha；把它烘成 alpha 等于凭空减掉原笔没有减掉的墨。
+         所以这一族保持「烘不动就退回不烘」，阈值对所有族统一（第219轮楠.bru 11 支的依据不变）。 */
       if (baked === tipImg || opts.dualBakeGuard === false || !structured || isProcreateOverlayMask || isProcreateSmallerSubMask || after.mean >= before.mean * 0.5) tipImg = baked;
     }
     // 圆度/角度只在 bakeTipTransform 里应用一次（之前 abr 源会被压两次 → 笔刷变得又细又扁）
@@ -2976,7 +2956,14 @@
       /* 【第195轮】优先用公开字段 maxSizePx（BRU 解析侧现在会回填 f12），再用私有 _rawMaxWidth 兜底。
          旧写法只认 _rawMaxWidth，导致 maxSizePx=800 的笔刷被压到 500，f12/f135/f136 全部失真。 */
       maxSizePx,
-      spacingPct: subFlatInk ? Math.min(spacingPct, 2) : spacingPct,
+      /* 【第465轮（作者：Lead）】非 BRU 源转画世界时，按「间距—落点直径」传递函数把过密的间距抬到
+         保住直径所需的下限（sp ≥ (0.9×0.84×f8/426)²，上限 4%）。真机依据见 model-hsjpro.SPACING_KNEE：
+         同一支笔 1% 只出 0.46×f8、4% 才到 0.84×f8；而芯部墨量在 1%~8% 之间恒定（122.3/255 不变），
+         所以抬间距是「尽量保住直径、同时不丢密度」的那条路。BRU 源（含 _bruExtra 往返）一律不动，
+         保证同格式往返逐字节不变。 */
+      spacingPct: subFlatInk ? Math.min(spacingPct, 2)
+        : ((brush.source === 'bru' || brush._bruExtra) ? spacingPct
+          : hsjModel.spacingForBrushSize(spacingPct, sizePx)),
       opacity: hsjModel.compensateOpacity(brush, densityOpacity !== null ? densityOpacity : (brush.opacity === undefined ? 1 : brush.opacity), match),
       minSizeRatio: usePressure ? (brush.minSizeRatio === undefined ? 0.1 : brush.minSizeRatio) : 1,
       _bruNativeSmallWidth: brush._bruNativeSmallWidthFromSource && sizeScale === 1 ? brush._bruNativeSmallWidth
@@ -5150,7 +5137,7 @@ function makeBruPack(brushList, opts) {
     opts = opts || {};
     let tip = tipToRGBA(brush) || synthTip(brush, 256, opts);
     if (opts.dualBake !== false && brush.dualOn && brush.dualTip && (brush.dualTip.rgba || brush.dualTip.data) && opts.noDualBake !== true) {
-      tip = bakeDualTip(tip, brush);
+      tip = bakeDualTip(tip, brush, !!opts.bakeDualBlendLegacy);
     }
     return tip;
   }
@@ -5159,16 +5146,77 @@ function makeBruPack(brushList, opts) {
      旧的烘焙分支只对字符串做 substr 匹配，数字与 0(normal) 全落到 multiply。 */
   // Native Procreate modes independently calibrated on the two drawing apps.
   // The other numeric table predates these archives and uses different indices.
-  const PROCREATE_BAKED_DUAL_MODES = { 1: 'mltp', 11: 'ovrl', 19: 'drkn' };
-  function dualBlendCode(m, source) {
+  /* 【第443轮（作者：Lead）】Procreate 副混合码 → 烘焙合成族**全表**。
+     改前只有 {1:mltp, 11:ovrl, 19:drkn} 三条，其余码落到下面那张 **BRU 12 元数组**上按
+     Procreate 的编号去索引 —— 两套编号不是一回事，于是 42 支 Procreate 双笔里 13 支（31%）
+     合成方向反了（普查 `_probe/r443-dual-semantics/census_all.json`）：
+       · difference(6) → 数组[6]='scrn'  ⇒ 差值镂空被当成屏幕提亮（#03 糸｜用力空心，
+         第421轮专门写 `compensateOpacity` 救它，根因就在这行）
+       · subtract(4) → 数组[4]='mltp'  ⇒ 减算被当成乘积
+       · divide(7)/colorDodge(9) → 'mltp' ⇒ 提亮被当成变暗
+       · linearDodge(8) → 数组[8]='ovrl' ⇒ 加法被当成叠加对比
+       · normal3(28) → 数组无此项 ⇒ '' ⇒ 落 `a1*a2` 乘积，而 normal 该走 `nrml` 分支里那套
+         互补双笔形态判定（第183/237轮的 main / sub_cutout / over，w>=64 才启用）
+     α 层可精确表达的族：nrml / mltp / drkn / scrn=add / lghn / ovrl / sub / diff / excl。
+     颜色族（color/lum/hue/sat）与对比族（hardLight/softLight）在单 alpha 通道里没有对应运算，
+     这里给最近族并已在 `brushLossReport` 记明近似关系 —— 不是静默落 normal。 */
+  /* 【第445轮（作者：Lead）】**更正**：第443轮这张表是照一份手写的码→名表填的，而那份手写表
+     与源码自身的两张权威表对不上 —— `procreate.dualBlendCodes`（名字→码）与 `bru.PRO_DUAL_BLEND_NAMES`
+     （码→名字，注释写明「经真机双端实绘核实」）互相一致，只有我那张错。错位三处最要命：
+       码 4 是 **lighten**（我当成 subtract）｜码 7 是 **subtract**（我当成 divide）｜
+       码 8 是 **linearBurn**（我当成 linearDodge）｜码 26 才是 divide（我漏了）。
+     ⇒ 第443轮这张表与 443 的 39 项测试期望值**同时**建立在错语义上（测试拿同一张错表推期望，
+     典型的自己考自己）。本轮按源码权威表 + W3C Compositing 公开 alpha 公式重建。 */
+  const PROCREATE_BAKED_DUAL_MODES = {
+    /* normal 族 */
+    0: 'nrml', 27: 'nrml', 28: 'nrml',
+    /* 变暗族 */
+    1: 'mltp', 10: 'cbrn', 18: 'drkn', 19: 'drkn', 8: 'lbrn',
+    /* 变亮族 */
+    2: 'scrn', 3: 'add', 4: 'lghn', 20: 'lghn', 9: 'cdiv', 21: 'cdiv', 26: 'div',
+    /* 差值族 */
+    5: 'excl', 6: 'diff', 7: 'sub',
+    /* 对比族 */
+    11: 'ovrl', 22: 'ovrl', 23: 'ovrl', 24: 'ovrl', 12: 'hrdl', 17: 'sftl', 25: 'hmix',
+    /* 颜色族（Procreate 侧未定义这些码；万一出现，alpha 层只能落 normal） */
+    13: 'nrml', 14: 'nrml', 15: 'nrml', 16: 'nrml'
+  };
+  /* 第443轮改前的三条旧映射（A/B 对照与回归锁用，`opts.bakeDualBlendLegacy` 选它） */
+  const PROCREATE_BAKED_DUAL_MODES_LEGACY = { 1: 'mltp', 11: 'ovrl', 19: 'drkn' };
+  const STRING_DUAL_MODES = Object.freeze({
+    nrml: 'nrml', normal: 'nrml',
+    mltp: 'mltp', multiply: 'mltp',
+    drkn: 'drkn', darken: 'drkn',
+    lbrn: 'lbrn', linearburn: 'lbrn',
+    cbrn: 'cbrn', colorburn: 'cbrn',
+    scrn: 'scrn', screen: 'scrn',
+    add: 'add', lineardodge: 'add', lddg: 'add',
+    lghn: 'lghn', lighten: 'lghn',
+    cddg: 'cdiv', cldg: 'cdiv', cdiv: 'cdiv', colordodge: 'cdiv',
+    div: 'div', divide: 'div',
+    sub: 'sub', sbtr: 'sub', subtract: 'sub',
+    diff: 'diff', dfrn: 'diff', difference: 'diff',
+    excl: 'excl', xclu: 'excl', exclusion: 'excl',
+    ovrl: 'ovrl', overlay: 'ovrl',
+    hrdl: 'hrdl', hardlight: 'hrdl',
+    sftl: 'sftl', softlight: 'sftl',
+    hmix: 'hmix', hardmix: 'hmix'
+  });
+  function dualBlendCode(m, source, legacy) {
     if (m === undefined || m === null || m === '') return '';
     if (typeof m === 'number') {
-      if (source === 'procreate' && PROCREATE_BAKED_DUAL_MODES[m]) return PROCREATE_BAKED_DUAL_MODES[m];
+      if (source === 'procreate') {
+        const tbl = legacy ? PROCREATE_BAKED_DUAL_MODES_LEGACY : PROCREATE_BAKED_DUAL_MODES;
+        if (tbl[m]) return tbl[m];
+        if (!legacy) return 'mltp';
+      }
       return ['nrml', 'drkn', 'mltp', 'drkn', 'mltp', 'lghn', 'scrn', 'mltp', 'ovrl', 'mltp', 'mltp', 'mltp'][m] || '';
     }
     const s = String(m).toLowerCase().replace(/[^a-z]/g, '');
+    if (STRING_DUAL_MODES[s]) return STRING_DUAL_MODES[s];
     if (s.indexOf('nrml') >= 0 || s.indexOf('normal') >= 0) return 'nrml';
-    if (s.indexOf('scrn') >= 0 || s.indexOf('screen') >= 0 || s.indexOf('lghn') >= 0 || s.indexOf('lighten') >= 0) return 'scrn';
+    if (s.indexOf('scrn') >= 0 || s.indexOf('screen') >= 0) return 'scrn';
+    if (s.indexOf('lghn') >= 0 || s.indexOf('lighten') >= 0) return 'lghn';
     if (s.indexOf('ovrl') >= 0 || s.indexOf('overlay') >= 0) return 'ovrl';
     if (s.indexOf('drkn') >= 0 || s.indexOf('darken') >= 0) return 'drkn';
     return '';
@@ -5225,7 +5273,7 @@ function makeBruPack(brushList, opts) {
     return { mean: mean / 255, sd: sd / 255 };
   }
 
-  function bakeDualTip(tip, brush) {
+  function bakeDualTip(tip, brush, legacyBlend) {
     const d = brush.dualTip;
     if (!d || !tip || !tip.rgba) return tip;
     if (!d.rgba && !d.data) return tip;
@@ -5239,7 +5287,7 @@ function makeBruPack(brushList, opts) {
     };
     const w = tip.w, h = tip.h;
     const out = new Uint8Array(w * h * 4);
-    const blend = dualBlendCode(brush.dualBlendMode !== undefined ? brush.dualBlendMode : info.blend, brush.source);
+    const blend = dualBlendCode(brush.dualBlendMode !== undefined ? brush.dualBlendMode : info.blend, brush.source, legacyBlend);
     const subB = brush.dualSubBrush;
     const mMax = brush._params && Number(brush._params.maxSize) || 0;
     const sMax = subB && subB._params && Number(subB._params.maxSize) || 0;
@@ -5251,8 +5299,7 @@ function makeBruPack(brushList, opts) {
        把小副笔遮罩强行拉大到主笔全幅（会造成 +46%/+68% 爆宽），应按实际副笔/主笔尺寸比裁切。 */
     const subPSzB = subB && subB._params ? Number(subB._params.paintSize) : NaN;
     const mainPSzB = brush._params ? Number(brush._params.paintSize) : NaN;
-    const subPSzIsStale = Number.isFinite(subPSzB) &&
-      (Math.abs(subPSzB - 0.24) < 0.015 || Math.abs(subPSzB - 0.5) < 0.015 || Math.abs(subPSzB - 1.0) < 0.015);
+    const subPSzIsStale = isProcreateUiPresetSize(subPSzB);
     const useExplicitSmallerSubRatio = !!(uneditedProcreateSub && (blend === 'mltp' || blend === 'drkn') &&
       subB.sizePx > 0 && brush.sizePx > 0 && subB.sizePx < brush.sizePx * 0.85 &&
       Number.isFinite(subPSzB) && Number.isFinite(mainPSzB) && !subPSzIsStale && subPSzB < mainPSzB);
@@ -5271,24 +5318,41 @@ function makeBruPack(brushList, opts) {
     const ang = 0;
     const round = Math.max(0.05, Math.min(1, (info.roundness === undefined ? 100 : info.roundness) / 100));
     const flipX = !!info.flipX, flipY = !!info.flipY, invert = !!info.flip;
-    const cos = Math.cos(-ang), sin = Math.sin(-ang);
     const cx = w / 2, cy = h / 2;
+    const dw = d.w, dh = d.h;
+    const dRgba = d.rgba || null, dData = d.data || null;
+    const tipRgba = tip.rgba;
+    // ang 恒为 0：u 只依赖 px，v 只依赖 py，提前映射整行/整列坐标避免每像素做除法与三角函数
+    const sxMap = new Int32Array(w);
+    for (let px = 0; px < w; px++) {
+      let u = (px + 0.5 - cx) / scale + dw / 2 - 0.5;
+      if (flipX) u = dw - 1 - u;
+      const sx = Math.round(u);
+      sxMap[px] = (sx >= 0 && sx < dw) ? sx : -1;
+    }
+    const syMap = new Int32Array(h);
+    const scaleRound = scale * round;
+    for (let py = 0; py < h; py++) {
+      let v = (py + 0.5 - cy) / scaleRound + dh / 2 - 0.5;
+      if (flipY) v = dh - 1 - v;
+      const sy = Math.round(v);
+      syMap[py] = (sy >= 0 && sy < dh) ? sy : -1;
+    }
+    const INV255 = 1 / 255;
+    const INV765 = 1 / 765;
     const dualAlpha = function (px, py) {
-      const dx = px + 0.5 - cx, dy = py + 0.5 - cy;
-      const rx = dx * cos - dy * sin;
-      const ry = dx * sin + dy * cos;
-      let u = rx / scale + d.w / 2 - 0.5;
-      let v = ry / (scale * round) + d.h / 2 - 0.5;
-      if (flipX) u = d.w - 1 - u;
-      if (flipY) v = d.h - 1 - v;
-      const sx = Math.round(u), sy = Math.round(v);
-      if (sx < 0 || sy < 0 || sx >= d.w || sy >= d.h) return 0;
-      const a = raw(sx, sy);
+      const sx = sxMap[px], sy = syMap[py];
+      if (sx < 0 || sy < 0) return 0;
+      const o = sy * dw + sx;
+      let a;
+      if (dRgba) a = dRgba[o * 4 + 3] * INV255;
+      else if (bpp >= 3) a = (dData[o * bpp] + dData[o * bpp + 1] + dData[o * bpp + 2]) * INV765;
+      else a = dData[o] * INV255;
       return invert ? 1 - a : a;
     };
     let nrmlMode = 'over';
     if (blend === 'nrml' && w >= 64 && h >= 64) {
-      const ms = dualLayerStats256(w, h, function (x, y) { return tip.rgba[(y * w + x) * 4 + 3] / 255; });
+      const ms = dualLayerStats256(w, h, function (x, y) { return tipRgba[(y * w + x) * 4 + 3] * INV255; });
       const ss = dualLayerStats256(w, h, dualAlpha);
       let ov = 0;
       for (let k = 0; k < 256 * 256; k++) {
@@ -5325,30 +5389,62 @@ function makeBruPack(brushList, opts) {
         }
       }
     }
+    // 一次性拷贝 RGB，像素循环只需计算 alpha 通道
+    out.set(tipRgba);
+    // 将混合模式选择外提到像素循环外
+    let blendFn;
+    if (blend === 'nrml') {
+      if (nrmlMode === 'sub_cutout') blendFn = function (a1, a2) { return a2 > a1 ? a2 - a1 : 0; };
+      else if (nrmlMode === 'main_cutout') blendFn = function (a1, a2) { return a1 > a2 ? a1 - a2 : 0; };
+      else if (nrmlMode === 'sub') blendFn = function (a1, a2) { return a2; };
+      else if (nrmlMode === 'main') blendFn = function (a1) { return a1; };
+      else blendFn = function (a1, a2) { return 1 - (1 - a1) * (1 - a2); };
+    } else if (blend === 'scrn') blendFn = function (a1, a2) { return 1 - (1 - a1) * (1 - a2); };
+    else if (blend === 'add') blendFn = function (a1, a2) { const s = a1 + a2; return s < 1 ? s : 1; };
+    else if (blend === 'lghn') blendFn = function (a1, a2) { return a1 >= a2 ? a1 : a2; };
+    else if (blend === 'div') blendFn = function (a1, a2) { return a2 > 0 ? Math.min(1, a1 / a2) : (a1 > 0 ? 1 : 0); };
+    else if (blend === 'cdiv') blendFn = function (a1, a2) { return a2 < 1 ? Math.min(1, a1 / (1 - a2)) : (a1 > 0 ? 1 : 0); };
+    else if (blend === 'sub') blendFn = function (a1, a2) { return a1 > a2 ? a1 - a2 : 0; };
+    else if (blend === 'diff') blendFn = function (a1, a2) { return Math.abs(a1 - a2); };
+    else if (blend === 'excl') blendFn = function (a1, a2) { return Math.max(0, Math.min(1, a1 + a2 - 2 * a1 * a2)); };
+    else if (blend === 'lbrn') blendFn = function (a1, a2) { const v = a1 + a2 - 1; return v > 0 ? v : 0; };
+    else if (blend === 'cbrn') blendFn = function (a1, a2) { return a2 < 1 ? Math.max(0, 1 - Math.min(1, (1 - a1) / (1 - a2))) : a1; };
+    else if (blend === 'hmix') blendFn = function (a1, a2) { return (a1 + a2 >= 1) ? 1 : 0; };
+    else if (blend === 'drkn') blendFn = function (a1, a2) { return a1 <= a2 ? a1 : a2; };
+    /* 【第419轮（作者：Antigravity）】Overlay 遮罩模式：a1<0.5 保持 2·a1·a2（a2=0 时自然为 0，且满足 77/255→47 契约），
+       a1>=0.5 钳制到不超过副笔遮罩 a2（= min(a2, 1-2(1-a1)(1-a2))），在 a1=0.5 连续无跳变，
+       彻底消除原式在副笔透明区（a2=0）漏出 2·a1-1 灰晕的失真（#25 锡、#33 颗粒涂抹）。 */
+    else if (blend === 'ovrl' || blend === 'hrdl' || blend === 'sftl') blendFn = function (a1, a2) { return a1 < 0.5 ? 2 * a1 * a2 : a2; };
+    else blendFn = function (a1, a2) { return a1 * a2; };
+
     for (let y = 0; y < h; y++) {
+      const sy = syMap[y];
+      const rowOff = y * w;
+      const dRow = sy >= 0 ? sy * dw : -1;
       for (let x = 0; x < w; x++) {
-        const a1 = tip.rgba[(y * w + x) * 4 + 3] / 255;
-        const a2 = dualAlpha(x, y);
-        let a;
-        if (blend === 'nrml') {
-          a = nrmlMode === 'sub_cutout' ? Math.max(0, a2 - a1)
-            : nrmlMode === 'main_cutout' ? Math.max(0, a1 - a2)
-            : nrmlMode === 'sub' ? a2
-            : nrmlMode === 'main' ? a1
-            : (1 - (1 - a1) * (1 - a2));
-        } else if (blend === 'scrn' || blend === 'lghn') a = 1 - (1 - a1) * (1 - a2);
-        else if (blend === 'drkn') a = Math.min(a1, a2);
-        /* 【第419轮（作者：Antigravity）】Overlay 遮罩模式：a1<0.5 保持 2·a1·a2（a2=0 时自然为 0，且满足 77/255→47 契约），
-           a1>=0.5 钳制到不超过副笔遮罩 a2（= min(a2, 1-2(1-a1)(1-a2))），在 a1=0.5 连续无跳变，
-           彻底消除原式在副笔透明区（a2=0）漏出 2·a1-1 灰晕的失真（#25 锡、#33 颗粒涂抹）。 */
-        else if (blend === 'ovrl') a = a1 < 0.5 ? 2 * a1 * a2 : a2;
-        else a = a1 * a2;
-        const o = (y * w + x) * 4;
-        out[o] = tip.rgba[o]; out[o + 1] = tip.rgba[o + 1]; out[o + 2] = tip.rgba[o + 2];
+        const o = (rowOff + x) * 4;
+        const a1 = tipRgba[o + 3] * INV255;
+        let a2 = 0;
+        if (dRow >= 0) {
+          const sx = sxMap[x];
+          if (sx >= 0) {
+            const di = dRow + sx;
+            if (dRgba) a2 = dRgba[di * 4 + 3] * INV255;
+            else if (bpp >= 3) a2 = (dData[di * bpp] + dData[di * bpp + 1] + dData[di * bpp + 2]) * INV765;
+            else a2 = dData[di] * INV255;
+            if (invert) a2 = 1 - a2;
+          }
+        }
+        const a = blendFn(a1, a2);
         out[o + 3] = Math.max(0, Math.min(255, Math.round(a * 255)));
       }
     }
     const resTip = { w: w, h: h, rgba: out };
+    /* 【第444轮（作者：Lead）】把合成族带出去：保墨阀要知道这一族**本来就该减墨**。
+       `subtract`/`difference`/`exclusion` 的定义就是从主笔里减掉内容，掉墨不是失真而是语义；
+       用统一 50% 阈值会把正确结果当「吃掉笔尖」挡掉，等于映射修了不生效（第444轮实测：
+       残卷｜质感 sub 后 α 0.0642 / 旧 mltp 0.1270，都低于 before 0.2577×0.5 ⇒ 两版一起被拒）。 */
+    resTip._dualBlendFamily = blend;
     if (useExplicitSmallerSubRatio) {
       resTip._pcSmallerSubMask = true;
       resTip._pcSmallerSubRatio = ratio;
@@ -5512,7 +5608,7 @@ function makeBruPack(brushList, opts) {
       ? Object.assign({}, brush, { angle: 0, roundness: 100 }) : brush, 256, opts);
     // 目标格式没有"双笔刷"时：把第二支笔尖按 alpha 混合进主笔尖，保留大致外观
     if (flags.dual !== false && opts.dualBake !== false && brush.dualOn && brush.dualTip && (brush.dualTip.rgba || brush.dualTip.data)) {
-      tip = bakeDualTip(tip, brush);
+      tip = bakeDualTip(tip, brush, !!opts.bakeDualBlendLegacy);
     }
     // Bitmap-only GIMP cells have no static angle/roundness/flip fields.
     if (flags.transform) tip = bakeTipTransform(tip, brush);
@@ -5873,70 +5969,98 @@ Write-Host 'restart MediBang Paint Pro'
     const __floor = Number.isFinite(alphaFloor) ? Math.max(0.05, Math.min(1, alphaFloor)) : 1;
     const cosR = useRot ? Math.cos(rotRad) : 1, sinR = useRot ? Math.sin(rotRad) : 0;
     const cx = (w - 1) / 2, cy = (h - 1) / 2;
+    const tw = tex.w, th = tex.h, texGray = tex.gray;
+    const maxW = Math.max(1, w), maxH = Math.max(1, h);
+    // 预计算 256 级灰度→调制系数查找表，消除循环内 toneCurve 分支与重复乘加
+    const factorTable = new Float64Array(256);
+    for (let g = 0; g < 256; g++) {
+      const v = toneCurve ? toneCurve[g] : g / 255;
+      factorTable[g] = 1 - k + k * (minDepth + (1 - minDepth) * v);
+    }
+    // 无旋转时预计算 x/y 纹理坐标映射，消除两遍扫描里的全部浮点除法与取模
+    let txMap = null, tyRowMap = null;
+    if (!useRot) {
+      txMap = new Int32Array(w);
+      for (let x = 0; x < w; x++) {
+        let tx = Math.floor(x * tw / maxW * invScale);
+        txMap[x] = useScale ? (((tx % tw) + tw) % tw) : Math.min(tw - 1, tx);
+      }
+      tyRowMap = new Int32Array(h);
+      for (let y = 0; y < h; y++) {
+        let ty = Math.floor(y * th / maxH * invScale);
+        tyRowMap[y] = (useScale ? (((ty % th) + th) % th) : Math.min(th - 1, ty)) * tw;
+      }
+    }
     let __sumBefore = 0, __sumRawAfter = 0;
     if (__floor < 1) {
-      for (let y = 0; y < h; y++) {
-        for (let x = 0; x < w; x++) {
-          const i = y * w + x;
-          const a = rgba[i * 4 + 3];
-          if (!a) continue;
-          let sx = x, sy = y;
-          if (useRot) {
-            const dx = x - cx, dy = y - cy;
-            sx = dx * cosR - dy * sinR + cx;
-            sy = dx * sinR + dy * cosR + cy;
+      if (!useRot) {
+        for (let y = 0; y < h; y++) {
+          const tyRow = tyRowMap[y];
+          const rowOff = y * w;
+          for (let x = 0; x < w; x++) {
+            const a = rgba[(rowOff + x) * 4 + 3];
+            if (!a) continue;
+            const factor = factorTable[texGray[tyRow + txMap[x]]];
+            __sumBefore += a;
+            __sumRawAfter += Math.max(0, Math.min(255, Math.round(a * factor)));
           }
-          let tx = Math.floor(sx * tex.w / Math.max(1, w) * invScale);
-          let ty = Math.floor(sy * tex.h / Math.max(1, h) * invScale);
-          if (useScale || useRot) {
-            tx = ((tx % tex.w) + tex.w) % tex.w;
-            ty = ((ty % tex.h) + tex.h) % tex.h;
-          } else {
-            tx = Math.min(tex.w - 1, tx);
-            ty = Math.min(tex.h - 1, ty);
+        }
+      } else {
+        for (let y = 0; y < h; y++) {
+          const dy = y - cy;
+          const rowOff = y * w;
+          for (let x = 0; x < w; x++) {
+            const a = rgba[(rowOff + x) * 4 + 3];
+            if (!a) continue;
+            const dx = x - cx;
+            const sx = dx * cosR - dy * sinR + cx;
+            const sy = dx * sinR + dy * cosR + cy;
+            const tx = ((Math.floor(sx * tw / maxW * invScale) % tw) + tw) % tw;
+            const ty = ((Math.floor(sy * th / maxH * invScale) % th) + th) % th;
+            const factor = factorTable[texGray[ty * tw + tx]];
+            __sumBefore += a;
+            __sumRawAfter += Math.max(0, Math.min(255, Math.round(a * factor)));
           }
-          const gray = tex.gray[ty * tex.w + tx];
-          const v = toneCurve ? toneCurve[gray] : gray / 255;
-          const factor = 1 - k + k * (minDepth + (1 - minDepth) * v);
-          __sumBefore += a;
-          __sumRawAfter += Math.max(0, Math.min(255, Math.round(a * factor)));
         }
       }
     }
     const __rawRatio = __sumBefore > 0 ? __sumRawAfter / __sumBefore : 1;
     const __damp = (__floor < 1 && __rawRatio < __floor) ? (1 - __floor) / (1 - __rawRatio) : 1;
+    const finalFactor = __damp === 1 ? factorTable : Float64Array.from(factorTable, function (f) { return 1 - __damp * (1 - f); });
     __sumBefore = 0;
     let __sumAfter = 0;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        const a = rgba[i * 4 + 3];
-        if (!a) continue;
-        let sx = x, sy = y;
-        if (useRot) {
-          const dx = x - cx, dy = y - cy;
-          sx = dx * cosR - dy * sinR + cx;
-          sy = dx * sinR + dy * cosR + cy;
+    if (!useRot) {
+      for (let y = 0; y < h; y++) {
+        const tyRow = tyRowMap[y];
+        const rowOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const idx = (rowOff + x) * 4 + 3;
+          const a = rgba[idx];
+          if (!a) continue;
+          const __newA = Math.max(0, Math.min(255, Math.round(a * finalFactor[texGray[tyRow + txMap[x]]])));
+          rgba[idx] = __newA;
+          __sumBefore += a;
+          __sumAfter += __newA;
         }
-        let tx = Math.floor(sx * tex.w / Math.max(1, w) * invScale);
-        let ty = Math.floor(sy * tex.h / Math.max(1, h) * invScale);
-        if (useScale || useRot) {
-          tx = ((tx % tex.w) + tex.w) % tex.w;
-          ty = ((ty % tex.h) + tex.h) % tex.h;
-        } else {
-          tx = Math.min(tex.w - 1, tx);
-          ty = Math.min(tex.h - 1, ty);
+      }
+    } else {
+      for (let y = 0; y < h; y++) {
+        const dy = y - cy;
+        const rowOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const idx = (rowOff + x) * 4 + 3;
+          const a = rgba[idx];
+          if (!a) continue;
+          const dx = x - cx;
+          const sx = dx * cosR - dy * sinR + cx;
+          const sy = dx * sinR + dy * cosR + cy;
+          const tx = ((Math.floor(sx * tw / maxW * invScale) % tw) + tw) % tw;
+          const ty = ((Math.floor(sy * th / maxH * invScale) % th) + th) % th;
+          const __newA = Math.max(0, Math.min(255, Math.round(a * finalFactor[texGray[ty * tw + tx]])));
+          rgba[idx] = __newA;
+          __sumBefore += a;
+          __sumAfter += __newA;
         }
-        const gray = tex.gray[ty * tex.w + tx];
-        const v = toneCurve ? toneCurve[gray] : gray / 255;
-        const factor = 1 - k + k * (minDepth + (1 - minDepth) * v);
-        /* 【第399轮（作者：Lead）】累加烘焙前后 alpha 总量，供 compensateFlowPct 判断压淡幅度 */
-        /* 【第400轮】__damp===1 时直接用 factor，保证不改变既有路径的逐字节结果 */
-        const __f = __damp === 1 ? factor : 1 - __damp * (1 - factor);
-        const __newA = Math.max(0, Math.min(255, Math.round(a * __f)));
-        rgba[i * 4 + 3] = __newA;
-        __sumBefore += a;
-        __sumAfter += __newA;
       }
     }
     rgba.__bakeAlphaRatio = __sumBefore > 0 ? __sumAfter / __sumBefore : 1;
@@ -6585,14 +6709,36 @@ Write-Host 'restart MediBang Paint Pro'
     screen: '滤色', add: '线性减淡（添加）', exclusion: '排除', hardLight: '强光',
     color: '颜色', luminosity: '明度', hue: '色相', saturation: '饱和度', softLight: '柔光'
   };
+  /* 【第443轮（作者：Lead）】副混合损失报告改正：改前说「画世界无对应模式，已按正常写入」，
+     但写侧并不写「正常」—— 双笔被**烘焙进主笔笔尖**，按 `PROCREATE_BAKED_DUAL_MODES` 的族合成。
+     改前那张表只有 3 条，其余码落到 BRU 编号数组上（difference→screen、subtract→multiply…），
+     报告文案与实际行为两头都对不上。现在：能精确表达的说「按 X 合成」，只能近似的说「近似为 X」。 */
+  const BAKED_FAMILY_ZH = {
+    nrml: '正常（并集）', mltp: '正片叠底', drkn: '变暗', scrn: '滤色', add: '线性减淡（加法）',
+    lghn: '变亮', ovrl: '叠加', sub: '减去', diff: '差值', excl: '排除'
+  };
+  const BAKED_FAMILY_APPROX_ZH = {
+    div: '滤色', cdiv: '滤色', hrdl: '叠加', sftl: '叠加',
+    nrml_only_color: '正常（颜色/明度在单 alpha 通道无对应）'
+  };
   function dualBlendReport(b, target) {
     if (!b || target !== 'bru') return [];
     if (b.source !== 'procreate' || !b.dualOn) return [];
     const name = bru.dualBlendUnmappedName ? bru.dualBlendUnmappedName(b.procreateDualBlendMode) : null;
     if (!name) return [];
+    const code = Number(b.procreateDualBlendMode);
+    const fam = dualBlendCode(code, 'procreate') || 'mltp';
+    const approx = BAKED_FAMILY_APPROX_ZH[fam];
+    const label = '副笔混合「' + (DUAL_BLEND_ZH[name] || name) + '」（Procreate ' + code + '）';
+    if (approx) {
+      return [{
+        kept: false,
+        text: label + '：画世界无该模式，烘焙时近似为「' + approx + '」'
+      }];
+    }
     return [{
       kept: false,
-      text: '副笔混合「' + (DUAL_BLEND_ZH[name] || name) + '」（Procreate ' + Number(b.procreateDualBlendMode) + '）：画世界无对应模式，已按「正常」写入'
+      text: label + '：画世界无该模式，已按「' + (BAKED_FAMILY_ZH[fam] || fam) + '」合成进主笔笔尖'
     }];
   }
   /* 【第399轮（作者：Lead）】画布混合（f69）无对应项时必须进损失报告 —— 第389轮全 12 项标定后，

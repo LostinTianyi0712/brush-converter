@@ -204,6 +204,44 @@
   };
 
   /* ---------- 轴 3：f123 ↔ 界面深度（第366轮精确线性 ink = f123 + (1-f123)×tex） ---------- */
+  /* 【第462轮（作者：Lead）】把「深纹档位」的两个例外改成**规则表**，不再写成嵌套 if。
+     为什么：第451/453 轮各加了一条例外，代码变成了「常量 + 两个 if + 三处注释」；
+     以后再加一族，又是第三个 if。改成表以后，新规则只是往数组里加一条（判据 + 上限 + 证据），
+     求值器只有一份，且可以按 id 单测。
+     证据要求：每条规则必须写 `why`（哪一轮、哪个真机实验、结论是什么），没有证据的不许进表。 */
+  m.DEEP_GRAIN_THRESHOLDS = {
+    /* 烧边强度 ≥ 0.8：第451轮真机（_probe/r451-hires-depth）15/16 两支从 90%→55% 后
+       gray +37.9/+29.1 → +11.9/+1.7、cDE 15.9/13.6 → 5.4/3.9，band 不动。 */
+    burntStrong: 0.8
+  };
+  /* 规则表：自上而下，**第一条命中即生效**（后续规则不覆盖）；都不命中 ⇒ hiResDeep 用 0.90、其余用 0.55。 */
+  m.GRAIN_DEPTH_RULES = [
+    {
+      id: 'burnt-outline',
+      cap: function () { return m.GRAIN_LAYER_MAX_UI_DEPTH; },
+      when: function (b) {
+        return !!(b && b._params && Number(b._params.burntEdgesAmount) >= m.DEEP_GRAIN_THRESHOLDS.burntStrong);
+      },
+      why: '烧边族：Procreate 的烧边是描边算子，画世界当独立纹理层用会整片啃墨（第451轮真机 2/2 改善）'
+    },
+    {
+      id: 'single-brush',
+      cap: function () { return m.GRAIN_LAYER_MAX_UI_DEPTH; },
+      when: function (b) {
+        return !!(b && !(b.dualOn || b.dualSubBrush || b._nativeDualFromBru));
+      },
+      why: '单笔没有副笔分摊墨量：90% 纹理调制把芯部墨量压到 37/255、边缘爬升 215px（第453轮真机）'
+    }
+  ];
+  /* 命中规则的上限；没有命中返回 null（交给调用方用默认档） */
+  m.grainDepthRuleCap = function (brush) {
+    for (let i = 0; i < m.GRAIN_DEPTH_RULES.length; i++) {
+      const r = m.GRAIN_DEPTH_RULES[i];
+      if (r.when(brush)) return r.cap();
+    }
+    return null;
+  };
+
   m.computeGrainUiDepth = function (brush, match) {
     let uiDepth = Math.max(0, Math.min(1, brush.textureDepth === undefined ? 1 : Number(brush.textureDepth) || 0));
     if (match && match.grainLayer) {
@@ -213,12 +251,43 @@
         const hiResDeep = !!(brush._params && !brush._bruExtra && !match.fromSubGrain &&
           Number(brush._params.textureApplication) === 1 &&
           match.plain && match.plain.w >= 1024 && Number(brush.textureDepth) >= 0.90);
-        const maxUi = hiResDeep ? m.GRAIN_LAYER_HIRES_UI_DEPTH : m.GRAIN_LAYER_MAX_UI_DEPTH;
-        uiDepth = Math.min(maxUi, hiResDeep ? uiDepth * m.GRAIN_LAYER_HIRES_UI_DEPTH : uiDepth * m.GRAIN_LAYER_DEPTH_RATIO);
+        /* 高分辨率深纹默认 0.90；被规则表命中的（烧边族 / 单笔）改用 0.55。 */
+        const ruleCap = m.grainDepthRuleCap(brush);
+        const hiresCap = ruleCap === null ? m.GRAIN_LAYER_HIRES_UI_DEPTH : ruleCap;
+        const maxUi = hiResDeep ? hiresCap : m.GRAIN_LAYER_MAX_UI_DEPTH;
+        uiDepth = Math.min(maxUi, hiResDeep ? uiDepth * hiresCap : uiDepth * m.GRAIN_LAYER_DEPTH_RATIO);
         uiDepth = Math.round(uiDepth * 10000) / 10000;
       }
     }
     return uiDepth;
+  };
+
+  /* ---------- 画世界「间距—落点直径」传递函数（第465轮真机标定） ----------
+     机制（_probe/r465-spacing-knee/report.md，MuMu 实例1，3000² 画布，每档 2 遍）：
+       同一支笔（f8=2000）只改 spacing：1% → 426、2% → 599、3% → 730、4% → 840、6% → 1021、8% → 1173。
+       六个点严格落在 band = 426 × spacing^0.49 上（幂律，指数 0.49 ≈ 1/2）；
+       而 f8（924/1600/2000）、笔尖像素（512/924/1024）、f12（MAXWIDTH）都不改变它
+       —— 极密间距下画世界按「间距」决定落点直径，名义直径只在上限处生效：
+         **渲染直径 = min(0.84 × f8, 426 × √spacing)**。
+     所以「转出来变小」的根因是**间距太密**，不是尺寸字段写错；反解 f8 无效（已实测排除）。
+     保住直径所需的最小间距： sp ≥ (r × 0.84 × f8 / 426)²，r 为「愿意接受的比例」（默认 0.9）。
+     427/599/730/840/1021/1173 这些常数来自真机，不许当魔法数改动；要重标就重跑上面那组扫 spacing。 */
+  m.SPACING_KNEE = {
+    stampAtOnePercent: 426,   // spacing=1% 时的落点直径（真机，笔尖 512² 的这族）
+    exponent: 0.5,            // band ∝ spacing^0.49，取 0.5
+    acceptRatio: 0.9,         // 愿意接受「目标直径」的 90%
+    capPct: 4                 // 只在 ≤4% 区间内抬（真机 4% 已到 0.84×f8，再高无收益）
+  };
+  /* 返回「为了保住直径，间距至少要多少」；不改已有更大的间距，也不超过 capPct */
+  m.spacingForBrushSize = function (spacingPct, sizePx) {
+    const sp = Number(spacingPct);
+    const s = Number(sizePx);
+    if (!(sp > 0) || !(s > 0)) return spacingPct;
+    const k = m.SPACING_KNEE;
+    const target = k.acceptRatio * 0.84 * s;                 // 想要的落点直径
+    const need = Math.pow(target / k.stampAtOnePercent, 1 / k.exponent);
+    if (!(need > sp)) return spacingPct;                     // 现有间距已经够
+    return Math.round(Math.min(k.capPct, need) * 100) / 100;
   };
 
   m.depthToF123 = function (uiDepth) {
@@ -352,75 +421,297 @@
     return baseFlow;
   };
 
-  /* ---------- 低载荷浅釉 / 极密浅釉纹理层 / 亮色叠加 / 递归混色多数量不透明度补偿（第356/419/420轮） ---------- */
-  m.compensateOpacity = function (brush, baseOp, match) {
-    /* 【第435轮（作者：Lead）】烘焙深度被截断（`_bakeDepthCap`）的笔刷：衰减已被降下来，源不透明度
-       不应再被烘焙压淡「省」掉。按源 1.0 进入下面的既有分支（isLowLoadGlaze / Overlay 罩染等仍生效，
-       与真机对照包里「源 opacity 置 1」完全同构）。 */
-    if (brush && brush._bakeDepthCap && baseOp > 0 && baseOp < 1) baseOp = 1;
-    const isLowLoadGlaze = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
-      !!brush._params.renderingModulatedTransfer && Number(brush._params.dynamicsLoad) > 0 &&
-      Number(brush._params.dynamicsLoad) <= 0.15 && Number(brush._params.dynamicsPressureOpacity) > 0.1 &&
-      !(match && match.grainLayer);
-    if (isLowLoadGlaze) return Math.max(0.05, baseOp * 0.65);
-    /* 【第420轮（作者：Antigravity）】Procreate 浅釉模式（MaxTransfer + ModulatedTransfer + 非递归）在极低间距（<=1%）
-       且低载荷（<=0.20）+ 压力不透明度（>0.1）下即使挂载了独立纹理层，画世界逐点累加仍会把半透明水彩压成死黑
-       （实测 #08 圣匣 gray -89.9、#11 槲寄生 gray -42.8）。按压力不透明度与载荷连续折算整笔不透明度封顶。 */
-    const sp = Number(brush.spacingPct);
-    const dynLoad = brush._params ? Number(brush._params.dynamicsLoad) : 0;
-    const pOp = brush._params ? Number(brush._params.dynamicsPressureOpacity) : 0;
-    const isDenseLightGlazeGrain = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
-      !!(match && match.grainLayer) &&
-      !!brush._params.renderingMaxTransfer && !!brush._params.renderingModulatedTransfer &&
-      !brush._params.renderingRecursiveMixing &&
-      sp > 0 && sp <= 1.0 && dynLoad > 0 && dynLoad <= 0.20 && pOp > 0.1;
-    if (isDenseLightGlazeGrain) {
-      const glazeScale = Math.max(0.45, Math.min(0.82, 1 - 0.95 * pOp * (1 - dynLoad)));
-      return Math.max(0.05, Math.round(baseOp * glazeScale * 1000) / 1000);
-    }
-    /* 【第420轮（作者：Antigravity）】Procreate 亮色/相加画笔混合（blendMode=3）配 Overlay 双笔在浅底上呈通透薄罩染，
-       画世界正常模式按 1.00 不透明度直出显著偏深（#25 锡 gray -61/-71）。 */
-    const isAddOverlayWash = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
-      Number(brush._params.blendMode) === 3 && !!brush.dualOn && Number(brush.procreateDualBlendMode) === 11 &&
-      baseOp > 0.7;
-    if (isAddOverlayWash) return Math.max(0.05, Math.round(baseOp * 0.55 * 1000) / 1000);
-    /* 【第421轮（作者：Antigravity）】Procreate 差值（dualBlend=6）双笔按 |a1-a2| 镂空减墨，而画世界 f122=9
-       在黑墨细线上不削减整笔透明度（实测 #03 糸｜用力空心 gray -106.3 死黑）。按副笔不透明度折算净透度上限。 */
-    const hollowSub = brush.dualSubBrush || brush.bruDualSubBrush;
-    if (brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
-        (brush.dualOn || brush.bruDualEnabled) &&
-        Number(brush.procreateDualBlendMode) === 6 && hollowSub && baseOp > 0.6) {
-      const subOp = hollowSub.opacity === undefined ? 1 : Number(hollowSub.opacity);
-      if (subOp >= 0.4) {
-        return Math.max(0.25, Math.round(baseOp * Math.max(0.35, 1 - subOp * 0.75) * 1000) / 1000);
+  /* ---------- 低载荷浅釉 / 极密浅釉纹理层 / 亮色叠加 / 递归混色多数量不透明度补偿（第356/419/420轮） ----------
+     【第462轮（作者：Lead）】原来这里是 6 段「算几个变量 → if → return 系数」的堆叠，每条只对一族有效，
+     再加一族就得再插一段。现在统一成**规则表**：每条 = {id, when, apply, why}，
+     求值器只有一份（首条命中即返回），新族只往数组里加一条，且可单独单测。
+     纪律：`why` 必须写清「哪一轮、什么真机证据」，没有证据的规则不许进表；
+     `when` 只许看**源参数**（renderingMode / blendMode / dualBlend / spacing / load / count / 颗粒统计），
+     不许看笔刷名字或编号——名字特判在 `r462_grain_depth_rules_test.js` 里是一道静态契约门。 */
+  m.OPACITY_RULES = [
+    {
+      id: 'low-load-glaze',
+      why: 'Procreate 低载荷浅釉（MaxTransfer+ModulatedTransfer、load≤0.15、有压力不透明度）在画世界会按整笔 1.0 直出，实测偏深；×0.65（第356轮）',
+      when: function (b, match) {
+        const p = b._params || {};
+        return b.source === 'procreate' && !b._bruExtra && !!b._params &&
+          !!p.renderingModulatedTransfer && Number(p.dynamicsLoad) > 0 &&
+          Number(p.dynamicsLoad) <= 0.15 && Number(p.dynamicsPressureOpacity) > 0.1 &&
+          !(match && match.grainLayer);
+      },
+      apply: function (b, baseOp) { return Math.max(0.05, baseOp * 0.65); }
+    },
+    {
+      id: 'dense-light-glaze-grain',
+      why: '浅釉 + 极低间距（≤1%）+ 低载荷（≤0.20）+ 压力不透明度，即使挂独立纹理层也会被逐点累加成死黑（#08 −89.9 / #11 −42.8）；按载荷连续折算（第420轮）',
+      when: function (b, match) {
+        const p = b._params || {};
+        const sp = Number(b.spacingPct);
+        return b.source === 'procreate' && !b._bruExtra && !!b._params && !!(match && match.grainLayer) &&
+          !!p.renderingMaxTransfer && !!p.renderingModulatedTransfer && !p.renderingRecursiveMixing &&
+          sp > 0 && sp <= 1.0 && Number(p.dynamicsLoad) > 0 && Number(p.dynamicsLoad) <= 0.20 &&
+          Number(p.dynamicsPressureOpacity) > 0.1;
+      },
+      apply: function (b, baseOp) {
+        const p = b._params || {};
+        const dynLoad = Number(p.dynamicsLoad) || 0, pOp = Number(p.dynamicsPressureOpacity) || 0;
+        const glazeScale = Math.max(0.45, Math.min(0.82, 1 - 0.95 * pOp * (1 - dynLoad)));
+        return Math.max(0.05, Math.round(baseOp * glazeScale * 1000) / 1000);
       }
-    }
-    /* 【第421轮（作者：Antigravity）】Procreate 固定画布正片叠底暗纸纹（texApp=1, grainBlend=1, depth>=0.99, mean<120）
-       在极低间距（<=1.5%）满不透明满流量下由纸纹亮度封顶，画世界按逐笔尖叠印会把非零纸纹区全部压成死黑
-       （实测 #07 游离 gray -51.7、#13 潺潺 gray -31.0）。按暗纸纹平均亮度封顶 f13（保留含星点拆对的独立路径）。 */
-    const effFlowOp = brush.flowPct === undefined ? 1 : Number(brush.flowPct);
-    if (brush.source === 'procreate' && !brush._bruExtra && !!brush._params && !brush.bruDualRefUuid &&
-        !!(match && match.grainLayer && match.plain && match.plain.gray && match.plain.gray.length) &&
-        Number(brush._params.textureApplication) === 1 && Number(brush.grainBlendMode) === 1 &&
-        Number(brush.textureDepth) >= 0.99 && sp > 0 && sp <= 1.5 && baseOp >= 0.95 && effFlowOp >= 0.95) {
-      const g = match.plain.gray, n = g.length, step = Math.max(1, Math.floor(n / 65536));
-      let s = 0, k = 0;
-      for (let i = 0; i < n; i += step) { s += g[i]; k++; }
-      const gMean = k > 0 ? s / k : 255;
-      if (gMean < 120) {
+    },
+    {
+      id: 'add-overlay-wash',
+      why: '亮色/相加混合（blendMode=3）配 Overlay 双笔在浅底是通透薄罩染，画世界按 1.00 直出显著偏深（#25 锡 −61/−71）；×0.55（第420轮）',
+      when: function (b) {
+        const p = b._params || {};
+        return b.source === 'procreate' && !b._bruExtra && !!b._params &&
+          Number(p.blendMode) === 3 && !!b.dualOn && Number(b.procreateDualBlendMode) === 11;
+      },
+      apply: function (b, baseOp) { return baseOp > 0.7 ? Math.max(0.05, Math.round(baseOp * 0.55 * 1000) / 1000) : baseOp; }
+    },
+    {
+      id: 'hollow-difference-sub',
+      why: '差值双笔（dualBlend=6）在 Procreate 是 |a1−a2| 镂空减墨，画世界 f122=9 在细线上不减整笔透明度（#03 −106.3 死黑）；按副笔不透明度折算净透度（第421轮）',
+      when: function (b) {
+        const hollowSub = b.dualSubBrush || b.bruDualSubBrush;
+        const subOp = hollowSub && hollowSub.opacity !== undefined ? Number(hollowSub.opacity) : 1;
+        return b.source === 'procreate' && !b._bruExtra && !!b._params &&
+          (b.dualOn || b.bruDualEnabled) && Number(b.procreateDualBlendMode) === 6 && !!hollowSub && subOp >= 0.4;
+      },
+      apply: function (b, baseOp) {
+        const hollowSub = b.dualSubBrush || b.bruDualSubBrush;
+        const subOp = hollowSub && hollowSub.opacity !== undefined ? Number(hollowSub.opacity) : 1;
+        return baseOp > 0.6 ? Math.max(0.25, Math.round(baseOp * Math.max(0.35, 1 - subOp * 0.75) * 1000) / 1000) : baseOp;
+      }
+    },
+    {
+      id: 'dark-paper-cap',
+      why: '固定画布正片叠底暗纸纹（texApp=1、grainBlend=1、depth≥0.99、均值<120）在极低间距满不透明满流量下被纸纹封顶，画世界逐笔尖叠印会把非零纸纹区压成死黑（#07 −51.7 / #13 −31.0）；按纸纹均值封顶（第421轮）',
+      when: function (b, match) {
+        const p = b._params || {};
+        const sp = Number(b.spacingPct);
+        const effFlowOp = b.flowPct === undefined ? 1 : Number(b.flowPct);
+        return b.source === 'procreate' && !b._bruExtra && !!b._params && !b.bruDualRefUuid &&
+          !!(match && match.grainLayer && match.plain && match.plain.gray && match.plain.gray.length) &&
+          Number(p.textureApplication) === 1 && Number(b.grainBlendMode) === 1 &&
+          Number(b.textureDepth) >= 0.99 && sp > 0 && sp <= 1.5 && effFlowOp >= 0.95;
+      },
+      apply: function (b, baseOp, match) {
+        if (baseOp < 0.95) return baseOp;
+        const g = match.plain.gray, n = g.length, step = Math.max(1, Math.floor(n / 65536));
+        let s = 0, k = 0;
+        for (let i = 0; i < n; i += step) { s += g[i]; k++; }
+        const gMean = k > 0 ? s / k : 255;
+        if (gMean >= 120) return baseOp;
         return Math.max(0.55, Math.min(0.75, Math.round((gMean / 255 + 0.28) * 1000) / 1000));
       }
+    },
+    {
+      id: 'recursive-multi-count',
+      why: '递归混色 + 多数量（cnt≥8）低不透明度会随同点多次叠印累积，画世界 f13 是整笔硬封顶（#22 op 0.49/cnt 16 发白 +90）；按 1−(1−op)² 折算（第419轮）',
+      when: function (b) {
+        const p = b._params || {};
+        return b.source === 'procreate' && !b._bruExtra && !!b._params &&
+          !!p.renderingRecursiveMixing && Math.round(Number(b.scatterCount) || 1) >= 8;
+      },
+      apply: function (b, baseOp) {
+        return (baseOp > 0.1 && baseOp < 0.75)
+          ? Math.min(0.88, Math.round((1 - Math.pow(1 - baseOp, 2)) * 1000) / 1000)
+          : baseOp;
+      }
     }
-    /* 【第419轮（作者：Antigravity）】Procreate 递归混色 + 多数量（cnt>=8）低不透明度（<0.75）会随同点多次叠印
-       向上累积不透明度，而画世界 f13 是整笔硬封顶（实测 #22 流光纱2 op=0.49/cnt=16 配合纹理层直接发白 +90 灰阶）。 */
-    const isRecursiveMultiCount = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
-      !!brush._params.renderingRecursiveMixing && Math.round(Number(brush.scatterCount) || 1) >= 8 &&
-      baseOp > 0.1 && baseOp < 0.75;
-    if (isRecursiveMultiCount) return Math.min(0.88, Math.round((1 - Math.pow(1 - baseOp, 2)) * 1000) / 1000);
+  ];
+
+  m.compensateOpacity = function (brush, baseOp, match) {
+    /* 烘焙深度被截断的笔刷：衰减已降下来，源不透明度不再被「省」掉（第435轮） */
+    if (brush && brush._bakeDepthCap && baseOp > 0 && baseOp < 1) baseOp = 1;
+    for (let i = 0; i < m.OPACITY_RULES.length; i++) {
+      const rule = m.OPACITY_RULES[i];
+      if (rule.when(brush, match, baseOp)) return rule.apply(brush, baseOp, match);
+    }
     return baseOp;
   };
 
-  /* ---------- 淡入淡出默认护栏 f134（第356轮）与方形笔触 f41（第289/350轮） ---------- */
+  /* ---------- Procreate 内置笔尖识别与默认尺寸判定（统一单一事实源） ---------- */
+  m.PROCREATE_SIZE_UI_PRESETS = [0.24, 0.5, 1.0];
+  m.PROCREATE_SIZE_UI_PRESET_TOL = 0.015;
+  m.isProcreateUiPresetSize = function (v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return false;
+    for (let i = 0; i < m.PROCREATE_SIZE_UI_PRESETS.length; i++) {
+      if (Math.abs(n - m.PROCREATE_SIZE_UI_PRESETS[i]) <= m.PROCREATE_SIZE_UI_PRESET_TOL) return true;
+    }
+    return false;
+  };
+
+  function bundledShapeStr(brushOrPath) {
+    if (typeof brushOrPath === 'string') return brushOrPath;
+    return String((brushOrPath && brushOrPath.bundledShapePath) || '');
+  }
+  m.isBlankSquareBundledShape = function (brushOrPath) {
+    const bsp = bundledShapeStr(brushOrPath).toLowerCase();
+    return bsp === 'brush-preset-blank.png' || bsp.endsWith('/brush-preset-blank.png');
+  };
+  m.isFlatInkBundledShape = function (brushOrPath) {
+    return /flat[-_ ]?ink/i.test(bundledShapeStr(brushOrPath));
+  };
+
+  /* ---------- 双笔刷拆对补偿规则表（Procreate → 画世界Pro，第355/419/420/424/467轮） ----------
+     收拢原散落在 convert.js: buildBruDualPairBrushes 里的 8 处临时补丁为声明式规则表：
+     每条 = { id, when(ctx), apply(ctx, out), why }，按顺序累加应用到拆对输出上下文 out。
+     纪律同 OPACITY_RULES：只看物理与源参数，禁止按笔刷名字判断。 */
+  m.DUAL_PAIR_RULES = [
+    {
+      id: 'sync-stale-sub-size',
+      why: 'Procreate <=500px 非镂空组合笔的 Sub01 常残留合并前默认尺寸（0.24/0.5/1.0）或比主笔更大（#12 53px 配 422px）；同步到主笔尺寸（第355/420轮）',
+      when: function (c) {
+        return c.isNativeProDual && !c.isHollowDual && c.mainSize > 0 && c.mainSize <= 500 &&
+          (c.rawSubSize > c.mainSize || (c.subHasStaleDefaultPSz && c.mainSpacing > 0));
+      },
+      apply: function (c, out) {
+        out.subSize = Math.max(1, Math.round(c.mainSize));
+        out.sizeSynced = true;
+      }
+    },
+    {
+      id: 'scale-large-stale-sub-size',
+      why: '>500px 超大组合笔（如 1817px）若离散外围副笔停留在默认 paintSize≈0.24 且不足主笔一半，按主副 maxSize 比对齐主笔滑块位置（第420轮）',
+      when: function (c) {
+        return !c.isHollowDual && c.isDiscreteOuterSub && c.mainSize > 500 &&
+          c.subHasStaleDefaultPSz && c.rawSubSize < c.mainSize * 0.5 &&
+          c.subMaxSize > 0 && c.mainMaxSize > 0;
+      },
+      apply: function (c, out) {
+        out.subSize = Math.max(1, Math.min(m.BRU_MAX_SIZE_PX, Math.round(c.mainSize * (c.subMaxSize / c.mainMaxSize))));
+        out.sizeSynced = true;
+      }
+    },
+    {
+      id: 'clip-sub-scatter',
+      why: '无散布主笔（scatterPct<2%）配大散布非星点副笔会在画世界触发 K_hsj(cnt) 爆宽（#23 爆高 3.4×）；同步归零副笔散布与数量（第355/424轮）',
+      when: function (c) {
+        return c.isNativeProDual && !c.isSparkleSub && (!c.brush.scatterOn || (c.brush.scatterPct || 0) < 2);
+      },
+      apply: function (c, out) { out.clipSubScatter = true; }
+    },
+    {
+      id: 'inherit-pressure-secondary-color',
+      why: 'Procreate 组合笔只有主笔有颜色动态面板，拆对后若副笔 f114 为空会在双色主笔外圈画出死黑毛边（#19/#20）；非镂空非离散外围副笔继承主笔压力副色（第419/420轮）',
+      when: function (c) {
+        return c.isNativeProDual && !c.isHollowDual && !c.isDiscreteOuterSub &&
+          Number.isFinite(c.mainSecPressure) && c.mainSecPressure > 0.001 &&
+          !(Number.isFinite(c.subSecPressure) && c.subSecPressure > 0.001);
+      },
+      apply: function (c, out) { out.inheritedSecPressure = Math.min(1, c.mainSecPressure); }
+    },
+    {
+      id: 'low-load-glaze-pair',
+      why: '低载荷浅釉双笔（ModulatedTransfer + load≤0.15 + 压力不透明度）拆对后副笔按 1.0 直出偏深；副笔不透明度与流量同乘 0.65（第356轮）',
+      when: function (c) {
+        return c.isNativeProDual && !!c.p.renderingModulatedTransfer &&
+          c.mainLoad > 0 && c.mainLoad <= 0.15 && Number(c.p.dynamicsPressureOpacity) > 0.1;
+      },
+      apply: function (c, out) {
+        out.secOpacity = Math.max(0.05, c.secOpacityBase * 0.65);
+        out.secFlow = Math.max(0.05, c.secFlowBase * 0.65);
+      }
+    },
+    {
+      id: 'linear-burn-synth-main',
+      why: 'Procreate 线性加深(8)拆对双笔若主笔无自带位图（回退满实心圆头）且源带载荷衰减（load<0.85），满流量叠印会把副笔干擦肌理糊成死黑（吹石#8 真机实测 coreInk 255→160，第467轮）',
+      when: function (c) {
+        return c.isNativeProDual && Number(c.brush.procreateDualBlendMode) === 8 &&
+          !(c.brush.tip && c.brush.tip.rgba) && c.mainLoad > 0 && c.mainLoad < 0.85;
+      },
+      apply: function (c, out) {
+        out.secOpacity = Math.max(0.25, Math.round(c.secOpacityBase * 0.88 * 1000) / 1000);
+        out.secFlow = Math.max(0.2, Math.round(c.secFlowBase * Math.min(0.65, (c.subLoad > 0 ? c.subLoad : 0.5) * 1.1) * 1000) / 1000);
+        out.priOpacity = Math.max(0.4, Math.round(c.priOpacityBase * 0.90 * 1000) / 1000);
+        out.priFlow = Math.max(0.2, Math.round(c.priFlowBase * Math.min(0.6, c.mainLoad * 0.8) * 1000) / 1000);
+      }
+    },
+    {
+      id: 'dense-main-discrete-sub-opacity',
+      why: '密集主笔（spacing<10%）搭配离散多数量副笔（cnt≥4, spacing≥15, scatter≥25）拆对后按 1.0 叠印会冲出死黑云团（#34）或过曝星点（#15）；星点×0.65/云团×0.45（第420轮）',
+      when: function (c) {
+        return c.isDiscreteOuterSub && Math.round(Number(c.sub.scatterCount) || 1) >= 4 &&
+          c.mainSpacing > 0 && c.mainSpacing < 10;
+      },
+      apply: function (c, out) {
+        if (out.matched.indexOf('low-load-glaze-pair') >= 0 || out.matched.indexOf('linear-burn-synth-main') >= 0) return;
+        out.secOpacity = Math.max(0.05, Math.round(c.secOpacityBase * (c.isSparkleSub ? 0.65 : 0.45) * 1000) / 1000);
+      }
+    },
+    {
+      id: 'dense-glitter-sub-flow',
+      why: '高数量闪片主笔（cnt≥5, spacing≥15%）拆对后副笔流量按 0.65 折算，防过曝叠加（第420轮）',
+      when: function (c) {
+        return c.isNativeProDual && Math.round(Number(c.brush.scatterCount) || 1) >= 5 && c.mainSpacing >= 15;
+      },
+      apply: function (c, out) {
+        if (out.matched.indexOf('low-load-glaze-pair') >= 0 || out.matched.indexOf('linear-burn-synth-main') >= 0) return;
+        out.secFlow = Math.max(0.05, c.secFlowBase * 0.65);
+      }
+    }
+  ];
+
+  m.computeDualPairAdjustments = function (brush, info, sub) {
+    info = info || {};
+    sub = sub || {};
+    const p = (brush && brush._params) || {};
+    const sp = (sub && sub._params) || {};
+    const isNativeProDual = !!(brush && brush.source === 'procreate' && !brush._nativeDualFromBru &&
+      brush._params && sub && sub._params);
+    const rawSubSize = Math.max(1, Math.round(info.diameter || (brush && brush.sizePx) || 100));
+    const subPSz = Number(sp.paintSize);
+    const ctx = {
+      brush: brush || {},
+      info: info,
+      sub: sub,
+      p: p,
+      sp: sp,
+      isNativeProDual: isNativeProDual,
+      rawSubSize: rawSubSize,
+      mainSize: Number(brush && brush.sizePx) || 0,
+      mainSpacing: Number(brush && brush.spacingPct) || 0,
+      mainMaxSize: Number(p.maxSize) || 0,
+      subMaxSize: Number(sp.maxSize) || 0,
+      subHasStaleDefaultPSz: m.isProcreateUiPresetSize(subPSz),
+      isHollowDual: !!(brush && (brush.procreateDualBlendMode === 6 || brush.procreateDualBlendMode === 7 ||
+        brush.dualBlendMode === 'difference' || brush.dualBlendMode === 'subtract')),
+      isDiscreteOuterSub: isNativeProDual && Number(sub.spacingPct || 0) >= 15 && Number(sub.scatterPct || 0) >= 25,
+      isSparkleSub: isNativeProDual && (Number(brush.procreateDualBlendMode) === 7 || Number(brush.procreateDualBlendMode) === 9),
+      mainLoad: isNativeProDual ? Number(p.dynamicsLoad) : 0,
+      subLoad: isNativeProDual ? Number(sp.dynamicsLoad) : 0,
+      mainSecPressure: isNativeProDual ? Number(p.dynamicsPressureSecondaryColor) : 0,
+      subSecPressure: isNativeProDual ? Number(sp.dynamicsPressureSecondaryColor) : 0,
+      priOpacityBase: brush && brush.opacity !== undefined ? brush.opacity : 1,
+      priFlowBase: brush && brush.flowPct !== undefined ? brush.flowPct : 1,
+      secOpacityBase: sub.opacity === undefined ? 1 : sub.opacity,
+      secFlowBase: sub.flowPct === undefined ? 1 : sub.flowPct
+    };
+    const out = {
+      subSize: rawSubSize,
+      sizeSynced: false,
+      clipSubScatter: false,
+      inheritedSecPressure: undefined,
+      secOpacity: ctx.secOpacityBase,
+      secFlow: sub.flowPct,
+      priOpacity: undefined,
+      priFlow: undefined,
+      matched: []
+    };
+    for (let i = 0; i < m.DUAL_PAIR_RULES.length; i++) {
+      const rule = m.DUAL_PAIR_RULES[i];
+      if (rule.when(ctx)) {
+        rule.apply(ctx, out);
+        out.matched.push(rule.id);
+      }
+    }
+    return out;
+  };
+
+  /* ---------- 淡入淡出默认护栏 f134（第356轮）与方形笔触 f41（第289/350/467轮） ---------- */
   m.defaultFadeInOut = function (brush) {
     if (brush.bruFadeInOut !== undefined) return brush.bruFadeInOut;
     return (brush.source === 'procreate' && !brush._bruExtra && brush._params && !brush.taperOn) ? false : undefined;
@@ -428,7 +719,8 @@
 
   m.inferSquareTip = function (brush, opts, isBinarySquareTip) {
     if (brush.bruSquareTip !== undefined) return !!brush.bruSquareTip;
-    return brush.source !== 'bru' && (!opts || opts.fidelity !== false) && isBinarySquareTip(brush.tip);
+    if (brush.source === 'bru' || (opts && opts.fidelity === false)) return false;
+    return isBinarySquareTip(brush.tip) || m.isBlankSquareBundledShape(brush);
   };
 
   /* ---------- 纹理统计、低方差拉伸、无缝程序化纸纹与颗粒层路由 ---------- */

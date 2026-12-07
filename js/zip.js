@@ -120,13 +120,33 @@
     return { date, time };
   }
 
+  function isPrecompressed(bytes) {
+    if (!bytes || bytes.length < 256) return false;
+    // PNG (\x89PNG\r\n\x1a\n)
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+        bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return true;
+    // JPEG (\xff\xd8\xff)
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return true;
+    // ZIP / BRU / BRUSHSET (PK\x03\x04)
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) return true;
+    // WebP (RIFF....WEBP)
+    if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return true;
+    return false;
+  }
+
   function makeZipEntry(f, now, offset) {
     const nameBytes = util.utf8Encode(f.name);
     const crc = util.crc32(f.data);
-    const comp = zlib.deflateRaw(f.data, 9);
-    const useDeflate = comp.length < f.data.length;
-    const data = useDeflate ? comp : f.data;
-    const method = useDeflate ? 8 : 0;
+    let data = f.data;
+    let method = 0;
+    if (!isPrecompressed(f.data)) {
+      const comp = zlib.deflateRaw(f.data, 9);
+      if (comp.length < f.data.length) {
+        data = comp;
+        method = 8;
+      }
+    }
     const local = new Uint8Array(30 + nameBytes.length);
     const dv = new DataView(local.buffer);
     dv.setUint32(0, 0x04034b50, true);

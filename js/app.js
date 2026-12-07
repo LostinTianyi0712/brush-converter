@@ -193,14 +193,27 @@
     if (brush.hasTexture === false) return null;
     if (textureCache.has(brush)) return textureCache.get(brush);
     let w = 0, h = 0, get = null;
-    if (brush.source === 'bru') {
+    /* 【第453轮（作者：Lead）】Procreate 的 Grain.png 把纹理信息放在 **RGB**、alpha 恒 255
+       （实测「布鲁格子plus」2048² 颗粒：alpha min/max/mean = 255/255/255，R = 0..255 均值 75.6）。
+       以前这里只取 alpha 通道 ⇒ 遮罩整片不透明 ⇒ destination-in 等于没遮 ⇒
+       **所有 Procreate 源笔刷的预览都渲染成同一条没有颗粒的「默认笔刷」**（用户 2026-12-03 报的就是这个）。
+       改成与烘焙同源的 convert.textureGray（RGB×alpha 的覆盖率），预览才和实际写出的纹理一致。 */
+    const tg = BC.convert && BC.convert.textureGray ? BC.convert.textureGray(brush) : null;
+    if (tg && tg.w > 0 && tg.h > 0) {
+      w = tg.w; h = tg.h;
+      get = function (x, y) { return tg.gray[y * w + x]; };
+    } else if (brush.source === 'bru') {
       const tex = BC.convert.textureGray(brush);
       if (!tex) return null;
       w = tex.w; h = tex.h;
       get = function (x, y) { return tex.gray[y * w + x]; };
     } else if (brush._grainRgba && brush._grainRgba.w) {
       w = brush._grainRgba.w; h = brush._grainRgba.h;
-      get = function (x, y) { return brush._grainRgba.rgba[(y * w + x) * 4 + 3]; };
+      get = function (x, y) {
+        const o = (y * w + x) * 4;
+        const g = brush._grainRgba.rgba;
+        return Math.round((g[o] + g[o + 1] + g[o + 2]) * g[o + 3] / 765);
+      };
     } else if (brush._patternPixels && brush._patternPixels.w) {
       const pp = brush._patternPixels; w = pp.w; h = pp.h;
       get = function (x, y) {
@@ -1280,12 +1293,12 @@
     return !!(el.auto && el.auto.checked);
   }
   function sai2BytesToB64(bytes) {
-    let bin = '';
+    const parts = [];
     const CH = 0x8000;
     for (let i = 0; i < bytes.length; i += CH) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + CH)));
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + CH))));
     }
-    return btoa(bin);
+    return btoa(parts.join(''));
   }
   /* 转换 SAI2 时调用：满足「桌面版 + 勾了自动写入 + 找到目录」就直接落盘 */
   async function autoSaveSai2ToFolder(list, opts) {
@@ -2845,7 +2858,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.163';
+const APP_VERSION = '2.8.164';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
