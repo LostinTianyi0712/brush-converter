@@ -528,9 +528,12 @@
     const followsDirection = !params.shapeAzimuth && Math.abs(nv('shapeRotation') - 1) < 0.000001;
     const roundnessPct = fullSize > 0 ? Math.max(0, Math.min(100,
       nativeSizeDiameter(sizeRange, Math.max(0, Math.min(1, nv('shapeRoundness', 1)))) / fullSize * 100)) : 100;
-    const taperOn = nv('taperSize') > 0.001 || nv('taperOpacity') > 0.001;
-    const taperSizeV = nv('taperSize'), taperOpacityV = nv('taperOpacity');
-    const taperStartLen = nv('taperStartLength'), taperEndLen = nv('taperEndLength');
+    const touchTaper = nv('taperSize') > 0.001 || nv('taperOpacity') > 0.001 || nv('taperStartLength') > 0.001 || nv('taperEndLength') > 0.001;
+    const taperSizeV = touchTaper ? nv('taperSize') : nv('pencilTaperSize');
+    const taperOpacityV = touchTaper ? nv('taperOpacity') : nv('pencilTaperOpacity');
+    const taperStartLen = touchTaper ? nv('taperStartLength') : nv('pencilTaperStartLength');
+    const taperEndLen = touchTaper ? nv('taperEndLength') : nv('pencilTaperEndLength');
+    const taperOn = taperSizeV > 0.001 || taperOpacityV > 0.001;
     const wetAmount = nv('wetEdgesAmount');
     const smudgeSizeV = nv('smudgeSize'), smudgeOpacityV = nv('smudgeOpacity');
     // Paint/Smudge/Erase are separate tools. Their remembered size/opacity
@@ -1580,6 +1583,10 @@
       taperOpacity: Math.max(0, Math.min(1, brush.taperOpacity === undefined ? (brush.taperOn ? 0.5 : 0) : (keepTaperParams ? brush.taperOpacity : 0))),
       taperStartLength: Math.max(0, Math.min(1, brush.taperStartLength === undefined ? (brush.taperOn ? 0.2 : 0) : (keepTaperParams ? brush.taperStartLength : 0))),
       taperEndLength: Math.max(0, Math.min(1, brush.taperEndLength === undefined ? (brush.taperOn ? 0.3 : 0) : (keepTaperParams ? brush.taperEndLength : 0))),
+      pencilTaperSize: Math.max(0, Math.min(1, brush.taperSize === undefined ? (brush.taperOn ? 0.5 : 0) : (keepTaperParams ? brush.taperSize : 0))),
+      pencilTaperOpacity: Math.max(0, Math.min(1, brush.taperOpacity === undefined ? (brush.taperOn ? 0.5 : 0) : (keepTaperParams ? brush.taperOpacity : 0))),
+      pencilTaperStartLength: Math.max(0, Math.min(1, brush.taperStartLength === undefined ? (brush.taperOn ? 0.2 : 0) : (keepTaperParams ? brush.taperStartLength : 0))),
+      pencilTaperEndLength: Math.max(0, Math.min(1, brush.taperEndLength === undefined ? (brush.taperOn ? 0.3 : 0) : (keepTaperParams ? brush.taperEndLength : 0))),
       wetEdgesAmount: brush.wetEdgesOn ? Math.max(0, Math.min(1, brush.wetEdgesAmount === undefined ? 0.4 : brush.wetEdgesAmount)) : 0,
       smudgeSize: brush.smudgeSize === undefined ? (brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : 0) : brush.smudgeSize,
       smudgeOpacity: brush.smudgeOpacity === undefined ? (brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : 0) : brush.smudgeOpacity,

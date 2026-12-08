@@ -173,6 +173,19 @@
     'normal', 'multiply', 'darken', 'colorBurn', 'linearBurn',
     'lighten', 'colorDodge', 'overlay', 'hardMix', 'difference', 'subtract', 'divide', 'linearHeight'
   ]);
+  const DUAL_BLEND_CSP_NAMES = Object.freeze([
+    'normal', 'darken', 'multiply', 'colorBurn', 'linearBurn', 'subtract',
+    'lighten', 'screen', 'colorDodge', 'linearDodge', 'linearDodge', 'overlay',
+    'softLight', 'hardLight', 'difference', 'exclusion', 'hardMix', 'divide'
+  ]);
+  const DUAL_BLEND_CSP_INDEX = (function () {
+    const map = {};
+    for (let i = 0; i < DUAL_BLEND_CSP_NAMES.length; i++) {
+      const k = DUAL_BLEND_CSP_NAMES[i].toLowerCase();
+      if (map[k] === undefined) map[k] = i;
+    }
+    return Object.freeze(map);
+  })();
   const DUAL_BLEND_BRU_INDEX = (function () {
     const map = {};
     for (let i = 0; i < DUAL_BLEND_BRU_NAMES.length; i++) map[DUAL_BLEND_BRU_NAMES[i].toLowerCase()] = i;
@@ -239,8 +252,23 @@
     PROCREATE_UNMAPPED_BRU: DUAL_BLEND_PROCREATE_UNMAPPED_BRU,
     PROCREATE_CODES: DUAL_BLEND_PROCREATE_CODES,
     BRU_NAMES: DUAL_BLEND_BRU_NAMES,
+    CSP_NAMES: DUAL_BLEND_CSP_NAMES,
     ALIASES: DUAL_BLEND_ALIASES,
     canonicalName: canonicalDualBlendName,
+    fromCspCode: function (code) {
+      return (typeof code === 'number' && DUAL_BLEND_CSP_NAMES[code]) ? DUAL_BLEND_CSP_NAMES[code] : 'normal';
+    },
+    toCspCode: function (value, source) {
+      if (value === undefined || value === null || value === '') return 0;
+      if (typeof value === 'number' && isFinite(value)) {
+        if (source === 'csp' || source === 'csp-decrypted') return Math.max(0, Math.min(30, Math.round(value)));
+        const name = DUAL_BLEND_PROCREATE_NAMES[Math.round(value)];
+        const key = canonicalDualBlendName(name);
+        return DUAL_BLEND_CSP_INDEX[key] !== undefined ? DUAL_BLEND_CSP_INDEX[key] : 0;
+      }
+      const key = canonicalDualBlendName(value);
+      return DUAL_BLEND_CSP_INDEX[key] !== undefined ? DUAL_BLEND_CSP_INDEX[key] : 0;
+    },
     toBruCode: function (value, fallback) {
       if (typeof value === 'number') value = DUAL_BLEND_PROCREATE_NAMES[value];
       const key = canonicalDualBlendName(value);

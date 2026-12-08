@@ -116,7 +116,8 @@
   // Some share sheets reject custom brush extensions; offer a real ZIP instead.
   function prepareShare(files) {
     if (!(navigator.canShare && navigator.share) || typeof File !== 'function' || !files || !files.length) return null;
-    var raw = files.map(function (f) { return prepareDownload(f).blob; });
+    var raw = files.map(function (f) { var info = prepareDownload(f); return info ? info.blob : null; }).filter(Boolean);
+    if (!raw.length) return null;
     if (navigator.canShare({ files: raw })) return { files: raw, zipped: false };
     if (files.length < 4) return null;
     if (!window.BC || !window.BC.zip || !window.BC.zip.write) return null;
@@ -257,20 +258,35 @@
 
       // 3) File System Access API (Chrome / Edge web version, desktop only)
       if (!isMobileWeb() && typeof window.showDirectoryPicker === 'function' && (webFolder || !opts.packOut)) {
+        var WIN_RESERVED = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(\.|$)/i;
+        function safeWebParts(name) {
+          var raw = String(name == null ? '' : name);
+          if (!raw || raw.indexOf('\\') >= 0 || raw.indexOf(':') >= 0 || raw.indexOf('\0') >= 0) throw new Error('非法文件名');
+          var parts = raw.split('/');
+          if (parts.some(function (p) { return !p || p === '.' || p === '..' || WIN_RESERVED.test(p) || /[. ]$/.test(p) || /[\u0000-\u001f]/.test(p); })) {
+            throw new Error('非法文件名');
+          }
+          return parts;
+        }
         var dirHandle;
         try {
           dirHandle = webFolder || await window.showDirectoryPicker({ mode: 'readwrite' });
           if (dirHandle.queryPermission && await dirHandle.queryPermission({ mode: 'readwrite' }) !== 'granted') {
-            if (await dirHandle.requestPermission({ mode: 'readwrite' }) !== 'granted') throw new Error('保存目录未授权，请重新选择保存目录');
+            if (await dirHandle.requestPermission({ mode: 'readwrite' }) !== 'granted') {
+              webFolder = null;
+              throw new Error('保存目录未授权，请重新选择保存目录');
+            }
           }
           webFolder = dirHandle;
         } catch (e) {
-          if (e && (e.name === 'AbortError' || e.name === 'NotAllowedError')) return null;
+          if (e && e.name === 'NotAllowedError') { webFolder = null; return null; }
+          if (e && e.name === 'AbortError') return null;
           throw e;
         }
+        var parsedPaths = files.map(function (f) { return safeWebParts(f && f.name); });
         for (i = 0; i < files.length; i++) {
           progress(i / files.length, '正在写入 ' + (i + 1) + '/' + files.length + '：' + files[i].name);
-          var parts = files[i].name.split('/');
+          var parts = parsedPaths[i];
           var cur = dirHandle;
           for (var d = 0; d < parts.length - 1; d++) {
             cur = await cur.getDirectoryHandle(parts[d], { create: true });

@@ -9,6 +9,7 @@
   const sqlite = isNode ? require('./sqlite.js') : root.BC.sqlite;
   const png = isNode ? require('./png.js') : root.BC.png;
   const cspMaterial = isNode ? require('./cspMaterial.js') : root.BC.cspMaterial;
+  const ir = isNode ? require('./ir.js') : (root.BC && root.BC.ir);
   const fs = isNode ? require('fs') : null;
   const nodePath = isNode ? require('path') : null;
 
@@ -109,9 +110,11 @@
       hardness: out.dualHardness,
       roundness: out.dualThickness,
       angle: out.dualAngle,
-      blend: out.dualCompositeMode
+      blend: out.dualCompositeMode,
+      useScatter: !!v.DualUseSpray && (Number(v.DualSprayDensity) || 0) > 1,
+      count: (!!v.DualUseSpray && typeof v.DualSprayDensity === 'number') ? clamp(Math.round(v.DualSprayDensity), 1, 16) : 1
     };
-    out.dualBlendMode = out.dualCompositeMode;
+    out.dualBlendMode = (ir && ir.DUAL_BLEND) ? ir.DUAL_BLEND.fromCspCode(out.dualCompositeMode) : out.dualCompositeMode;
     return out;
   }
 
@@ -329,7 +332,9 @@
           opacity: db.opacity === undefined ? 1 : db.opacity,
           hardness: db.hardness === undefined ? 1 : db.hardness,
           roundness: db.roundness === undefined ? 100 : db.roundness,
-          angle: db.angle || 0
+          angle: db.angle || 0,
+          scatterOn: !!db.useScatter,
+          scatterCount: db.count || 1
         };
       }
       const sizeRaw = typeof v.BrushSize === 'number' ? v.BrushSize : 80;

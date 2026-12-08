@@ -3825,8 +3825,13 @@ function makeBruPack(brushList, opts) {
       dualDiameter: brush.dualBrush && brush.dualBrush.diameter ? brush.dualBrush.diameter : undefined,
       dualBlend: (function () {
         const m = brush.dualBlendMode;
-        const numMap = { 0: 'normal', 1: 'darken', 2: 'multiply', 3: 'colorBurn', 4: 'linearBurn', 5: 'lighten', 6: 'screen', 7: 'hardMix', 8: 'overlay', 9: 'softLight', 10: 'hardLight', 11: 'difference' };
-        if (typeof m === 'number') return numMap[m] || 'hardMix';
+        if (typeof m === 'number') {
+          if (brush.source === 'procreate' || brush.procreateDualBlendMode !== undefined) {
+            return (ir && ir.DUAL_BLEND && ir.DUAL_BLEND.PROCREATE_NAMES[m]) || 'hardMix';
+          }
+          const numMap = { 0: 'normal', 1: 'darken', 2: 'multiply', 3: 'colorBurn', 4: 'linearBurn', 5: 'lighten', 6: 'screen', 7: 'hardMix', 8: 'overlay', 9: 'softLight', 10: 'hardLight', 11: 'difference' };
+          return numMap[m] || 'hardMix';
+        }
         return m || 'hardMix';
       })(),
       dualName: (brush.dualBrush && brush.dualBrush.name) || ((brush.name || 'brush') + ' 2'),
@@ -4139,6 +4144,29 @@ function makeBruPack(brushList, opts) {
       if (brush.taperStartLength !== undefined) p.BrushInLength = clamp(Math.round(num(brush.taperStartLength, 0) * 10) / 10, 0, 1000);
       if (brush.taperEndLength !== undefined) p.BrushOutLength = clamp(Math.round(num(brush.taperEndLength, 0) * 10) / 10, 0, 1000);
     }
+    if (brush.colorDynamicsOn) {
+      const hJ = clamp(Math.round(num(brush.colorJitterHue, 0) * 360), 0, 360);
+      const sJ = clamp(Math.round(num(brush.colorJitterSat, 0) * 100), 0, 100);
+      const vJ = clamp(Math.round(num(brush.colorJitterVal, 0) * 100), 0, 100);
+      if (hJ > 0 || sJ > 0 || vJ > 0) {
+        p.BrushChangePatternColor = 1;
+        p.BrushHueChange = hJ;
+        p.BrushSaturationChange = sJ;
+        p.BrushValueChange = vJ;
+      }
+    }
+    if (brush.wetEdgesOn && num(brush.wetEdgesAmount, 0) > 0.001) {
+      p.BrushUseWaterEdge = 1;
+      p.BrushWaterEdgeAlphaPower = clamp(Math.round(num(brush.wetEdgesAmount, 0) * 100), 1, 100);
+    }
+    if (num(brush.smoothingStrength, 0) > 0.001) {
+      p.BrushUseRevision = 1;
+      p.BrushRevision = clamp(Math.round(num(brush.smoothingStrength, 0) * 100), 1, 100);
+    }
+    if (brush.scatterOn && num(brush.scatterCount, 1) > 1) {
+      p.BrushUseSpray = 1;
+      p.BrushSprayDensity = clamp(Math.round(num(brush.scatterCount, 1)), 1, 16);
+    }
     /* 双笔刷（副笔）：参考样本 sample_ceshi2.sut（UseDualBrush=1 / DualSize=30 / DualFlow=31 /
        DualHardness=80 / DualInterval=100 / DualSizeUnit=0），单位与主笔一致（0=px）。
        重建时副笔笔尖用 CSP 内置（DualUsePatternImage=0）；任意素材图块写入尚未接入。 */
@@ -4163,10 +4191,16 @@ function makeBruPack(brushList, opts) {
       p.DualRotation = dAng;
       p.DualUsePatternImage = 0;
       p.DualAdjustFlowByInterval = 0;
+      const dualCnt = clamp(Math.round(num(info.count, num(info.scatterCount, num(sub.scatterCount, 1)))), 1, 16);
+      const dualScPct = num(info.scatterPct, num(sub.scatterPct, 0));
+      const dualSprayOn = !!(info.useScatter || sub.scatterOn || dualCnt > 1 || dualScPct > 0);
+      p.DualUseSpray = dualSprayOn ? 1 : 0;
+      if (dualSprayOn) p.DualSprayDensity = dualCnt;
       // 合成模式：有源值就透传，否则显式写 0（通常），不要沿用模板的 1——
       // 实测模板默认 1 时画出来只剩副笔/很细，0 才是主副笔正常叠加。
-      p.DualBrushCompositeMode = (brush.dualBlendMode !== undefined && isFinite(brush.dualBlendMode))
-        ? clamp(Math.round(brush.dualBlendMode), 0, 30) : 0;
+      p.DualBrushCompositeMode = (brush.dualCompositeMode !== undefined && isFinite(brush.dualCompositeMode))
+        ? clamp(Math.round(brush.dualCompositeMode), 0, 30)
+        : (ir && ir.DUAL_BLEND ? ir.DUAL_BLEND.toCspCode(brush.dualBlendMode, brush.source) : 0);
     } else {
       p.UseDualBrush = 0;
     }

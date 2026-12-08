@@ -895,10 +895,14 @@
         _descItem('jitter', 'UntF', _descUntF('#Prc', jitter || 0)),
         _descItem('Mnm ', 'UntF', _descUntF('#Prc', 0))
       ]); };
-      items.push(_descItem('useScatter', 'bool', _descBool(!!(o.useScatter || (o.count || 1)>1))),
-        _descItem('Cnt ', 'doub', _doube(o.count || 1)),
-        _descItem('bothAxes', 'bool', _descBool(!!o.bothAxes)),
-        _descItem('scatterDynamics', 'Objc', variation(o.scatterPct)),
+      const dCount = o.count !== undefined ? o.count : (o.scatterCount || 1);
+      const dScatterPct = o.scatterPct !== undefined ? o.scatterPct : (o.scatter || 0);
+      const dUseScatter = !!(o.useScatter || o.scatterOn || dScatterPct > 0 || dCount > 1);
+      const dBothAxes = o.bothAxes !== undefined ? !!o.bothAxes : !!o.scatterBothAxes;
+      items.push(_descItem('useScatter', 'bool', _descBool(dUseScatter)),
+        _descItem('Cnt ', 'doub', _doube(dCount || 1)),
+        _descItem('bothAxes', 'bool', _descBool(dBothAxes)),
+        _descItem('scatterDynamics', 'Objc', variation(dScatterPct)),
         _descItem('countDynamics', 'Objc', variation(o.countJitterPct)));
     }
     return _descObjc('', 'dualBrush', items);
@@ -1562,7 +1566,7 @@
         addDefault('wtVr', 'Objc', neutralVariation);
         addDefault('mxVr', 'Objc', neutralVariation);
         addDefault('clVr', 'Objc', neutralVariation);
-        addDefault('H   ', 'UntF', _descUntF('#Prc', 14));
+        addDefault('H   ', 'UntF', _descUntF('#Prc', 0));
         addDefault('Strt', 'UntF', _descUntF('#Prc', 0));
         addDefault('Brgh', 'UntF', _descUntF('#Prc', 0));
         addDefault('purity', 'UntF', _descUntF('#Prc', 0));

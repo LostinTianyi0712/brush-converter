@@ -525,6 +525,53 @@
       },
       source: 'gopaint'
     };
+    if (params.dualOn && infoFiles.length >= 2) {
+      const subEntry = infoFiles.find(function (x) { return x !== picked; });
+      if (subEntry && subEntry.data) {
+        const subRes = extractResourcePngs(subEntry.data);
+        const subTip = (subRes.shape || subRes.grayShape) ? decodePng(subRes.shape || subRes.grayShape, 'lum') : null;
+        const subGrain = subRes.grain ? decodePng(subRes.grain, false) : null;
+        const subParams = extractParams(subEntry.data);
+        const subMax = subParams.maxSizePct > 0 ? subParams.maxSizePct : 262;
+        const subMin = subParams.minSizePct || 0;
+        const subSizePx = subParams.size >= 0 && subParams.size <= 100
+          ? (subMin + (subMax - subMin) * subParams.size / 100) * 2.3 : sizePx;
+        const subSpacing = subParams.spacing >= 1 && subParams.spacing <= 1000 ? subParams.spacing : 25;
+        const subOpacity = subParams.opacity === undefined ? 1 : Math.max(0, Math.min(1, subParams.opacity / 100));
+        const subScatter = subParams.scatter || 0;
+        const subName = nameFromInfo(subEntry.data) || (name + '-副');
+        brush.dualTip = subTip || null;
+        brush.dualSubBrush = {
+          name: subName,
+          tip: subTip || null,
+          grain: subGrain || null,
+          sizePx: subSizePx,
+          spacingPct: subSpacing,
+          opacity: subOpacity,
+          flowPct: subParams.flowPct !== undefined ? subParams.flowPct : 1,
+          hardness: 1,
+          roundness: 100,
+          angle: 0,
+          scatterOn: subScatter > 0,
+          scatterPct: subScatter,
+          hasTexture: (subParams.textureDepth || 0) > 0,
+          textureDepth: subParams.textureDepth || 0
+        };
+        brush.dualBrush = {
+          enabled: true,
+          diameter: Math.max(1, Math.round(subSizePx)),
+          spacing: subSpacing,
+          opacity: subOpacity,
+          hardness: 1,
+          roundness: 100,
+          angle: 0,
+          useScatter: subScatter > 0,
+          scatterPct: subScatter,
+          scatter: subScatter,
+          tip: subTip || null
+        };
+      }
+    }
     /* 第2/3 步接线（压感组 / 锥度组 / 朝向组 / 混色湿边组）依赖的通用模型字段：
        一律照抄「刚解析完」的值——原生解析出来是常量（pressureSize=false、angle=0、
        roundness=100，taperOn / taperSize / smudgeOn / wetEdgesOn 这些根本没有），
