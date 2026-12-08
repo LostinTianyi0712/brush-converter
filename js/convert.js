@@ -3823,17 +3823,11 @@ function makeBruPack(brushList, opts) {
       dualW: synthesizeDual ? (dualCap.w || (brush.dualTip && brush.dualTip.w)) : undefined,
       dualH: synthesizeDual ? (dualCap.h || (brush.dualTip && brush.dualTip.h)) : undefined,
       dualDiameter: brush.dualBrush && brush.dualBrush.diameter ? brush.dualBrush.diameter : undefined,
-      dualBlend: (function () {
-        const m = brush.dualBlendMode;
-        if (typeof m === 'number') {
-          if (brush.source === 'procreate' || brush.procreateDualBlendMode !== undefined) {
-            return (ir && ir.DUAL_BLEND && ir.DUAL_BLEND.PROCREATE_NAMES[m]) || 'hardMix';
-          }
-          const numMap = { 0: 'normal', 1: 'darken', 2: 'multiply', 3: 'colorBurn', 4: 'linearBurn', 5: 'lighten', 6: 'screen', 7: 'hardMix', 8: 'overlay', 9: 'softLight', 10: 'hardLight', 11: 'difference' };
-          return numMap[m] || 'hardMix';
-        }
-        return m || 'hardMix';
-      })(),
+      dualBlend: ir.DUAL_BLEND.toAbrBlendName(
+        brush.dualBlendMode,
+        (brush.source === 'procreate' || brush.procreateDualBlendMode !== undefined) ? 'procreate' : brush.source,
+        'hardMix'
+      ),
       dualName: (brush.dualBrush && brush.dualBrush.name) || ((brush.name || 'brush') + ' 2'),
       dualInfo: brush.dualBrush,
       hardness: brush.hardness,

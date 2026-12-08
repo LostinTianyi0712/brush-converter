@@ -1159,8 +1159,7 @@
       const en = asciiIndex('enum', bl);
       if (en >= 0) {
         const valAt = en + 8;
-        const map = { normal: 'Nrml', darken: 'Drkn', multiply: 'Mltp', colorburn: 'CBrn', linearburn: 'lBrn', lighten: 'Lghn', screen: 'Scrn', colordodge: 'Cldg', hardmix: 'hMix', overlay: 'Ovrl', softlight: 'SftL', hardlight: 'HrdL', difference: 'Diff', exclusion: 'Xclu' };
-        const code = (opts.blend && map[String(opts.blend).toLowerCase()]) || 'hMix';
+        const code = ir.DUAL_BLEND.toAbrEnum(opts.blend, 'hMix');
         for (let k = 0; k < 4; k++) out[valAt + k] = code.charCodeAt(k);
       }
     }

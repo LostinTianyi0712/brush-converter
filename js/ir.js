@@ -219,6 +219,10 @@
     hrdl: 12, hardlight: 12, sftl: 17, softlight: 17, drkn: 19, darken: 19,
     hmix: 25, hardmix: 25, div: 26, divide: 26
   });
+  const DUAL_BLEND_LEGACY_NUM_NAMES = Object.freeze([
+    'normal', 'darken', 'multiply', 'colorBurn', 'linearBurn', 'lighten',
+    'screen', 'hardMix', 'overlay', 'softLight', 'hardLight', 'difference'
+  ]);
   const DUAL_BLEND_ABR_ENUMS = Object.freeze({
     normal: 'Nrml', darken: 'Drkn', multiply: 'Mltp', colorburn: 'CBrn', linearburn: 'lBrn',
     lighten: 'Lghn', screen: 'Scrn', colordodge: 'Cldg', lineardodge: 'Lddg', hardmix: 'hMix',
@@ -281,6 +285,14 @@
       const canon = DUAL_BLEND_ALIASES[k];
       return (canon && DUAL_BLEND_PROCREATE_CODES[canon] !== undefined) ? DUAL_BLEND_PROCREATE_CODES[canon] : 0;
     },
+    toAbrBlendName: function (value, source, fallback) {
+      const dflt = fallback || 'hardMix';
+      if (typeof value === 'number') {
+        const tbl = source === 'procreate' ? DUAL_BLEND_PROCREATE_NAMES : DUAL_BLEND_LEGACY_NUM_NAMES;
+        return tbl[value] || dflt;
+      }
+      return value || dflt;
+    },
     toAbrEnum: function (value, fallback) {
       const canon = canonicalDualBlendName(value === undefined || value === null || value === '' ? (fallback || 'hardMix') : value);
       return DUAL_BLEND_ABR_ENUMS[canon] || fallback || 'hMix';
@@ -304,6 +316,64 @@
       if (s.indexOf('ovrl') >= 0 || s.indexOf('overlay') >= 0) return 'ovrl';
       if (s.indexOf('drkn') >= 0 || s.indexOf('darken') >= 0) return 'drkn';
       return '';
+    },
+    /* 单一事实源静态契约门：对象/数组字面量含任一模式词或 switch 含 ≥2 模式词即检出，仅放行精确 file:hash64 白名单 */
+    TABLE_SIGNATURES: Object.freeze([
+      'abr.js:99e934e9d2b6c1e2',            // BLNM_MODES（PS 纹理混合白名单）
+      'convert.js:05f096727bc3a819',        // pcToPs（纹理混合模式映射）
+      'procreate.js:2c2fc0820a18fa62',      // psMap（纹理混合模式映射）
+      'convert-report.js:634b22a06366e8fc', // 报告中文名称表
+      'convert-report.js:567f20b41fec080c', // 报告中文名称表
+      'convert-report.js:ad8e36e530aca893', // 报告近似说明表
+      'krita.js:4f0d3d5dbd5b81e4'           // XML CompositeOp 默认参数元组
+    ]),
+    scanViolations: function (code, fname, extraSignatures) {
+      var WORDS =
+        'normal|multiply|darken|dken|lighten|screen|scrn|scren|overlay|ovrl|' +
+        'colorburn|cbrn|linearburn|lbrn|colordodge|cldg|cddg|cdiv|lineardodge|lddg|' +
+        'hardmix|hmix|hrdm|hardlight|hrdl|softlight|sftl|difference|diff|dfrn|' +
+        'exclusion|xclu|excl|subtract|sbtr|sub|divide|div\\s*|linearheight|lhgt|hght|' +
+        'nrml|mltp|drkn|lghn';
+      var strRe = new RegExp('([\'"])(' + WORDS + ')\\1', 'i');
+      var keyRe = new RegExp('(?:^|[{,\\s])(' + WORDS + ')\\s*:', 'i');
+      var swRe = new RegExp('([\'"])(' + WORDS + ')\\1', 'gi');
+      function hash64(s) {
+        var h1 = 0x811c9dc5 >>> 0, h2 = 0x01000193 >>> 0;
+        for (var i = 0; i < s.length; i++) {
+          var c = s.charCodeAt(i);
+          h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+          h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+        }
+        return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+      }
+      var allow = {};
+      var sigs = extraSignatures || this.TABLE_SIGNATURES || [];
+      for (var a = 0; a < sigs.length; a++) allow[sigs[a]] = true;
+      var clean = String(code || '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+      var file = String(fname || '?');
+      var out = [];
+      // 1. 对象/数组数据字面量：出现任意 1 个混合模式词且未命中「文件+全文hash」白名单即报错
+      var lits = clean.match(/\{[^{}]{1,1500}\}|\[[^\[\]]{1,1500}\]/g) || [];
+      for (var i = 0; i < lits.length; i++) {
+        var lit = lits[i];
+        if (lit.indexOf(';') >= 0) continue;
+        if (!strRe.test(lit) && !keyRe.test(lit)) continue;
+        var norm = lit.replace(/\s+/g, ' ').trim();
+        var sig = file + ':' + hash64(norm);
+        if (!allow[sig]) out.push(sig + ' ' + norm.slice(0, 80));
+      }
+      // 2. switch 分支映射表
+      var swReBlock = /switch\s*\([^)]{0,80}\)\s*\{[^}]{0,1500}\}/g;
+      var m;
+      while ((m = swReBlock.exec(clean))) {
+        var sw = m[0];
+        var hits = sw.match(swRe) || [];
+        if (hits.length < 2) continue;
+        var swNorm = sw.replace(/\s+/g, ' ').trim();
+        var swSig = file + ':' + hash64(swNorm);
+        if (!allow[swSig]) out.push(swSig + ' ' + swNorm.slice(0, 80));
+      }
+      return out;
     }
   });
 

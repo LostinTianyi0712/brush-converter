@@ -1,5 +1,1 @@
-{
-  "version": "2.8.167",
-  "updated": "2026-12-08",
-  "notes": "双笔刷全链修复（GoPaint副笔/Procreate→ABR混合模式/CSP混合模式四端统一/ABR与CSP副笔散布）、Procreate压感锥度pencilTaper*读写、ABR清除14%默认色相抖动、CSP动态参数写出、网页目录与Electron SAI2保存边界加固"
-}
+{"version":"2.8.168"}
