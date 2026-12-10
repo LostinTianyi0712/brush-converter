@@ -10,7 +10,7 @@
       .replace(/^v/i, '')
       .split(/[.+-]/)
       .slice(0, 3)
-      .map(function (p) { var n = parseInt(p, 10); return isFinite(n) && n >= 0 ? n : 0; })
+      .map(function (p) { const n = parseInt(p, 10); return isFinite(n) && n >= 0 ? n : 0; })
       .concat([0, 0, 0])
       .slice(0, 3);
   }

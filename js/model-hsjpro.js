@@ -893,6 +893,33 @@
     return true;
   };
 
+  m.BURNT_EDGE_BORDER_MAP = Object.freeze({
+    8: Object.freeze({ blend: 14, name: 'LINEAR_BURN', scope: 'Procreate linearBurn 焦边（>=40%）-> 画世界 f95=14 线性加深混边', counterexample: '无纹理单笔走双笔黑框套壳；overlay/colorDodge 及大覆盖干画笔不适用' }),
+    10: Object.freeze({ blend: 5, name: 'COLOR_BURN', scope: 'Procreate colorBurn 焦边（>=40%）-> 画世界 f95=5 颜色加深混边', counterexample: '无纹理单笔走双笔黑框套壳；overlay/colorDodge 及大覆盖干画笔不适用' })
+  });
+
+  m.resolveBurntEdgeBorder = function (brush, opts) {
+    if (!brush || brush.source !== 'procreate' || brush._bruExtra) return null;
+    if (opts && (opts.fidelity === false || opts.burntOutline === 'off')) return null;
+    if (brush.borderOn !== undefined || brush.borderBlend !== undefined ||
+        brush.borderBrightness !== undefined || brush.borderStrength !== undefined) return null;
+    if (Number(brush.hollowPct) > 0) return null;
+    const p = brush._params || {};
+    const burnt = Number(p.burntEdgesAmount !== undefined ? p.burntEdgesAmount : brush.burntEdgesAmount);
+    if (!(burnt >= 0.4)) return null;
+    const rawMode = p.burntEdgesBlendModeExtended !== undefined ? p.burntEdgesBlendModeExtended :
+      (p.burntEdgesBlendMode !== undefined ? p.burntEdgesBlendMode :
+        (brush.burntEdgesBlendModeExtended !== undefined ? brush.burntEdgesBlendModeExtended : brush.burntEdgesBlendMode));
+    const entry = m.BURNT_EDGE_BORDER_MAP[Number(rawMode)];
+    if (!entry) return null;
+    return {
+      on: true,
+      blend: entry.blend,
+      brightness: Math.round(Math.max(20, Math.min(100, burnt * 100))),
+      strength: 100
+    };
+  };
+
   if (typeof module !== 'undefined' && module.exports && typeof process !== 'undefined') module.exports = m;
   else root.BC = Object.assign(root.BC || {}, { modelHsjpro: m });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

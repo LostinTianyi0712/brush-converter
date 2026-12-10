@@ -996,6 +996,26 @@
     return false;
   }
 
+  function resolveDualInfo(brush) {
+    const info = (brush && brush.dualBrush) || {};
+    const sub = (brush && brush.dualSubBrush) || {};
+    const before = sub._rawNormalized;
+    const out = Object.assign({}, info);
+    const pairs = [
+      ['diameter', 'sizePx'], ['spacing', 'spacingPct'], ['angle', 'angle'], ['roundness', 'roundness'],
+      ['opacity', 'opacity'], ['hardness', 'hardness'], ['useScatter', 'scatterOn'],
+      ['scatterPct', 'scatterPct'], ['count', 'scatterCount'], ['bothAxes', 'scatterBothAxes']
+    ];
+    for (let i = 0; i < pairs.length; i++) {
+      const ik = pairs[i][0], sk = pairs[i][1];
+      if (sub[sk] === undefined) continue;
+      if (info[ik] === undefined || (before && sub[sk] !== before[sk] && info[ik] === before[sk])) {
+        out[ik] = sub[sk];
+      }
+    }
+    return out;
+  }
+
   function buildBruDualPairBrushes(brush) {
     const d = brush.dualTip;
     if (!d || (!d.rgba && !d.data)) return null;
@@ -1010,7 +1030,7 @@
       }
       tip = { w: d.w, h: d.h, rgba: rgba };
     }
-    const info = brush.dualBrush || {};
+    const info = resolveDualInfo(brush);
     const secUuid = genUuid();
     const priUuid = genUuid();
     const pkgUuid = genUuid();
@@ -1303,8 +1323,6 @@
       ? textureGray(brush.textureInverted ? Object.assign({}, brush, { textureInverted:false }) : brush)
       : null;
     if (brush._nativeTexFromBru) {
-      /* 【第248轮】浏览器端没有 process：原来直接读 process.env 会让整个转换抛「process is not defined」。 */
-      if (typeof process !== 'undefined' && process.env && process.env.BCU_DEBUG) console.log('[BiT]', JSON.stringify({name: brush.name, dualOn: !!brush.dualOn, dualTip: !!brush.dualTip, nDual: !!brush._nativeDualFromBru, ref: brush.bruDualRefUuid, texId: brush.texAssetId, gB: !!brush._grainFromBuiltin, fp: brush._grainFromBuiltinFp, hasTex: brush.hasTexture, src: brush.source}));
       if (!plainForNative) return null;
       /* 双笔守卫：内嵌副笔尖的双笔（还行型）必须烘焙——224 轮实测双笔 + 自定义纹理层不出墨。
          注意只看 dualOn&&dualTip：链接型双笔（迟早/扁头描边：dualOn 但副笔尖是跨包引用，
@@ -2143,34 +2161,8 @@
     const linked = list.filter(s => s && s !== brush && (s.pkgId === brush.bruDualRefUuid || s.bruUuid === brush.bruDualRefUuid));
     return linked.length === 1 && linked[0].bruUuid === brush._pcBurntBorderSubUuid ? linked[0] : null;
   }
-  /* burntOutline === 'both'（设置里「描边笔刷出两个版本」）：候选笔刷后面紧跟一支「-描边版」复制品。
-     原对象保持同一个引用（双笔 indexOf 查找依赖它），只是在 both 模式下不加描边。 */
-  function expandBurntOutlineVariants(list, opts) {
-    if (!opts || opts.burntOutline !== 'both' || !Array.isArray(list)) return list;
-    /* 幂等：app 为了进度条名字对得上会先展开一次，这里再进来不能二次复制 */
-    if (list.some(function (b) { return b && b._burntOutlineCopy; })) return list;
-    const out = [];
-    list.forEach(function (b) {
-      out.push(b);
-      if (burntOutlineCandidate(b, opts)) {
-        out.push(Object.assign({}, b, { name: (b.name || '') + BURNT_OUTLINE_SUFFIX, _burntOutlineCopy: true }));
-      } else if (nativeDualBorderCandidate(b, opts)) {
-        const linked = nativeBorderSubInPack(b, list);
-        if (!linked) return;
-        const subSuffix = '_副笔尖';
-        const baseName = util.cutUtf16(sanitizeName(b.name, 0), 60 - BURNT_OUTLINE_SUFFIX.length - subSuffix.length);
-        const name = baseName + BURNT_OUTLINE_SUFFIX;
-        const pkgId = genUuid();
-        const sub = Object.assign({}, linked, {
-          name: name + subSuffix, pkgId, bruUuid: genUuid(), _burntOutlineCopy: true
-        });
-        out.push(Object.assign({}, b, {
-          name, pkgId, bruUuid: genUuid(), bruDualRefUuid: pkgId, bruDualSubBrush: sub,
-          dualSubName: sub.name, _pcBurntBorderSubUuid: sub.bruUuid, _burntOutlineCopy: true
-        }), sub);
-      }
-    });
-    return out;
+  function expandBurntOutlineVariants(list) {
+    return list;
   }
   /* 主笔不动（仍用画笔颜色），另建一支副笔：同笔尖但 RGB 涂深、关湿边、开 f38「颜色」+ f141 辅助 + f146，
      尺寸 ×BURNT_OUTLINE_RATIO，内嵌成画世界原生双笔（f119=1 + f121）。uuid/pkgId 关系照 buildBruDualPairBrushes。 */
@@ -2437,8 +2429,7 @@
     opts = opts || {};
     const originalBrush = brush;
     brush = angleControlAliases(brush);
-    if (brush && !brush._burntOutlineDone && opts.burntOutline !== 'off' && burntOutlineCandidate(brush, opts) &&
-        (opts.burntOutline !== 'both' || brush._burntOutlineCopy === true)) {
+    if (brush && !brush._burntOutlineDone && opts.burntOutline !== 'off' && burntOutlineCandidate(brush, opts)) {
       brush = applyBurntOutline(brush, opts);
     }
     /* 非 BRU 源才放大：BRU 原生往返要逐字节一致，动它的笔尖等于破坏透传。 */
@@ -2837,9 +2828,11 @@
     }
     const rawUnchanged = !brush._rawState || Object.keys(brush._rawState).every(function (key) { return brush[key] === brush._rawState[key]; });
     // 单色白底的描边走 applyBurntOutline。已标定的原生双色对沿用画世界变暗、亮度和强度 100% 的默认值。
-    const automaticBorder = opts._linkTargetPresent && nativeDualBorderCandidate(brush, opts) &&
-      (opts.burntOutline !== 'both' || brush._burntOutlineCopy);
-    const bruBorder = { on: !!(brush.borderOn || automaticBorder), blend: brush.borderBlend, brightness: brush.borderBrightness, strength: brush.borderStrength };
+    const automaticBorder = opts._linkTargetPresent && nativeDualBorderCandidate(brush, opts);
+    const burntBorder = (!brush.borderOn && !automaticBorder && !burntOutlineCandidate(brush, opts) &&
+      hsjModel && hsjModel.resolveBurntEdgeBorder)
+      ? hsjModel.resolveBurntEdgeBorder(brush, opts) : null;
+    const bruBorder = burntBorder || { on: !!(brush.borderOn || automaticBorder), blend: brush.borderBlend, brightness: brush.borderBrightness, strength: brush.borderStrength };
     const color = bruProcreateColor(brush);
     /* 画世界的「颜色压力」和「颜色动态」各有一个辅助颜色滑块。
        原生 Procreate 压力副色交给 bruColorPressure，倾斜和滚轮仍近似为随机副色。
@@ -3754,6 +3747,7 @@ function makeBruPack(brushList, opts) {
       bakeTextureIntoRGBA(rgba, w, h, brush, brush.textureDepth === undefined ? (brush.grainStrength === undefined ? 0.35 : brush.grainStrength) : brush.textureDepth);
     }
     const fade = abrTaperFade(brush); // 锥度→渐隐（无压感占用时），报告状态与写出共用同一判定
+    const resolvedDual = (brush.dualBrush || brush.dualSubBrush) ? resolveDualInfo(brush) : undefined;
     return ({
       name: name, w: w, h: h, gray: abr.maskFromRGBA(rgba),
       sizePx: brush.sizePx, spacingPct: brush.spacingPct,
@@ -3822,14 +3816,14 @@ function makeBruPack(brushList, opts) {
       })() : undefined,
       dualW: synthesizeDual ? (dualCap.w || (brush.dualTip && brush.dualTip.w)) : undefined,
       dualH: synthesizeDual ? (dualCap.h || (brush.dualTip && brush.dualTip.h)) : undefined,
-      dualDiameter: brush.dualBrush && brush.dualBrush.diameter ? brush.dualBrush.diameter : undefined,
+      dualDiameter: resolvedDual && resolvedDual.diameter ? resolvedDual.diameter : undefined,
       dualBlend: ir.DUAL_BLEND.toAbrBlendName(
         brush.dualBlendMode,
         (brush.source === 'procreate' || brush.procreateDualBlendMode !== undefined) ? 'procreate' : brush.source,
         'hardMix'
       ),
       dualName: (brush.dualBrush && brush.dualBrush.name) || ((brush.name || 'brush') + ' 2'),
-      dualInfo: brush.dualBrush,
+      dualInfo: resolvedDual,
       hardness: brush.hardness,
       wetEdgesOn: !!brush.wetEdgesOn,
       wetEdgesAmount: brush.wetEdgesAmount,
@@ -4147,26 +4141,37 @@ function makeBruPack(brushList, opts) {
         p.BrushHueChange = hJ;
         p.BrushSaturationChange = sJ;
         p.BrushValueChange = vJ;
+      } else {
+        p.BrushChangePatternColor = 0;
       }
+    } else if (brush.colorDynamicsOn === false) {
+      p.BrushChangePatternColor = 0;
     }
     if (brush.wetEdgesOn && num(brush.wetEdgesAmount, 0) > 0.001) {
       p.BrushUseWaterEdge = 1;
       p.BrushWaterEdgeAlphaPower = clamp(Math.round(num(brush.wetEdgesAmount, 0) * 100), 1, 100);
+    } else if (brush.wetEdgesOn === false) {
+      p.BrushUseWaterEdge = 0;
     }
     if (num(brush.smoothingStrength, 0) > 0.001) {
       p.BrushUseRevision = 1;
       p.BrushRevision = clamp(Math.round(num(brush.smoothingStrength, 0) * 100), 1, 100);
+    } else if (brush.smoothingStrength !== undefined) {
+      p.BrushUseRevision = 0;
+      p.BrushRevision = 0;
     }
     if (brush.scatterOn && num(brush.scatterCount, 1) > 1) {
       p.BrushUseSpray = 1;
       p.BrushSprayDensity = clamp(Math.round(num(brush.scatterCount, 1)), 1, 16);
+    } else if (brush.scatterOn === false) {
+      p.BrushUseSpray = 0;
     }
     /* 双笔刷（副笔）：参考样本 sample_ceshi2.sut（UseDualBrush=1 / DualSize=30 / DualFlow=31 /
        DualHardness=80 / DualInterval=100 / DualSizeUnit=0），单位与主笔一致（0=px）。
        重建时副笔笔尖用 CSP 内置（DualUsePatternImage=0）；任意素材图块写入尚未接入。 */
     const dual = brush.dualOn && (brush.dualBrush || brush.dualTip || brush.dualSubBrush);
     if (dual) {
-      const info = brush.dualBrush || {};
+      const info = resolveDualInfo(brush);
       const sub = brush.dualSubBrush || {};
       const mainPx = p.BrushSize;
       let subPx = num(info.diameter, 0);

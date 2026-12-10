@@ -29,7 +29,7 @@
   }
   if (directoryControls && window.BCSaver && window.BCSaver.supportsDirectory && window.BCSaver.supportsDirectory()) {
     directoryControls.hidden = false;
-    var exportRow = document.getElementById('exportRow');
+    const exportRow = document.getElementById('exportRow');
     if (exportRow) exportRow.hidden = false;
     refreshDirectory();
     directoryButton.addEventListener('click', async function () {
@@ -1656,8 +1656,7 @@
     const dualPair = $('#optDualPair') ? $('#optDualPair').value !== '0' : true;
     const bruEmbed = $('#optBruEmbed') ? $('#optBruEmbed').value !== '0' : true;
     const compareReport = $('#optCompareReport') ? $('#optCompareReport').value === '1' : false;
-    /* 【第290轮（作者：Claude）】Procreate 焦边 → 画世界双笔深色描边：outline（默认）/ both（原样 + 描边版）/ off */
-    const burntOutline = $('#optBurntOutline') ? $('#optBurntOutline').value : 'outline';
+    const burntOutline = $('#optBurntOutline') && $('#optBurntOutline').value === 'off' ? 'off' : 'outline';
     return { tipSize, sizeScale, spacingOverride, pressureMode, prefix, groupBySource, mode, target, packOut, goScatter, tipEdgeGamma, grainBake, fidelity, textureMode, bruTexAsset, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, compareReport, burntOutline };
   }
 
@@ -1923,16 +1922,15 @@
         bruDensity: opts.bruDensity === 'auto' ? 'auto' : 'off',
         /* 【第412轮】只对 Procreate → BRU 有效；1 视为未传，内核整段不执行 */
         tipEdgeGamma: (opts.tipEdgeGamma && opts.tipEdgeGamma !== 1) ? opts.tipEdgeGamma : undefined,
-        burntOutline: opts.burntOutline || 'outline'
+        burntOutline: opts.burntOutline === 'off' ? 'off' : 'outline'
       };
     }
-    /* 【第290轮（作者：Claude）】焦边描边的提示：画世界里得把主/副颜色设对才像原笔刷 */
     function noteBurntOutline(list, co) {
       if (!BC.convert.burntOutlineCandidate || co.burntOutline === 'off') return;
-      const hit = list.filter(function (b) { return b && !b._burntOutlineCopy && BC.convert.burntOutlineCandidate(b, co); });
+      const hit = list.filter(function (b) { return b && BC.convert.burntOutlineCandidate(b, co); });
       if (!hit.length) return;
       const names = hit.map(function (b) { return '「' + (b.name || '未命名') + '」'; }).join('、');
-      const msg = '画世界没有 Procreate 的焦边，' + names + (co.burntOutline === 'both' ? ' 另出了「-描边版」，' : ' ') +
+      const msg = '画世界没有 Procreate 的焦边，' + names + ' ' +
         '用双笔刷模拟描边：大一圈的深色「辅助」副笔垫底，框固定深色、芯跟画笔颜色（别删双笔里的「辅助」）';
       if (warnings.indexOf(msg) < 0) warnings.push(msg);
     }
@@ -2164,9 +2162,7 @@
                  同一套建包逻辑（产出与同步版逐字节相同），但每支之间让出线程，取消按钮才点得动。
                  以前这里是一次同步重活，点取消要等整包算完才排得上队。 */
               const bruOpts = Object.assign({}, coForPair, { embedSubTip: opts.bruEmbed !== false });
-              /* 【第290轮】先在这里展开「-描边版」，进度条按 packList[i] 取名才对得上（内核里的展开是幂等的） */
               noteBurntOutline(packList, bruOpts);
-              if (BC.convert.expandBurntOutlineVariants) packList = BC.convert.expandBurntOutlineVariants(packList, bruOpts);
               let made;
               if (BC.convert.makeBruPackAsync) {
                 made = await BC.convert.makeBruPackAsync(packList, bruOpts, {
@@ -2281,14 +2277,7 @@
             const extOut = { painter: '.brushcategory', kbundle: '.bundle', sai2: '.zip', medibang: '.zip', mbini: '.zip',
               udongman: '.abr', udongman_sut: '.sut', udongman_mtd: '.mtd', gopaint: '.gobrush', gopaint_abr: '.abr', gopaint_set: '.gobrushes' }[fmt] || ('.' + fmt);
             outFiles.push({ name: uniqueFile(folder + base, extOut), data: made.bytes });
-            /* 【第290轮】逐支模式：焦边描边笔刷按设置加中空；both 时再多出一个「-描边版」文件 */
-            if (fmt === 'bru') {
-              noteBurntOutline([b], co);
-              if (co.burntOutline === 'both' && BC.convert.burntOutlineCandidate && BC.convert.burntOutlineCandidate(b, co)) {
-                const outlined = BC.convert.makeBru(Object.assign({}, b, { name: (b.name || '') + '-描边版', _burntOutlineCopy: true }), co);
-                outFiles.push({ name: uniqueFile(folder + base + '-描边版', '.bru'), data: outlined.bytes });
-              }
-            }
+            if (fmt === 'bru') noteBurntOutline([b], co);
             if (fmt === 'sai2') autoSaveSai2ToFolder([b], co).catch(function () { /* 已在内部记日志 */ });
             /* 第165轮：所有 writer 的不可保真提示统一收集（原先只有 tpl）。
                GIH/MDP 等纯位图格式回读会静默重置尺寸与间距，互转时尤其需要提示。 */
@@ -2858,7 +2847,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.168';
+const APP_VERSION = '2.8.169';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
@@ -3621,7 +3610,7 @@ const UPDATE_ENABLED = false;
       else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
     });
   })();
-  var btnCancel = $('#btnCancel');
+  const btnCancel = $('#btnCancel');
   if (btnCancel) btnCancel.addEventListener('click', function () {
     /* 【第273轮】以前点了只置一个内部标志：按钮文字不变、也没有任何反馈，
        遇上「单文件整包」这种一次算几十秒的活，用户看到的就是「按了没反应」。
@@ -3923,7 +3912,7 @@ const UPDATE_ENABLED = false;
     if (!(navigator.canShare && navigator.share)) {
       button.style.display = 'none';
       /* 安卓 WebView 没有 Web Share：本行只剩一个按钮时让它占满两列，避免半行悬空 */
-      var row = button.closest ? button.closest('.nav-row') : null;
+      const row = button.closest ? button.closest('.nav-row') : null;
       if (row) row.classList.add('is-single');
       return;
     }

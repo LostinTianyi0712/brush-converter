@@ -528,11 +528,16 @@
     const followsDirection = !params.shapeAzimuth && Math.abs(nv('shapeRotation') - 1) < 0.000001;
     const roundnessPct = fullSize > 0 ? Math.max(0, Math.min(100,
       nativeSizeDiameter(sizeRange, Math.max(0, Math.min(1, nv('shapeRoundness', 1)))) / fullSize * 100)) : 100;
-    const touchTaper = nv('taperSize') > 0.001 || nv('taperOpacity') > 0.001 || nv('taperStartLength') > 0.001 || nv('taperEndLength') > 0.001;
-    const taperSizeV = touchTaper ? nv('taperSize') : nv('pencilTaperSize');
-    const taperOpacityV = touchTaper ? nv('taperOpacity') : nv('pencilTaperOpacity');
-    const taperStartLen = touchTaper ? nv('taperStartLength') : nv('pencilTaperStartLength');
-    const taperEndLen = touchTaper ? nv('taperEndLength') : nv('pencilTaperEndLength');
+    const touchTaperActive = nv('taperSize') > 0.001 || nv('taperOpacity') > 0.001;
+    const pencilTaperActive = nv('pencilTaperSize') > 0.001 || nv('pencilTaperOpacity') > 0.001;
+    const usePencilTaper = !touchTaperActive && (pencilTaperActive || (
+      !(nv('taperStartLength') > 0.001 || nv('taperEndLength') > 0.001) &&
+      (nv('pencilTaperStartLength') > 0.001 || nv('pencilTaperEndLength') > 0.001)
+    ));
+    const taperSizeV = usePencilTaper ? nv('pencilTaperSize') : nv('taperSize');
+    const taperOpacityV = usePencilTaper ? nv('pencilTaperOpacity') : nv('taperOpacity');
+    const taperStartLen = usePencilTaper ? nv('pencilTaperStartLength') : nv('taperStartLength');
+    const taperEndLen = usePencilTaper ? nv('pencilTaperEndLength') : nv('taperEndLength');
     const taperOn = taperSizeV > 0.001 || taperOpacityV > 0.001;
     const wetAmount = nv('wetEdgesAmount');
     const smudgeSizeV = nv('smudgeSize'), smudgeOpacityV = nv('smudgeOpacity');
@@ -1431,6 +1436,15 @@
 
   // Procreate SilicaBlendMode codes, sourced from core/ir.js single source of truth.
   const dualBlendCodes = ir.DUAL_BLEND.PROCREATE_CODES;
+  function taperArchiveVal(brush, key, srcKey, dflt, keep) {
+    if (brush.source === 'procreate' && brush._params && brush._rawNormalized &&
+        brush.taperOn === brush._rawNormalized.taperOn && brush[key] === brush._rawNormalized[key]) {
+      const raw = Number(brush._params[srcKey]);
+      if (isFinite(raw)) return Math.max(0, Math.min(1, raw));
+    }
+    return Math.max(0, Math.min(1, brush[key] === undefined ? (brush.taperOn ? dflt : 0) : (keep ? brush[key] : 0)));
+  }
+
   function archiveParams(brush, opts) {
     const D = defaultsApi.defaults();
     const sizeParams = sizeArchiveParams(brush);
@@ -1579,14 +1593,14 @@
          旧写法以 taperOn 为前提，开关关着但参数有值的笔刷（实测「石英线」taperEndLength 0.103、
          「上色三号」0.08）往返后被清零，用户再打开锥度时参数已经没了。
          与 bru.js 第230轮对 f77/f78 的处理一致（「开关为真、或任一锥度参数存在就写出」）。 */
-      taperSize: Math.max(0, Math.min(1, brush.taperSize === undefined ? (brush.taperOn ? 0.5 : 0) : (keepTaperParams ? brush.taperSize : 0))),
-      taperOpacity: Math.max(0, Math.min(1, brush.taperOpacity === undefined ? (brush.taperOn ? 0.5 : 0) : (keepTaperParams ? brush.taperOpacity : 0))),
-      taperStartLength: Math.max(0, Math.min(1, brush.taperStartLength === undefined ? (brush.taperOn ? 0.2 : 0) : (keepTaperParams ? brush.taperStartLength : 0))),
-      taperEndLength: Math.max(0, Math.min(1, brush.taperEndLength === undefined ? (brush.taperOn ? 0.3 : 0) : (keepTaperParams ? brush.taperEndLength : 0))),
-      pencilTaperSize: Math.max(0, Math.min(1, brush.taperSize === undefined ? (brush.taperOn ? 0.5 : 0) : (keepTaperParams ? brush.taperSize : 0))),
-      pencilTaperOpacity: Math.max(0, Math.min(1, brush.taperOpacity === undefined ? (brush.taperOn ? 0.5 : 0) : (keepTaperParams ? brush.taperOpacity : 0))),
-      pencilTaperStartLength: Math.max(0, Math.min(1, brush.taperStartLength === undefined ? (brush.taperOn ? 0.2 : 0) : (keepTaperParams ? brush.taperStartLength : 0))),
-      pencilTaperEndLength: Math.max(0, Math.min(1, brush.taperEndLength === undefined ? (brush.taperOn ? 0.3 : 0) : (keepTaperParams ? brush.taperEndLength : 0))),
+      taperSize: taperArchiveVal(brush, 'taperSize', 'taperSize', 0.5, keepTaperParams),
+      taperOpacity: taperArchiveVal(brush, 'taperOpacity', 'taperOpacity', 0.5, keepTaperParams),
+      taperStartLength: taperArchiveVal(brush, 'taperStartLength', 'taperStartLength', 0.2, keepTaperParams),
+      taperEndLength: taperArchiveVal(brush, 'taperEndLength', 'taperEndLength', 0.3, keepTaperParams),
+      pencilTaperSize: taperArchiveVal(brush, 'taperSize', 'pencilTaperSize', 0.5, keepTaperParams),
+      pencilTaperOpacity: taperArchiveVal(brush, 'taperOpacity', 'pencilTaperOpacity', 0.5, keepTaperParams),
+      pencilTaperStartLength: taperArchiveVal(brush, 'taperStartLength', 'pencilTaperStartLength', 0.2, keepTaperParams),
+      pencilTaperEndLength: taperArchiveVal(brush, 'taperEndLength', 'pencilTaperEndLength', 0.3, keepTaperParams),
       wetEdgesAmount: brush.wetEdgesOn ? Math.max(0, Math.min(1, brush.wetEdgesAmount === undefined ? 0.4 : brush.wetEdgesAmount)) : 0,
       smudgeSize: brush.smudgeSize === undefined ? (brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : 0) : brush.smudgeSize,
       smudgeOpacity: brush.smudgeOpacity === undefined ? (brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : 0) : brush.smudgeOpacity,
@@ -1979,6 +1993,25 @@
         const slider = high > low ? (active-low)/(high-low) : 1;
         Object.assign(changes,{minSize:low,maxSize,paintSize:slider,
           shapeRoundness:roundnessArchiveParam(brush,{low,high,slider})});
+      } else {
+        const rawSrc = plist.unarchive(brush._rawArchive) || {};
+        const effPress = changes.dynamicsPressureSize !== undefined
+          ? Math.max(0, Math.min(1, Number(changes.dynamicsPressureSize) || 0))
+          : Math.max(0, Math.min(1, toRatio(rawSrc.dynamicsPressureSize, 0)));
+        if (effPress > 0.05 && effPress < 0.999999) {
+          const targetRatio = Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.05 : brush.minSizeRatio));
+          const high = changes.maxSize;
+          const active = changes.minSize + (high - changes.minSize) * changes.paintSize;
+          if (targetRatio >= 1 - effPress - 1e-6) {
+            const rawLowRatio = Math.max(0, Math.min(1, (targetRatio - (1 - effPress)) / effPress));
+            const low = active * rawLowRatio;
+            changes.minSize = low;
+            changes.paintSize = high > low ? Math.max(0, Math.min(1, (active - low) / (high - low))) : 1;
+          } else {
+            changes.dynamicsPressureSize = 1;
+          }
+          changes.shapeRoundness = roundnessArchiveParam(brush, { low: changes.minSize, high: high, slider: changes.paintSize });
+        }
       }
     } else if(changes.shapeRoundness!==undefined) {
       changes.shapeRoundness=roundnessArchiveParam(brush,nativeSizeRange(plist.unarchive(brush._rawArchive)));

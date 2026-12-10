@@ -328,49 +328,47 @@
       'krita.js:4f0d3d5dbd5b81e4'           // XML CompositeOp 默认参数元组
     ]),
     scanViolations: function (code, fname, extraSignatures) {
-      var WORDS =
+      const WORDS =
         'normal|multiply|darken|dken|lighten|screen|scrn|scren|overlay|ovrl|' +
         'colorburn|cbrn|linearburn|lbrn|colordodge|cldg|cddg|cdiv|lineardodge|lddg|' +
         'hardmix|hmix|hrdm|hardlight|hrdl|softlight|sftl|difference|diff|dfrn|' +
         'exclusion|xclu|excl|subtract|sbtr|sub|divide|div\\s*|linearheight|lhgt|hght|' +
         'nrml|mltp|drkn|lghn';
-      var strRe = new RegExp('([\'"])(' + WORDS + ')\\1', 'i');
-      var keyRe = new RegExp('(?:^|[{,\\s])(' + WORDS + ')\\s*:', 'i');
-      var swRe = new RegExp('([\'"])(' + WORDS + ')\\1', 'gi');
+      const strRe = new RegExp('([\'"])(' + WORDS + ')\\1', 'i');
+      const keyRe = new RegExp('(?:^|[{,\\s])(' + WORDS + ')\\s*:', 'i');
+      const swRe = new RegExp('([\'"])(' + WORDS + ')\\1', 'gi');
       function hash64(s) {
-        var h1 = 0x811c9dc5 >>> 0, h2 = 0x01000193 >>> 0;
-        for (var i = 0; i < s.length; i++) {
-          var c = s.charCodeAt(i);
+        let h1 = 0x811c9dc5 >>> 0, h2 = 0x01000193 >>> 0;
+        for (let i = 0; i < s.length; i++) {
+          const c = s.charCodeAt(i);
           h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
           h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
         }
         return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
       }
-      var allow = {};
-      var sigs = extraSignatures || this.TABLE_SIGNATURES || [];
-      for (var a = 0; a < sigs.length; a++) allow[sigs[a]] = true;
-      var clean = String(code || '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
-      var file = String(fname || '?');
-      var out = [];
-      // 1. 对象/数组数据字面量：出现任意 1 个混合模式词且未命中「文件+全文hash」白名单即报错
-      var lits = clean.match(/\{[^{}]{1,1500}\}|\[[^\[\]]{1,1500}\]/g) || [];
-      for (var i = 0; i < lits.length; i++) {
-        var lit = lits[i];
+      const allow = {};
+      const sigs = extraSignatures || this.TABLE_SIGNATURES || [];
+      for (let a = 0; a < sigs.length; a++) allow[sigs[a]] = true;
+      const clean = String(code || '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+      const file = String(fname || '?');
+      const out = [];
+      const lits = clean.match(/\{[^{}]{1,1500}\}|\[[^\[\]]{1,1500}\]/g) || [];
+      for (let i = 0; i < lits.length; i++) {
+        const lit = lits[i];
         if (lit.indexOf(';') >= 0) continue;
         if (!strRe.test(lit) && !keyRe.test(lit)) continue;
-        var norm = lit.replace(/\s+/g, ' ').trim();
-        var sig = file + ':' + hash64(norm);
+        const norm = lit.replace(/\s+/g, ' ').trim();
+        const sig = file + ':' + hash64(norm);
         if (!allow[sig]) out.push(sig + ' ' + norm.slice(0, 80));
       }
-      // 2. switch 分支映射表
-      var swReBlock = /switch\s*\([^)]{0,80}\)\s*\{[^}]{0,1500}\}/g;
-      var m;
+      const swReBlock = /switch\s*\([^)]{0,80}\)\s*\{[^}]{0,1500}\}/g;
+      let m;
       while ((m = swReBlock.exec(clean))) {
-        var sw = m[0];
-        var hits = sw.match(swRe) || [];
+        const sw = m[0];
+        const hits = sw.match(swRe) || [];
         if (hits.length < 2) continue;
-        var swNorm = sw.replace(/\s+/g, ' ').trim();
-        var swSig = file + ':' + hash64(swNorm);
+        const swNorm = sw.replace(/\s+/g, ' ').trim();
+        const swSig = file + ':' + hash64(swNorm);
         if (!allow[swSig]) out.push(swSig + ' ' + swNorm.slice(0, 80));
       }
       return out;
