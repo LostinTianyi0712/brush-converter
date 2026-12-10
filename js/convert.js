@@ -2429,8 +2429,14 @@
     opts = opts || {};
     const originalBrush = brush;
     brush = angleControlAliases(brush);
+    /* 【第496轮（作者：Lead）】记下「这支笔已走双笔黑框套壳」：下面的 bruBorder 用
+       !burntOutlineCandidate(brush) 做混边豁免，而 applyBurntOutline 会给 brush 加上
+       bruDualSubBrush / bruDualRefUuid，让 burntOutlineCandidate 自己变成 false —— 豁免因此失效，
+       无纹理单笔会同时拿到「双笔黑框 + f92 混边」，正是 BURNT_EDGE_BORDER_MAP 自述的反例。 */
+    let burntOutlineApplied = false;
     if (brush && !brush._burntOutlineDone && opts.burntOutline !== 'off' && burntOutlineCandidate(brush, opts)) {
       brush = applyBurntOutline(brush, opts);
+      burntOutlineApplied = true;
     }
     /* 非 BRU 源才放大：BRU 原生往返要逐字节一致，动它的笔尖等于破坏透传。 */
     if (brush && brush.source !== 'bru' && opts.fidelity !== false) brush = expandTinyBinaryTip(brush, opts);
@@ -2829,7 +2835,7 @@
     const rawUnchanged = !brush._rawState || Object.keys(brush._rawState).every(function (key) { return brush[key] === brush._rawState[key]; });
     // 单色白底的描边走 applyBurntOutline。已标定的原生双色对沿用画世界变暗、亮度和强度 100% 的默认值。
     const automaticBorder = opts._linkTargetPresent && nativeDualBorderCandidate(brush, opts);
-    const burntBorder = (!brush.borderOn && !automaticBorder && !burntOutlineCandidate(brush, opts) &&
+    const burntBorder = (!brush.borderOn && !automaticBorder && !burntOutlineApplied && !burntOutlineCandidate(brush, opts) &&
       hsjModel && hsjModel.resolveBurntEdgeBorder)
       ? hsjModel.resolveBurntEdgeBorder(brush, opts) : null;
     const bruBorder = burntBorder || { on: !!(brush.borderOn || automaticBorder), blend: brush.borderBlend, brightness: brush.borderBrightness, strength: brush.borderStrength };
@@ -3088,25 +3094,18 @@
       // 仅 Procreate 重度混色(dynamicsMix>=0.5)才自动开混色模式，轻湿混(<0.5)保持普通绘图笔正常出墨。
       smudgeOn: brush.smudgeOn || (brush.source === 'procreate' && brush.dynamicsMix >= 0.5) || (brush.smudgeOn !== undefined ? brush.smudgeOn : undefined),
       smudgeAmount: (brush.smudgeAmount > 0 || brush.source !== 'procreate') ? brush.smudgeAmount : (brush.dynamicsMix >= 0.5 ? brush.dynamicsMix : brush.smudgeAmount),
-      colorDynamicsOn: (color ? color.enabled : brush.colorDynamicsOn) || dualColorAmount > 0.001,
+      colorDynamicsOn: brush.colorDynamicsOn === false ? false : ((color ? color.enabled : brush.colorDynamicsOn) || dualColorAmount > 0.001),
       colorPerTip: brush.colorPerTip,
       colorJitterHue: color ? color.hue : brush.colorJitterHue,
       colorJitterSat: color ? color.saturation : brush.colorJitterSat,
       colorJitterVal: color ? color.brightness : brush.colorJitterVal,
-      bruColorPressure: color && opts.pressure !== false ? color.pressure : undefined,
-      /* 【第216轮】副色动态（Procreate jitterSecondary / 画世界「辅助颜色」f109）。
-        来源是 Procreate 原生笔刷时 colorJitterFgBg 已在 procreate.js 解析出来，
-        这里必须透传，否则转画世界时双色会丢。 */
-      colorJitterFgBg: dualColorAmount > 0.001 ? dualColorAmount : brush.colorJitterFgBg,
+      bruColorPressure: (brush.colorDynamicsOn !== false && color && opts.pressure !== false) ? color.pressure : undefined,
+      colorJitterFgBg: brush.colorDynamicsOn === false ? 0 : (dualColorAmount > 0.001 ? dualColorAmount : brush.colorJitterFgBg),
       bruUuid: brush.bruUuid,
       bruDualRefUuid: brush.bruDualRefUuid,
       dualSubName: brush.dualSubName,
       bruDualSubBrush: brush.bruDualSubBrush,
-      /* 副笔已经烘焙进笔尖时（bakingDual），画世界的「双笔刷」开关必须显式关掉。
-         bru.js 写 f119 的规则是 `=== false ? 0 : 1`，undefined 也写 1 —— Procreate
-         源的 bruDualEnabled 本来就是 undefined，于是笔尖里含一层副笔、双笔刷又画一层，
-         同一笔落两次墨 = 用户看到的「重影」（黄土笔刷实测）。 */
-      bruDualEnabled: bakingDual ? false : brush.bruDualEnabled,
+      bruDualEnabled: (bakingDual || (brush.source === 'bru' && brush.dualOn === false && !brush.bruDualSubBrush && brush._rawState && brush.bruDualEnabled === brush._rawState.bruDualEnabled)) ? false : brush.bruDualEnabled,
       /* 【第290轮（作者：Claude）】BRU 源的「记录内嵌副笔尖」重转时别丢：f121 走 _rawMeta 原样带过去，
          副笔尖 PNG 却只在 embeddedTips 里（解码后的像素），以前没人写回 → 重转后副笔没有图。
          焦边描边的深色副笔（只有内嵌、包里没有独立副笔条目）重转一次框就没了；楠/轻舟的内嵌副图也一并被丢。
@@ -3189,7 +3188,8 @@
         bruTextureBlendMode:[84],speedPressure:[43],bruColor:[16],bruProtoVer:[37],hollowColor:[82],bruLegacyDirection:[19],bruSquareTip:[41],
         hasTexture:[28,123],texAssetId:[6],bruTexturePerTip:[99],textureInverted:[29],textureDepth:[123],grainDepthJitter:[125],textureScale:[24],textureBrightness:[35],textureContrast:[33],scatterOn:[56,57,58,59],
         scatterPct:[58],scatterCount:[59],scatterBothAxes:[57],taperOn:[74,77,78],taperSize:[77],taperOpacity:[78],wetEdgesOn:[100,101,129],
-        colorPerTip:[65],
+        colorDynamicsOn:[61,62,63,64,109,110,111,112,113,114],colorPerTip:[65],
+        colorJitterHue:[61,62],colorJitterSat:[61,63],colorJitterVal:[61,64],colorJitterFgBg:[61,109],
         wetEdgesAmount:[101],wetEdgesDepth:[129],borderOn:[92],borderBlend:[95],borderBrightness:[93],borderStrength:[94],renderCount:[97],
         bruUuid:[120],bruDualRefUuid:[119,120,121,122],dualSubName:[121],bruDualEnabled:[119],dualBlendMode:[122],bruDualBlendMode:[122],
         smudgeOn:[103,104],smudgeAmount:[104],smoothingStrength:[80],hollowPct:[44],antialiasLevel:[96],

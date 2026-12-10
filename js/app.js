@@ -2847,7 +2847,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.169';
+const APP_VERSION = '2.8.170';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
@@ -2933,72 +2933,127 @@ const UPDATE_ENABLED = false;
     const trialCtx = trial.getContext('2d'), sampleCtx = sample.getContext('2d');
     const clear = $('#studioClear');
     const parameterGroups = $('#studioParameterGroups');
-    // Each range defines its display range, initial value and scale to the brush model.
+    // Each entry:
+    // - checkbox: [id, label, undefined, undefined, defaultBool?, undefined, undefined, dependency?]
+    // - select:   [id, label, 'select', optionsArray, defaultValue, '', undefined, dependency?]
+    // - range:    [id, label, min, max, defaultValue, unit, divisor?, dependency?]
     const parameters = {
-      sizePx: ['Size', '大小', 4, 160, 48, ' px'],
+      sizePx: ['Size', '大小', 4, 500, 48, ' px'],
       spacingPct: ['Spacing', '间距', 1, 200, 15, '%'],
       opacity: ['Opacity', '不透明度', 1, 100, 100, '%', 100],
       angle: ['Angle', '笔尖角度', -180, 180, 0, '°'],
       roundness: ['Roundness', '圆度', 5, 100, 100, '%'],
       hardness: ['Hardness', '硬度', 0, 100, 100, '%', 100],
       flowPct: ['Flow', '流量', 0, 100, 100, '%', 100],
+      bruSquareTip: ['SquareTip', '方形笔触（不按内切圆裁切）'],
+      bruRotationMode: ['RotationMode', '笔尖朝向', 'select', [
+        [0, '固定角度'], [1, '跟随笔迹方向'], [2, '初始方向'], [3, '笔压控制'], [4, '笔杆侧旋']
+      ], 0, ''],
+      flipXJitter: ['FlipXJitter', '随机水平翻转'],
+      flipYJitter: ['FlipYJitter', '随机垂直翻转'],
       pressureSize: ['Pressure', '笔压控制大小'],
       minSizeRatio: ['MinSize', '最小压感大小', 1, 100, 20, '%', 100, 'pressureSize'],
       pressureOpacity: ['PressureOpacity', '笔压控制不透明度'],
       minOpacityRatio: ['MinOpacity', '最小压感不透明度', 0, 100, 0, '%', 100, 'pressureOpacity'],
+      minFlowRatio: ['MinFlow', '最小压感流量', 0, 100, 100, '%', 100],
       bruFlowSmooth: ['FlowSmooth', '流量平滑'],
+      bruFadeInOut: ['FadeInOut', '起笔收笔淡入淡出'],
+      speedPressure: ['SpeedPressure', '速度影响压感'],
       sizeJitterPct: ['SizeJitter', '大小抖动', 0, 100, 0, '%'],
       opacityJitterPct: ['OpacityJitter', '不透明度抖动', 0, 100, 0, '%'],
+      flowJitterPct: ['FlowJitter', '流量抖动', 0, 100, 0, '%'],
       spacingJitterPct: ['SpacingJitter', '间距抖动', 0, 100, 0, '%'],
       angleJitterDeg: ['AngleJitter', '旋转散布', 0, 180, 0, '°'],
+      roundnessJitterPct: ['RoundnessJitter', '圆度抖动', 0, 100, 0, '%'],
+      minRoundnessRatio: ['MinRoundness', '最小圆度', 5, 100, 25, '%', 100],
       scatterPct: ['Scatter', '位置散布', 0, 100, 0, '%'],
       scatterBothAxes: ['ScatterBothAxes', '两轴散布'],
-      scatterCount: ['ScatterCount', '笔尖数量', 1, 10, 1, ''],
+      scatterCount: ['ScatterCount', '笔尖数量', 1, 16, 1, ''],
       countJitterPct: ['CountJitter', '数量抖动', 0, 100, 0, '%'],
+      tiltSizeDyn: ['TiltSize', '倾斜控制大小', 0, 100, 0, '%', 100],
+      tiltOpacityDyn: ['TiltOpacity', '倾斜控制不透明度', 0, 100, 0, '%', 100],
+      tiltAngleDyn: ['TiltAngle', '倾斜控制角度', 0, 100, 0, '%', 100],
+      tiltRoundnessDyn: ['TiltRoundness', '倾斜控制圆度', 0, 100, 0, '%', 100],
+      speedSizeDyn: ['SpeedSize', '速度控制大小', 0, 100, 0, '%', 100],
+      speedOpacityDyn: ['SpeedOpacity', '速度控制不透明度', 0, 100, 0, '%', 100],
       smoothingStrength: ['Smoothing', '平滑强度', 0, 100, 0, '%', 100],
       falloffPct: ['Falloff', '笔迹衰减', 0, 100, 0, '%'],
+      antialiasLevel: ['Antialias', '抗锯齿等级', 0, 3, 2, ''],
       taperOn: ['Taper', '启用锥度'],
       taperStartLength: ['TaperStart', '起笔长度', 0, 100, 20, '%', 100, 'taperOn'],
       taperEndLength: ['TaperEnd', '收笔长度', 0, 100, 30, '%', 100, 'taperOn'],
-      taperSize: ['TaperSize', '大小强度', 0, 100, 50, '%', 100, 'taperOn'],
-      taperOpacity: ['TaperOpacity', '不透明度强度', 0, 100, 50, '%', 100, 'taperOn']
+      taperSize: ['TaperSize', '锥度大小强度', 0, 100, 50, '%', 100, 'taperOn'],
+      taperOpacity: ['TaperOpacity', '锥度不透明度强度', 0, 100, 50, '%', 100, 'taperOn'],
+      wetEdgesOn: ['WetEdges', '启用湿边'],
+      wetEdgesAmount: ['WetEdgesAmount', '湿边强度', 0, 100, 40, '%', 100, 'wetEdgesOn'],
+      wetEdgesDepth: ['WetEdgesDepth', '湿边深度', 0, 100, 50, '%', 100, 'wetEdgesOn'],
+      smudgeOn: ['Smudge', '启用混色 / 涂抹'],
+      smudgeAmount: ['SmudgeAmount', '混色强度', 0, 100, 30, '%', 100, 'smudgeOn'],
+      burntEdgesAmount: ['BurntEdges', '烧边强度', 0, 100, 0, '%', 100],
+      hollowPct: ['Hollow', '中空程度', 0, 100, 0, '%'],
+      borderOn: ['Border', '启用混边'],
+      borderBrightness: ['BorderBrightness', '混边亮度', 0, 100, 50, '%', undefined, 'borderOn'],
+      borderStrength: ['BorderStrength', '混边强度', 0, 100, 50, '%', undefined, 'borderOn'],
+      colorDynamicsOn: ['ColorDynamics', '启用颜色动态'],
+      colorPerTip: ['ColorPerTip', '每笔尖独立变色', undefined, undefined, false, undefined, undefined, 'colorDynamicsOn'],
+      colorJitterHue: ['ColorHue', '色相抖动', 0, 100, 0, '%', 100, 'colorDynamicsOn'],
+      colorJitterSat: ['ColorSat', '饱和度抖动', 0, 100, 0, '%', 100, 'colorDynamicsOn'],
+      colorJitterVal: ['ColorVal', '明度抖动', 0, 100, 0, '%', 100, 'colorDynamicsOn'],
+      colorJitterFgBg: ['ColorFgBg', '前景/辅助色抖动', 0, 100, 0, '%', 100, 'colorDynamicsOn'],
+      eraser: ['Eraser', '设为橡皮擦笔刷']
     };
     const photoshopGroups = [
-      ['画笔笔尖形状', 'sizePx spacingPct angle roundness'],
-      ['形状动态', 'pressureSize minSizeRatio sizeJitterPct'],
+      ['画笔笔尖形状', 'sizePx spacingPct angle roundness hardness flipXJitter flipYJitter'],
+      ['形状动态', 'pressureSize minSizeRatio sizeJitterPct angleJitterDeg roundnessJitterPct minRoundnessRatio bruRotationMode'],
       ['散布', 'scatterPct scatterBothAxes scatterCount countJitterPct'],
-      ['传递与工具选项', 'opacity flowPct pressureOpacity minOpacityRatio opacityJitterPct'],
-      ['平滑', 'smoothingStrength']
+      ['传递与流量', 'opacity flowPct pressureOpacity minOpacityRatio opacityJitterPct flowJitterPct minFlowRatio'],
+      ['倾斜与速度', 'tiltSizeDyn tiltOpacityDyn tiltAngleDyn tiltRoundnessDyn speedSizeDyn speedOpacityDyn'],
+      ['颜色动态', 'colorDynamicsOn colorPerTip colorJitterHue colorJitterSat colorJitterVal colorJitterFgBg'],
+      ['湿边、混色与平滑', 'wetEdgesOn wetEdgesAmount smudgeOn smudgeAmount smoothingStrength falloffPct eraser']
     ];
     const formats = {
       bru: { ext: 'bru', groups: [
-        ['笔尖与笔迹', 'sizePx spacingPct angle roundness opacity flowPct'],
-        ['压力', 'pressureSize minSizeRatio pressureOpacity minOpacityRatio bruFlowSmooth'],
-        ['随机与散布', 'sizeJitterPct spacingJitterPct angleJitterDeg scatterPct scatterCount countJitterPct'],
-        ['平滑', 'smoothingStrength']
+        ['笔尖与笔迹', 'sizePx spacingPct angle roundness hardness opacity flowPct bruRotationMode bruSquareTip flipXJitter flipYJitter'],
+        ['压力与流畅', 'pressureSize minSizeRatio pressureOpacity minOpacityRatio minFlowRatio bruFlowSmooth bruFadeInOut speedPressure'],
+        ['随机与散布', 'sizeJitterPct spacingJitterPct opacityJitterPct flowJitterPct angleJitterDeg roundnessJitterPct scatterPct scatterBothAxes scatterCount countJitterPct'],
+        ['倾斜与速度', 'tiltSizeDyn tiltOpacityDyn tiltAngleDyn tiltRoundnessDyn speedSizeDyn speedOpacityDyn'],
+        ['锥度与平滑', 'taperOn taperStartLength taperEndLength taperSize taperOpacity smoothingStrength falloffPct antialiasLevel'],
+        ['湿边、混色与边缘', 'wetEdgesOn wetEdgesAmount wetEdgesDepth smudgeOn smudgeAmount burntEdgesAmount hollowPct borderOn borderBrightness borderStrength'],
+        ['颜色动态与工具', 'colorDynamicsOn colorPerTip colorJitterHue colorJitterSat colorJitterVal colorJitterFgBg eraser']
       ] },
       abr: { ext: 'abr', groups: photoshopGroups },
       tpl: { ext: 'tpl', groups: photoshopGroups },
       brushset: { ext: 'brushset', groups: [
-        ['描边路径', 'spacingPct spacingJitterPct scatterPct falloffPct'],
-        ['形状', 'angle roundness angleJitterDeg scatterCount countJitterPct'],
-        ['属性', 'sizePx opacity'],
-        ['Apple Pencil', 'pressureSize minSizeRatio pressureOpacity minOpacityRatio'],
-        ['动态', 'sizeJitterPct opacityJitterPct'],
-        ['稳定性', 'smoothingStrength'],
-        ['锥度', 'taperOn taperStartLength taperEndLength taperSize taperOpacity']
+        ['描边路径', 'spacingPct spacingJitterPct scatterPct scatterBothAxes falloffPct'],
+        ['形状', 'angle roundness hardness angleJitterDeg roundnessJitterPct minRoundnessRatio scatterCount countJitterPct flipXJitter flipYJitter bruRotationMode'],
+        ['属性与渲染', 'sizePx opacity flowPct burntEdgesAmount wetEdgesOn wetEdgesAmount smudgeOn smudgeAmount eraser'],
+        ['Apple Pencil 与倾斜', 'pressureSize minSizeRatio pressureOpacity minOpacityRatio minFlowRatio tiltSizeDyn tiltOpacityDyn tiltAngleDyn tiltRoundnessDyn'],
+        ['动态与速度', 'sizeJitterPct opacityJitterPct flowJitterPct speedSizeDyn speedOpacityDyn'],
+        ['稳定性与锥度', 'smoothingStrength taperOn taperStartLength taperEndLength taperSize taperOpacity'],
+        ['颜色动态', 'colorDynamicsOn colorPerTip colorJitterHue colorJitterSat colorJitterVal colorJitterFgBg']
       ] },
       gopaint_set: { ext: 'gobrushes', groups: [
-        ['描边路径', 'spacingPct scatterPct'], ['属性', 'sizePx opacity'], ['渲染', 'flowPct'],
-        ['压感', 'pressureSize minSizeRatio']
+        ['笔尖与路径', 'sizePx spacingPct angle roundness hardness opacity flowPct flipXJitter flipYJitter'],
+        ['压感与动态', 'pressureSize minSizeRatio pressureOpacity minOpacityRatio minFlowRatio sizeJitterPct opacityJitterPct flowJitterPct'],
+        ['散布与抖动', 'scatterPct scatterBothAxes scatterCount countJitterPct angleJitterDeg spacingJitterPct roundnessJitterPct'],
+        ['倾斜与速度', 'tiltSizeDyn tiltOpacityDyn tiltAngleDyn tiltRoundnessDyn speedSizeDyn speedOpacityDyn'],
+        ['湿边、混色与平滑', 'wetEdgesOn wetEdgesAmount smudgeOn smudgeAmount smoothingStrength taperOn taperStartLength taperEndLength taperSize taperOpacity'],
+        ['颜色动态', 'colorDynamicsOn colorPerTip colorJitterHue colorJitterSat colorJitterVal colorJitterFgBg']
       ] },
       kbundle: { ext: 'bundle', groups: [
-        ['画笔笔尖', 'sizePx spacingPct angle roundness'], ['不透明度与流量', 'opacity flowPct pressureOpacity'],
-        ['大小', 'pressureSize minSizeRatio'], ['散布', 'scatterPct scatterCount']
+        ['画笔笔尖', 'sizePx spacingPct angle roundness hardness flipXJitter flipYJitter'],
+        ['不透明度与流量', 'opacity flowPct pressureOpacity minOpacityRatio opacityJitterPct flowJitterPct minFlowRatio'],
+        ['大小与压感', 'pressureSize minSizeRatio sizeJitterPct angleJitterDeg roundnessJitterPct tiltSizeDyn tiltOpacityDyn'],
+        ['散布与抖动', 'scatterPct scatterBothAxes scatterCount countJitterPct spacingJitterPct'],
+        ['混色、平滑与工具', 'smudgeOn smudgeAmount wetEdgesOn wetEdgesAmount smoothingStrength taperOn taperSize taperOpacity eraser'],
+        ['颜色动态', 'colorDynamicsOn colorPerTip colorJitterHue colorJitterSat colorJitterVal colorJitterFgBg']
       ] },
       painter: { ext: 'brushcategory', label: 'Corel Painter .brushcategory', groups: [
-        ['常规与大小', 'sizePx opacity'], ['间距与流量', 'spacingPct flowPct'],
-        ['笔尖形状', 'angle roundness hardness'], ['大小变化与散布', 'sizeJitterPct scatterPct']
+        ['常规与大小', 'sizePx opacity flowPct spacingPct hardness'],
+        ['笔尖形状', 'angle roundness angleJitterDeg roundnessJitterPct flipXJitter flipYJitter'],
+        ['压感与动态', 'pressureSize minSizeRatio pressureOpacity minOpacityRatio sizeJitterPct opacityJitterPct flowJitterPct'],
+        ['散布与平滑', 'scatterPct scatterBothAxes scatterCount countJitterPct spacingJitterPct smoothingStrength'],
+        ['混色与颜色动态', 'smudgeOn smudgeAmount wetEdgesOn wetEdgesAmount colorDynamicsOn colorPerTip colorJitterHue colorJitterSat colorJitterVal colorJitterFgBg']
       ] }
     };
     const drafts = [];
@@ -3081,7 +3136,8 @@ const UPDATE_ENABLED = false;
     function parameterValue(draft, key) {
       const descriptor = parameters[key];
       const value = draft && draft.params[key];
-      return value === undefined ? (descriptor.length === 2 ? false : descriptor[4]) : value;
+      if (value !== undefined) return value;
+      return descriptor[2] === undefined ? !!descriptor[4] : descriptor[4];
     }
 
     function makeBrush(draft, brushTip, profile) {
@@ -3097,6 +3153,9 @@ const UPDATE_ENABLED = false;
       }
       brush.pressure = brush.pressureSize || brush.pressureOpacity;
       brush.scatterOn = brush.scatterPct > 0 || brush.scatterCount > 1;
+      if (brush.bruRotationMode !== undefined && brush.dynamicsControlAngle === undefined) {
+        brush.dynamicsControlAngle = ({ 0: 0, 1: 6, 2: 5, 3: 2, 4: 0 })[brush.bruRotationMode] || 0;
+      }
       return brush;
     }
 
@@ -3110,7 +3169,7 @@ const UPDATE_ENABLED = false;
       const jitter = (amount, rand) => 1 - (amount || 0) / 100 * rand;
       const minOpacity = format.value === 'bru'
         ? Math.min(brush.opacity, brush.minOpacityRatio || 0) : brush.opacity * (brush.minOpacityRatio || 0);
-      const dab = (px, py, force) => {
+      const dab = (px, py, force, dirDeg) => {
         const pressureScale = brush.pressureSize ? brush.minSizeRatio + (1 - brush.minSizeRatio) * force : 1;
         const opacity = brush.pressureOpacity ? minOpacity + (brush.opacity - minOpacity) * force : brush.opacity;
         const spread = brush.sizePx * canvasScale * (brush.scatterPct || 0) / 100;
@@ -3118,23 +3177,30 @@ const UPDATE_ENABLED = false;
         for (let i = 0; i < count; i++) {
           const factor = pressureScale * jitter(brush.sizeJitterPct, random());
           if (factor === 0) continue;
-          const angle = brush.angle + (2 * random() - 1) * (brush.angleJitterDeg || 0);
+          const baseAngle = brush.angle + (brush.bruRotationMode === 1 ? (dirDeg || 0) : 0);
+          const angle = baseAngle + (2 * random() - 1) * (brush.angleJitterDeg || 0);
+          const roundFactor = Math.max(0.05, jitter(brush.roundnessJitterPct, random()));
+          const flipX = brush.flipXJitter && random() < 0.5 ? -1 : 1;
+          const flipY = brush.flipYJitter && random() < 0.5 ? -1 : 1;
+          const flow = (brush.flowPct === undefined ? 1 : brush.flowPct) * jitter(brush.flowJitterPct, random());
           ctx.save();
-          ctx.globalAlpha = opacity * (brush.flowPct === undefined ? 1 : brush.flowPct) * jitter(brush.opacityJitterPct, random());
+          ctx.globalAlpha = Math.max(0, Math.min(1, opacity * flow * jitter(brush.opacityJitterPct, random())));
           ctx.translate(px + (brush.scatterBothAxes === false ? 0 : (random() - 0.5) * spread),
             py + (random() - 0.5) * spread);
           if (angle) ctx.rotate(angle * Math.PI / 180);
-          ctx.drawImage(tipCanvas, -w * factor / 2, -h * factor / 2, w * factor, h * factor);
+          if (flipX < 0 || flipY < 0) ctx.scale(flipX, flipY);
+          ctx.drawImage(tipCanvas, -w * factor / 2, -h * factor * roundFactor / 2, w * factor, h * factor * roundFactor);
           ctx.restore();
         }
       };
       let next = step;
-      dab(x, y, pressureValue);
+      dab(x, y, pressureValue, 0);
       return function (px, py, force) {
         const dx = px - x, dy = py - y;
         const distance = Math.hypot(dx, dy);
+        const dirDeg = distance > 0 ? Math.atan2(dy, dx) * 180 / Math.PI : 0;
         while (next <= distance) {
-          dab(x + dx * next / distance, y + dy * next / distance, force);
+          dab(x + dx * next / distance, y + dy * next / distance, force, dirDeg);
           next += step * Math.max(0.25, jitter(brush.spacingJitterPct, random()));
         }
         next -= distance;
@@ -3155,11 +3221,12 @@ const UPDATE_ENABLED = false;
 
     function syncParameters() {
       const draft = drafts[current];
-      parameterGroups.querySelectorAll('input').forEach(control => {
+      parameterGroups.querySelectorAll('input, select').forEach(control => {
         const key = control.dataset.parameter;
-        const [, , , , , unit, , dependency] = parameters[key];
+        const [, , kind, , , unit, , dependency] = parameters[key];
         const value = parameterValue(draft, key);
-        if (control.type === 'checkbox') control.checked = value;
+        if (control.type === 'checkbox') control.checked = !!value;
+        else if (kind === 'select') control.value = String(value);
         else {
           control.value = value;
           control.labels[0].querySelector('.studio-param-value').textContent = value + unit;
@@ -3182,7 +3249,8 @@ const UPDATE_ENABLED = false;
         for (const key of keys.split(' ')) {
           const [id, text, min, max] = parameters[key];
           const field = document.createElement('label');
-          const control = document.createElement('input');
+          const isSelect = min === 'select';
+          const control = document.createElement(isSelect ? 'select' : 'input');
           control.id = 'studio' + id;
           control.dataset.parameter = key;
           field.id = control.id + 'Field';
@@ -3191,6 +3259,10 @@ const UPDATE_ENABLED = false;
             field.className = 'studio-param-checkbox';
             control.type = 'checkbox';
             field.append(control, text);
+          } else if (isSelect) {
+            field.className = 'opt';
+            for (const [optVal, optLabel] of max) control.add(new Option(optLabel, String(optVal)));
+            field.append(text, control);
           } else {
             const caption = document.createElement('span');
             const readout = document.createElement('span');
@@ -3213,14 +3285,16 @@ const UPDATE_ENABLED = false;
       updateSample();
     }
     format.addEventListener('change', updateFormat);
-    parameterGroups.addEventListener('input', event => {
+    const onStudioParamChange = event => {
       const draft = drafts[current];
       const control = event.target, key = control.dataset.parameter;
       if (!draft || !key) return;
       draft.params[key] = control.type === 'checkbox' ? control.checked : Number(control.value);
       syncParameters();
       updateSample();
-    });
+    };
+    parameterGroups.addEventListener('input', onStudioParamChange);
+    parameterGroups.addEventListener('change', onStudioParamChange);
     name.addEventListener('input', () => {
       const draft = drafts[current];
       if (!draft) return;

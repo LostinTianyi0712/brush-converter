@@ -277,7 +277,7 @@
        读侧算出来 pressureOpacity=false（因为整条笔刷不透明度不随压感变），
        拿它当「用户关掉了压感」去摘曲线，会把门控一起摘掉——落笔会多一个圆点。
        明确关压感只有一条可靠信号：调用方传了 opts.pressure === false。 */
-    const opPress = (opts && opts.pressure === false) ? false : true;
+    const opPress = (opts && opts.pressure === false) || (src.pressureOpacity === true && brush.pressureOpacity === false) ? false : true;
 
     /* 半径：保留源曲线形状，只平移/缩放让顶部落在目标尺寸 */
     const sizePx = clamp(brush.sizePx === undefined ? src.sizePx : brush.sizePx, 1, 4000);

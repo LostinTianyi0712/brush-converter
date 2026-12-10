@@ -19,8 +19,9 @@
   <div class="brand">
     <button type="button" id="workspaceMenu" class="btn ghost" aria-label="工作区侧边栏" aria-expanded="false" aria-controls="workspaceNav"><span class="menu-bars" aria-hidden="true"></span></button>
     <div class="logo"><img src="img/icon-192.png" alt=""></div>
-    <div>
+    <div class="brand-text">
       <h1>笔刷转换器</h1>
+      <span class="brand-sub">纯本地离线 · 跨软件笔刷互转</span>
     </div>
   </div>
   <div class="actions">
@@ -61,9 +62,14 @@
     </div>
     <section id="dropzone" class="dropzone">
       <div class="dz-inner">
-        <div class="dz-icon">＋</div>
-        <p class="dz-title">拖入笔刷文件，或点击选择</p>
-        <p class="dz-sub">支持多选文件、文件夹或 ZIP（保留子文件夹结构）</p>
+        <div class="dz-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        </div>
+        <p class="dz-title">拖入笔刷文件到此处，或点击选择</p>
+        <p class="dz-sub">支持多选文件、文件夹或 ZIP 压缩包（自动保留子文件夹分组）</p>
+        <div class="dz-formats" aria-hidden="true">
+          <span>Procreate</span><span>画世界Pro</span><span>Photoshop</span><span>CSP / 优动漫</span><span>天生会画</span><span>Krita</span><span>SAI2</span><span>GIMP</span>
+        </div>
         <button id="btnPickFolder" type="button" class="btn ghost dz-folder-btn">选择文件夹</button>
         <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
         <!-- Do not restrict accept: iOS document pickers can gray out custom brush types. The parser validates selected files. -->
@@ -91,13 +97,13 @@
           </optgroup>
           <optgroup label="优动漫 / CLIP STUDIO PAINT">
             <option value="udongman">优动漫 CSP .abr（兼容）</option>
-            <option value="udongman_sut">CLIP STUDIO PAINT / 优动漫 .sut（原生保留·重建实验）</option>
-            <option value="udongman_mtd">优动漫 .mtd 绘画助手包（实验·内含 .sut）</option>
+            <option value="udongman_sut">CLIP STUDIO PAINT / 优动漫 .sut</option>
+            <option value="udongman_mtd">优动漫 .mtd 助手包（内含 .sut）</option>
           </optgroup>
           <optgroup label="其他软件">
             <option value="gopaint">华为天生会画 .gobrush（画世界不认）</option>
             <option value="gopaint_set">华为天生会画 .gobrushes（成组）</option>
-            <option value="sai2">SAI2 散布（可直接拖进 SAI2）</option>
+            <option value="sai2">SAI2 散布（可直接拖入 SAI2）</option>
             <option value="kbundle">Krita .bundle</option>
             <option value="gbr">GIMP .gbr</option>
             <option value="gih">GIMP .gih</option>
@@ -116,11 +122,11 @@
       <div class="opt">
         <label>笔尖最大边长</label>
         <select id="optTipSize">
-          <option value="256">256 px（文件小）</option>
+          <option value="256">256 px（体积最小）</option>
           <option value="384">384 px</option>
-          <option value="512">512 px（文件更小）</option>
-          <option value="1024">1024 px（最清晰）</option>
-          <option value="2048" selected>2048 px（最还原 · 默认；Procreate 等格式的硬上限）</option>
+          <option value="512">512 px（均衡）</option>
+          <option value="1024">1024 px（高清）</option>
+          <option value="2048" selected>2048 px（原图高清 · 推荐）</option>
         </select>
       </div>
       <div class="opt">
@@ -184,7 +190,7 @@
                     <label>笔迹浓度</label>
                     <select id="optBruDensity">
                       <option value="off" selected>保持原不透明度（默认）</option>
-                      <option value="auto">实验浓度归一（会调整不透明度）</option>
+                      <option value="auto">自动平衡笔迹浓度</option>
                     </select>
                   </div>
                   <div class="opt">
@@ -194,16 +200,16 @@
                       <option value="off">不加（保持原样）</option>
                     </select>
                     <div class="hint">画世界没有焦边，用双笔模拟：芯跟画笔颜色，框固定深色</div>
+                  </div>
                   <div class="opt">
                     <label>笔尖边缘软硬</label>
                     <select id="optTipEdge">
                       <option value="1" selected>跟随原笔尖（默认，不改）</option>
                       <option value="0.7">更硬：边缘收窄、笔迹略粗</option>
                       <option value="1.4">略软：边缘过渡变宽</option>
-                      <option value="2">很软：边缘明显发虚</option>
+                      <option value="2">很软：边缘更柔和</option>
                     </select>
-                    <div class="hint">只影响 Procreate → 画世界：数值越大边缘过渡越宽、墨量略降（真机测 2.0 时边缘 3px→5px、墨量 −3%）</div>
-                  </div>
+                    <div class="hint">仅作用于 Procreate → 画世界：数值越大边缘过渡越柔和</div>
                   </div>
                 </div>
               </div>
@@ -419,7 +425,13 @@
       </div>
     </div>
     <section id="files" class="files"></section>
-    <section id="empty" class="empty">还没有加载文件</section>
+    <section id="empty" class="empty">
+      <div class="empty-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/></svg>
+      </div>
+      <div class="empty-title">暂无已加载笔刷</div>
+      <div class="empty-sub">在上方拖入或选择笔刷包后，可在此预览笔尖、筛选并选择性导出</div>
+    </section>
   </section>
   </div>
 
@@ -713,12 +725,12 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
   </div>
 </div>
 
-<div id="compareModal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99;align-items:center;justify-content:center">
-  <div style="width:min(1100px,94vw);height:min(86vh,900px);background:#fff;border-radius:12px;overflow:hidden;display:flex;flex-direction:column">
-    <div style="padding:10px 14px;border-bottom:1px solid #eee;display:flex;justify-content:space-between;align-items:center">
+<div id="compareModal" class="compare-modal" style="display:none">
+  <div class="compare-dialog">
+    <div class="compare-head">
       <b>参数对比</b><button id="compareClose" class="btn tiny ghost">关闭</button>
     </div>
-    <iframe id="compareFrame" style="flex:1;border:0;width:100%"></iframe>
+    <iframe id="compareFrame" class="compare-frame"></iframe>
   </div>
 </div>
 

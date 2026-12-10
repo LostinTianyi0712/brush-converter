@@ -897,7 +897,8 @@
       ]); };
       const dCount = o.count !== undefined ? o.count : (o.scatterCount || 1);
       const dScatterPct = o.scatterPct !== undefined ? o.scatterPct : (o.scatter || 0);
-      const dUseScatter = !!(o.useScatter || o.scatterOn || dScatterPct > 0 || dCount > 1);
+      const dScatterOff = o.useScatter === false || (o.useScatter === undefined && o.scatterOn === false);
+      const dUseScatter = dScatterOff ? false : !!(o.useScatter || o.scatterOn || dScatterPct > 0 || dCount > 1);
       const dBothAxes = o.bothAxes !== undefined ? !!o.bothAxes : !!o.scatterBothAxes;
       items.push(_descItem('useScatter', 'bool', _descBool(dUseScatter)),
         _descItem('Cnt ', 'doub', _doube(dCount || 1)),
@@ -1405,7 +1406,10 @@
         presetItems.push(_descItem('ttlVr', 'Objc', brv(3, it.tiltJitterPct, 0, 'tilt')));
       }
       if (it.scatterOn || (it.scatterCount || 1) > 1 || it.dynamicsControlScatter || it.dynamicsControlCount || it.countJitterPct || it.rawPreset) {
-        presetItems.push(_descItem('useScatter', 'bool', _descBool(!!(it.scatterOn || (it.scatterCount||1)>1 || it.dynamicsControlScatter || it.dynamicsControlCount || it.countJitterPct))));
+        const scatterEnabled = it.scatterOn === false
+          ? false
+          : !!(it.scatterOn || (it.scatterCount || 1) > 1 || it.dynamicsControlScatter || it.dynamicsControlCount || it.countJitterPct);
+        presetItems.push(_descItem('useScatter', 'bool', _descBool(scatterEnabled)));
         presetItems.push(_descItem('Cnt ', 'doub', _doube(it.scatterCount || 1)));
         presetItems.push(_descItem('bothAxes', 'bool', _descBool(!!it.scatterBothAxes)));
         presetItems.push(_descItem('scatterDynamics', 'Objc', brv(ctlNum(it.dynamicsControlScatter), it.scatterPct || 0, 0, 'scatter')));

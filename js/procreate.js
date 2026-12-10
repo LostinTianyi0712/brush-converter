@@ -1456,11 +1456,10 @@
        不传 fgBgDyn 时 fgBgDynOverride 为 0，下面两处表达式与改动前完全一致。 */
     const fgBgDynOverride = (opts && opts.fgBgDyn !== undefined && opts.fgBgDyn !== null && isFinite(Number(opts.fgBgDyn)))
       ? Math.max(0, Math.min(1, Number(opts.fgBgDyn))) : 0;
-    const fgBgDynValue = fgBgDynOverride > 0 ? fgBgDynOverride : Math.max(0, Math.min(1, brush.colorJitterFgBg || 0));
-    /* 【第331轮】锥度参数是否随源写出：Procreate 源一律保留（开关关着也可能有值）；
-       BRU/ABR 源仍只在 taperOn 为真时写 —— 否则读侧看到非 0 参数会把 taperOn 反推成 true，
-       roundtrip_baseline 实测 183/203 支被误开（楠.bru）。 */
-    const keepTaperParams = !!(brush.taperOn || brush.source === 'procreate');
+    const colorDynOff = brush.colorDynamicsOn === false && fgBgDynOverride <= 0;
+    const fgBgDynValue = colorDynOff ? 0 : (fgBgDynOverride > 0 ? fgBgDynOverride : Math.max(0, Math.min(1, brush.colorJitterFgBg || 0)));
+    const taperTurnedOff = brush.taperOn === false && !!(brush._rawNormalized && brush._rawNormalized.taperOn);
+    const keepTaperParams = !taperTurnedOff && !!(brush.taperOn || brush.source === 'procreate');
     // 第345轮真机实测（楠.bru）：画世界 f13 是线性可叠加不透明度，而 Procreate 默认浅釉
     // (renderingMaxTransfer=true) 服从 α = maxOpacity^3.5 且整笔钳制，导致 op ≤ 0.15 时四舍五入为 0/255 完全不出墨。
     // 对 BRU 源且 0 < opacity < 1 的笔刷，改用强烈混合·非钳制（renderingMaxTransfer=false, renderingRecursiveMixing=true，
@@ -1607,15 +1606,15 @@
       dynamicsSmudgeAccumulation: brush.procreateSmudgeAccumulation === undefined ? (brush.smudgeAmount === undefined ? 0.5 : brush.smudgeAmount) : brush.procreateSmudgeAccumulation,
       dynamicsMix: brush.dynamicsMix !== undefined ? Math.max(0, Math.min(1, Number(brush.dynamicsMix) || 0)) : (brush.smudgeOn && brush.source !== 'procreate' ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : D.dynamicsMix),
       dynamicsWetAccumulation: brush.wetEdgesAccumulation !== undefined ? Math.max(0, Math.min(1, Number(brush.wetEdgesAccumulation) || 0)) : (brush.smudgeOn && brush.source !== 'procreate' ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : D.dynamicsWetAccumulation),
-      dynamicsJitterHue: brush.colorPerTip === false ? 0 : Math.max(0, Math.min(1, brush.colorJitterHue || 0)),
-      dynamicsJitterSaturation: brush.colorPerTip === false ? 0 : Math.max(0, Math.min(1, brush.colorJitterSat || 0)),
-      dynamicsJitterLightness: brush.colorPerTip === false ? 0 : Math.max(0, Math.min(1, brush.colorJitterVal || 0)),
-      dynamicsJitterStrokeHue: brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterHue || 0)) : D.dynamicsJitterStrokeHue,
-      dynamicsJitterStrokeSaturation: brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterSat || 0)) : D.dynamicsJitterStrokeSaturation,
-      dynamicsJitterStrokeLightness: brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterVal || 0)) : D.dynamicsJitterStrokeLightness,
-      jitterSecondary: brush.colorPerTip === false ? D.jitterSecondary : fgBgDynValue,
+      dynamicsJitterHue: (colorDynOff || brush.colorPerTip === false) ? 0 : Math.max(0, Math.min(1, brush.colorJitterHue || 0)),
+      dynamicsJitterSaturation: (colorDynOff || brush.colorPerTip === false) ? 0 : Math.max(0, Math.min(1, brush.colorJitterSat || 0)),
+      dynamicsJitterLightness: (colorDynOff || brush.colorPerTip === false) ? 0 : Math.max(0, Math.min(1, brush.colorJitterVal || 0)),
+      dynamicsJitterStrokeHue: colorDynOff ? 0 : (brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterHue || 0)) : D.dynamicsJitterStrokeHue),
+      dynamicsJitterStrokeSaturation: colorDynOff ? 0 : (brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterSat || 0)) : D.dynamicsJitterStrokeSaturation),
+      dynamicsJitterStrokeLightness: colorDynOff ? 0 : (brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterVal || 0)) : D.dynamicsJitterStrokeLightness),
+      jitterSecondary: colorDynOff ? 0 : (brush.colorPerTip === false ? D.jitterSecondary : fgBgDynValue),
       // Procreate 5.4.15 stores this stroke slider on a power-2.2 scale.
-      jitterStrokeSecondary: brush.colorPerTip === false ? Math.pow(fgBgDynValue, 2.2) : D.jitterStrokeSecondary,
+      jitterStrokeSecondary: colorDynOff ? 0 : (brush.colorPerTip === false ? Math.pow(fgBgDynValue, 2.2) : D.jitterStrokeSecondary),
       blendMode: (typeof brush.blendMode === 'number' && isFinite(brush.blendMode) && brush.blendMode >= 0 && brush.blendMode <= 30) ? Math.round(brush.blendMode) : 0,
       dualBlendMode: (function () {
         if (typeof brush.dualBlendMode === 'number' && isFinite(brush.dualBlendMode) && brush.dualBlendMode >= 0 && brush.dualBlendMode <= 30) return Math.round(brush.dualBlendMode);
@@ -1963,7 +1962,7 @@
       grainDepthMinimum:['grainDepthMinimum'],grainDepthJitter:['grainDepthJitter'],
       textureBrightness:['textureBrightness'],textureContrast:['textureContrast'],textureRotation:['textureRotation'],
       textureInverted:['textureInverted'],grainBlendMode:['grainBlendMode'],dualBlendMode:['dualBlendMode'],
-      taperOn:['taperSize','taperOpacity','taperStartLength','taperEndLength'],taperSize:['taperSize'],taperOpacity:['taperOpacity'],
+      taperOn:['taperSize','taperOpacity','taperStartLength','taperEndLength','pencilTaperSize','pencilTaperOpacity','pencilTaperStartLength','pencilTaperEndLength'],taperSize:['taperSize'],taperOpacity:['taperOpacity'],
       taperStartLength:['taperStartLength'],taperEndLength:['taperEndLength'],
       wetEdgesOn:['wetEdgesAmount'],wetEdgesAmount:['wetEdgesAmount'],smudgeOn:['smudgeSize','smudgeOpacity'],
       smudgeAmount:['smudgeSize','smudgeOpacity'],smudgeSize:['smudgeSize'],smudgeOpacity:['smudgeOpacity'],
@@ -1976,6 +1975,19 @@
     if ('brushConvBruHollowColor' in params) mapping.hollowColor = ['brushConvBruHollowColor'];
     Object.keys(nativeFields).forEach(key=>{mapping[key]=[nativeFields[key]];});
     Object.keys(mapping).forEach(function(key){if(brush[key]!==before[key])mapping[key].forEach(k=>{changes[k]=params[k];});});
+    if (brush.smoothingStrength !== before.smoothingStrength) {
+      changes.plotMovingAverageStabilization = 0;
+      changes.plotFFTSmoothingAmount = 0;
+    }
+    if (brush.colorDynamicsOn !== before.colorDynamicsOn && brush.colorDynamicsOn === false) {
+      [
+        'dynamicsJitterHue', 'dynamicsJitterSaturation', 'dynamicsJitterLightness', 'dynamicsJitterDarkness',
+        'dynamicsJitterStrokeHue', 'dynamicsJitterStrokeSaturation', 'dynamicsJitterStrokeLightness', 'dynamicsJitterStrokeDarkness',
+        'dynamicsPressureHue', 'dynamicsPressureSaturation', 'dynamicsPressureLightness', 'dynamicsPressureDarkness',
+        'dynamicsPressureSecondaryColor', 'dynamicsTiltSecondaryColor', 'dynamicsRollSecondaryColor',
+        'jitterSecondary', 'jitterStrokeSecondary'
+      ].forEach(k => { changes[k] = 0; });
+    }
     if(changes.shapeAngle!==undefined)changes.shapeAngle-=orientationDegrees(plist.unarchive(brush._rawArchive))*Math.PI/180;
     // Native slider and bounds are coupled. Never patch normalized slider units
     // with pixels / 400 while leaving bounds from the source archive behind.

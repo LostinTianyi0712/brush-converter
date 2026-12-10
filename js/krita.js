@@ -592,9 +592,10 @@
   /* 从源 XML 出发做最小改写。只动这些：名字 / auto_brush 的几何 / 压力与不透明度等标量。
      资源型笔形（png_brush / gbr_brush，靠 filename 引用外部资源）不重算几何——
      `.kpp` 单文件里没有地方放那份资源，改了 scale/diameter 反而和资源对不上。 */
-  function rawPresetXml(brush) {
+  function rawPresetXml(brush, opts) {
     const raw = String(brush._rawXml || '');
     if (!/<Preset\b/.test(raw)) return null;
+    const skipDiameter = !!(opts && opts.skipDiameter);
     let xml = raw;
     if (brush.name) {
       xml = xml.replace(/(<Preset\b[^>]*?)(\bname=")([^"]*)(")/, function (m, head, a, _old, c) {
@@ -616,12 +617,24 @@
         let inner = defParam;
         inner = inner.replace(/<(?:Brush|MaskGenerator)\b[^>]*>/g, function (tag) {
           let t = tag;
-          if (/<MaskGenerator\b/.test(t)) t = patchAttrNum(t, 'diameter', diameter);
+          if (!skipDiameter && /<MaskGenerator\b/.test(t)) t = patchAttrNum(t, 'diameter', diameter);
           t = patchAttrNum(t, 'hfade', hardness);
           t = patchAttrNum(t, 'vfade', brush.maskVFade === undefined ? hardness : brush.maskVFade);
           t = patchAttrNum(t, 'ratio', ratio);
           t = patchAttrNum(t, 'angle', angleRad);
           t = patchAttrNum(t, 'spacing', spacing);
+          return t;
+        });
+        if (inner !== defParam) {
+          xml = xml.replace(defParam, function () { return inner; });
+        }
+      } else if (brush.spacingPct !== undefined || isFinite(brush.angle)) {
+        const angleRad = (isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180;
+        const spacing = Math.max(0.001, Math.min(5, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
+        const inner = defParam.replace(/<Brush\b[^>]*>/g, function (tag) {
+          let t = tag;
+          if (brush.spacingPct !== undefined) t = patchAttrNum(t, 'spacing', spacing);
+          if (isFinite(brush.angle)) t = patchAttrNum(t, 'angle', angleRad);
           return t;
         });
         if (inner !== defParam) {
@@ -1162,11 +1175,11 @@
           files.push({ name: 'brushes/' + tipName, data: tipBytes });
           manifest.push({ path: 'brushes/' + tipName, type: 'brushes', md5: util.md5(tipBytes) });
         }
-        let xml = brush._rawXml;
+        const scaleOverride=Number.isFinite(opts.sizeScale) && opts.sizeScale>0 && opts.sizeScale!==1;
+        let xml = rawPresetXml(brush, { skipDiameter: scaleOverride }) || brush._rawXml;
         if (brush.eraser !== undefined) xml = setParam(xml, 'EraserMode', brush.eraser ? 'true' : 'false');
         if (opts.noTextureBake === true) xml = setParam(xml, 'Texture/Pattern/Enabled', 'false');
         // Apply only explicit export overrides; retain other native XML fields.
-        const scaleOverride=Number.isFinite(opts.sizeScale) && opts.sizeScale>0 && opts.sizeScale!==1;
         /* 第201轮（第189轮审查 P2-#12）：原生 XML 透传乘倍数后也守 5000px 上限（与 convert.js GUARD_RULES 一致）。
            以前 sizeScale=1000 直接把 575px 写成 575000px，绕过崩溃防护也不提示。超了按比例钳到 5000 并给警告。 */
         // convert.js 的 withSizeAndSpacing 已把 sizePx 乘过倍数并钳到 5000，并记下实际生效的倍数 _sizeScaleApplied；
