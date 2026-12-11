@@ -920,6 +920,27 @@
     };
   };
 
+  m.curveToInfluencePct = function (pts) {
+    if (!Array.isArray(pts) || pts.length < 2) return undefined;
+    const clean = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      const x = Array.isArray(p) ? Number(p[0]) : Number(p && p.x);
+      const y = Array.isArray(p) ? Number(p[1]) : Number(p && p.y);
+      if (!isFinite(x) || !isFinite(y)) return undefined;
+      clean.push([Math.max(0, Math.min(1, x)), Math.max(0, Math.min(1, y))]);
+    }
+    clean.sort(function (a, b) { return a[0] - b[0]; });
+    let area = 0;
+    if (clean[0][0] > 0) area += clean[0][0] * clean[0][1];
+    for (let i = 1; i < clean.length; i++) {
+      area += (clean[i][0] - clean[i - 1][0]) * (clean[i][1] + clean[i - 1][1]) * 0.5;
+    }
+    if (clean[clean.length - 1][0] < 1) area += (1 - clean[clean.length - 1][0]) * clean[clean.length - 1][1];
+    if (area >= 0.47) return undefined;
+    return Math.max(-100, Math.min(100, Math.round(100 - (0.5 - area) * 400)));
+  };
+
   if (typeof module !== 'undefined' && module.exports && typeof process !== 'undefined') module.exports = m;
   else root.BC = Object.assign(root.BC || {}, { modelHsjpro: m });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

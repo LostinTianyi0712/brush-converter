@@ -191,6 +191,13 @@
     for (let i = 0; i < DUAL_BLEND_BRU_NAMES.length; i++) map[DUAL_BLEND_BRU_NAMES[i].toLowerCase()] = i;
     return Object.freeze(map);
   })();
+  const DUAL_BLEND_BRU_APPROX = Object.freeze({
+    screen: 5,
+    lineardodge: 6,
+    exclusion: 9,
+    hardlight: 7,
+    softlight: 7
+  });
   const DUAL_BLEND_ALIASES = Object.freeze({
     nrml: 'normal', normal: 'normal',
     mltp: 'multiply', multiply: 'multiply',
@@ -277,7 +284,9 @@
       if (typeof value === 'number') value = DUAL_BLEND_PROCREATE_NAMES[value];
       const key = canonicalDualBlendName(value);
       const index = DUAL_BLEND_BRU_INDEX[key];
-      return index !== undefined ? index : (typeof fallback === 'number' ? fallback : 0);
+      if (index !== undefined) return index;
+      const approx = DUAL_BLEND_BRU_APPROX[key];
+      return approx !== undefined ? approx : (typeof fallback === 'number' ? fallback : 0);
     },
     toProcreateCode: function (value) {
       const k = normalizeDualKey(value);

@@ -92,7 +92,7 @@
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
     28, 29, 31, 32, 33, 35, 36, 37, 41, 42, 43, 44, 47, 49, 50, 51, 56, 57, 58, 59, 60, 61, 62, 63, 64,
     65, 67, 74, 77, 78, 79, 80, 81, 82, 83, 84, 87, 90, 92, 93, 94, 95, 96, 97, 99, 100, 101, 103,
-    104, 109, 115, 117, 119, 120, 121, 122, 123, 125, 129, 134, 135, 136, 138, 139, 158
+    104, 105, 106, 107, 108, 109, 115, 117, 119, 120, 121, 122, 123, 125, 129, 134, 135, 136, 138, 139, 158
   ]);
 
   // The engine distinguishes missing fields from explicit defaults on
@@ -347,6 +347,10 @@
       /* 【第232轮·field-matrix】源里 f103 关着但单写了 f104：原样写回强度，不写开关。 */
       parts.push(u8arr(fF32(104, Math.max(0, Math.min(1, 1 - smudgeAmt)))));
     }
+    if (Number.isFinite(b.bruMixLen)) parts.push(u8arr(fF32(105, Math.max(-1, Math.min(1, b.bruMixLen)))));
+    if (Number.isFinite(b.bruMixWater)) parts.push(u8arr(fF32(106, Math.max(0, Math.min(1, b.bruMixWater)))));
+    if (Number.isFinite(b.bruMixLight)) parts.push(u8arr(fF32(107, Math.max(-1, Math.min(1, b.bruMixLight)))));
+    if (Number.isFinite(b.bruMixTaper)) parts.push(u8arr(fF32(108, Math.max(0, Math.min(1, b.bruMixTaper)))));
     /* 【第216轮】辅助颜色（= 双色 / 副色，Procreate 的 Secondary Color）。
        真机单变量标定（_probe/dualcolor216，同一支笔刷三次导出）：
          · 颜色动态 关 + 辅助颜色 0%  → 无 f61、无 f109
@@ -1106,6 +1110,10 @@
            f104 的源值（eye 0.01）在重建时被写成 1。 */
         smudgeAmount: (o[104] !== undefined || mixOn) ? Math.max(0, Math.min(1, 1 - mixStrengthRaw)) : 0,
         _bruSmudgeAmountField: o[104] !== undefined,
+        bruMixLen: o[105] !== undefined ? num(o[105], 0) : undefined,
+        bruMixWater: o[106] !== undefined ? num(o[106], 0) : undefined,
+        bruMixLight: o[107] !== undefined ? num(o[107], 0.5) : undefined,
+        bruMixTaper: o[108] !== undefined ? num(o[108], 0) : undefined,
         _bruScatterCountField: o[59] !== undefined,
         /* 【第232轮】f109 原值（辅助颜色，colorDynamicsOn 关着时 writer 也要能原样写回）。 */
         _bruF109: o[109] === undefined ? undefined : Math.max(0, Math.min(1, num(o[109], 0))),

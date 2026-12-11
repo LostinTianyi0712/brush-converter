@@ -2954,8 +2954,20 @@
          导致带 f114 压力副色的 Procreate 双色笔（#05/#06/#15/#16/#19/#20/#23/#33/#34）两端长出多余黑色尖端/黑团；
          原生 Procreate 无锥度(!taperOn)时显式置 false（写 f134=1 关闭淡入淡出），不损真压感通道 f114。 */
       bruFadeInOut: hsjModel.defaultFadeInOut(brush),
-      bruPressureSizeInfluence: brush.bruPressureSizeInfluence,
-      bruPressureFlowInfluence: brush.bruPressureFlowInfluence,
+      bruPressureSizeInfluence: brush.bruPressureSizeInfluence !== undefined
+        ? brush.bruPressureSizeInfluence
+        : ((brush.source !== 'bru' && !brush._bruExtra && opts.pressure !== false && hsjModel && hsjModel.curveToInfluencePct)
+          ? hsjModel.curveToInfluencePct(
+            (brush.procreatePressureCurves && brush.procreatePressureCurves.dynamicsPressureSizeCurve) ||
+            (brush.kritaCurves && brush.kritaCurves.Size))
+          : undefined),
+      bruPressureFlowInfluence: brush.bruPressureFlowInfluence !== undefined
+        ? brush.bruPressureFlowInfluence
+        : ((brush.source !== 'bru' && !brush._bruExtra && opts.pressure !== false && hsjModel && hsjModel.curveToInfluencePct)
+          ? hsjModel.curveToInfluencePct(
+            (brush.procreatePressureCurves && brush.procreatePressureCurves.dynamicsPressureOpacityCurve) ||
+            (brush.kritaCurves && brush.kritaCurves.Flow))
+          : undefined),
       /* 【第399轮（作者：Lead）】接上第388轮烘焙流量守恒补偿：把烘焙后 alpha 保留率交给模型层，
          它据此在稀疏点距区间上调 flowPct，抵消 grainBake 的乘性压淡。
          hasTexLayer=true 表示纹理走了独立层、没烘进笔尖，不该补偿。 */
@@ -3094,6 +3106,16 @@
       // 仅 Procreate 重度混色(dynamicsMix>=0.5)才自动开混色模式，轻湿混(<0.5)保持普通绘图笔正常出墨。
       smudgeOn: brush.smudgeOn || (brush.source === 'procreate' && brush.dynamicsMix >= 0.5) || (brush.smudgeOn !== undefined ? brush.smudgeOn : undefined),
       smudgeAmount: (brush.smudgeAmount > 0 || brush.source !== 'procreate') ? brush.smudgeAmount : (brush.dynamicsMix >= 0.5 ? brush.dynamicsMix : brush.smudgeAmount),
+      bruMixLen: brush.bruMixLen !== undefined ? brush.bruMixLen : (brush.source !== 'bru' && (brush.smudgeOn || (brush.source === 'procreate' && brush.dynamicsMix >= 0.5))
+        ? (brush.dynamicsLoad > 0 ? Math.max(0.1, Math.min(1, brush.dynamicsLoad)) : (brush.wetEdgesAccumulation > 0 ? Math.max(0.1, Math.min(1, brush.wetEdgesAccumulation)) : 0.6))
+        : undefined),
+      bruMixWater: brush.bruMixWater !== undefined ? brush.bruMixWater : (brush.source !== 'bru' && (brush.smudgeOn || (brush.source === 'procreate' && brush.dynamicsMix >= 0.5))
+        ? (brush.dynamicsMixSoftening > 0 ? Math.max(0, Math.min(1, brush.dynamicsMixSoftening)) : 0)
+        : undefined),
+      bruMixLight: brush.bruMixLight !== undefined ? brush.bruMixLight : (brush.source !== 'bru' && (brush.smudgeOn || (brush.source === 'procreate' && brush.dynamicsMix >= 0.5)) ? 0.5 : undefined),
+      bruMixTaper: brush.bruMixTaper !== undefined ? brush.bruMixTaper : (brush.source !== 'bru' && (brush.smudgeOn || (brush.source === 'procreate' && brush.dynamicsMix >= 0.5))
+        ? (brush.taperOn || brush.pressureSize ? 0.5 : 0)
+        : undefined),
       colorDynamicsOn: brush.colorDynamicsOn === false ? false : ((color ? color.enabled : brush.colorDynamicsOn) || dualColorAmount > 0.001),
       colorPerTip: brush.colorPerTip,
       colorJitterHue: color ? color.hue : brush.colorJitterHue,
@@ -3192,7 +3214,7 @@
         colorJitterHue:[61,62],colorJitterSat:[61,63],colorJitterVal:[61,64],colorJitterFgBg:[61,109],
         wetEdgesAmount:[101],wetEdgesDepth:[129],borderOn:[92],borderBlend:[95],borderBrightness:[93],borderStrength:[94],renderCount:[97],
         bruUuid:[120],bruDualRefUuid:[119,120,121,122],dualSubName:[121],bruDualEnabled:[119],dualBlendMode:[122],bruDualBlendMode:[122],
-        smudgeOn:[103,104],smudgeAmount:[104],smoothingStrength:[80],hollowPct:[44],antialiasLevel:[96],
+        smudgeOn:[103,104,105,106,107,108],smudgeAmount:[104],bruMixLen:[105],bruMixWater:[106],bruMixLight:[107],bruMixTaper:[108],smoothingStrength:[80],hollowPct:[44],antialiasLevel:[96],
         bruFlowSmooth:[67],bruFingerPressurePct:[117],bruFadeInOut:[134],
         bruPressureSizeInfluence:[138],bruPressureFlowInfluence:[139]};
       Object.keys(mapping).forEach(k=>{if(meta[k]!==old[k])mapping[k].forEach(f=>fields.add(f));});

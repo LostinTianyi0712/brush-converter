@@ -2847,7 +2847,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.170';
+const APP_VERSION = '2.8.171';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
@@ -2989,6 +2989,8 @@ const UPDATE_ENABLED = false;
       wetEdgesDepth: ['WetEdgesDepth', '湿边深度', 0, 100, 50, '%', 100, 'wetEdgesOn'],
       smudgeOn: ['Smudge', '启用混色 / 涂抹'],
       smudgeAmount: ['SmudgeAmount', '混色强度', 0, 100, 30, '%', 100, 'smudgeOn'],
+      bruMixLen: ['MixLen', '混色载墨长度', 0, 100, 60, '%', 100, 'smudgeOn'],
+      bruMixWater: ['MixWater', '混色稀释度', 0, 100, 0, '%', 100, 'smudgeOn'],
       burntEdgesAmount: ['BurntEdges', '烧边强度', 0, 100, 0, '%', 100],
       hollowPct: ['Hollow', '中空程度', 0, 100, 0, '%'],
       borderOn: ['Border', '启用混边'],
@@ -3018,7 +3020,7 @@ const UPDATE_ENABLED = false;
         ['随机与散布', 'sizeJitterPct spacingJitterPct opacityJitterPct flowJitterPct angleJitterDeg roundnessJitterPct scatterPct scatterBothAxes scatterCount countJitterPct'],
         ['倾斜与速度', 'tiltSizeDyn tiltOpacityDyn tiltAngleDyn tiltRoundnessDyn speedSizeDyn speedOpacityDyn'],
         ['锥度与平滑', 'taperOn taperStartLength taperEndLength taperSize taperOpacity smoothingStrength falloffPct antialiasLevel'],
-        ['湿边、混色与边缘', 'wetEdgesOn wetEdgesAmount wetEdgesDepth smudgeOn smudgeAmount burntEdgesAmount hollowPct borderOn borderBrightness borderStrength'],
+        ['湿边、混色与边缘', 'wetEdgesOn wetEdgesAmount wetEdgesDepth smudgeOn smudgeAmount bruMixLen bruMixWater burntEdgesAmount hollowPct borderOn borderBrightness borderStrength'],
         ['颜色动态与工具', 'colorDynamicsOn colorPerTip colorJitterHue colorJitterSat colorJitterVal colorJitterFgBg eraser']
       ] },
       abr: { ext: 'abr', groups: photoshopGroups },

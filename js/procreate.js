@@ -806,6 +806,10 @@
       if (ex.smudgeAmountField === true) brush._bruSmudgeAmountField = true;
       if (ex.wetDepthField === true) brush._bruWetDepthField = true;
       if (Number.isFinite(ex.smudgeAmount)) brush.smudgeAmount = ex.smudgeAmount;
+      if (Number.isFinite(ex.mixLen)) brush.bruMixLen = ex.mixLen;
+      if (Number.isFinite(ex.mixWater)) brush.bruMixWater = ex.mixWater;
+      if (Number.isFinite(ex.mixLight)) brush.bruMixLight = ex.mixLight;
+      if (Number.isFinite(ex.mixTaper)) brush.bruMixTaper = ex.mixTaper;
       if (Number.isFinite(ex.f109)) brush._bruF109 = ex.f109;
       if (typeof ex.f87Raw === 'string' && ex.f87Raw) brush._bruF87Raw = b64ToBytes(ex.f87Raw);
       if (ex.f31Field === true) brush._bruF31Field = true;
@@ -1605,6 +1609,8 @@
       smudgeOpacity: brush.smudgeOpacity === undefined ? (brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : 0) : brush.smudgeOpacity,
       dynamicsSmudgeAccumulation: brush.procreateSmudgeAccumulation === undefined ? (brush.smudgeAmount === undefined ? 0.5 : brush.smudgeAmount) : brush.procreateSmudgeAccumulation,
       dynamicsMix: brush.dynamicsMix !== undefined ? Math.max(0, Math.min(1, Number(brush.dynamicsMix) || 0)) : (brush.smudgeOn && brush.source !== 'procreate' ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : D.dynamicsMix),
+      dynamicsLoad: brush.dynamicsLoad !== undefined ? Math.max(0, Math.min(1, Number(brush.dynamicsLoad) || 0)) : (brush.source === 'bru' && Number.isFinite(brush.bruMixLen) ? Math.max(0, Math.min(1, brush.bruMixLen)) : D.dynamicsLoad),
+      dynamicsMixSoftening: brush.dynamicsMixSoftening !== undefined ? Math.max(0, Math.min(1, Number(brush.dynamicsMixSoftening) || 0)) : (brush.source === 'bru' && Number.isFinite(brush.bruMixWater) ? Math.max(0, Math.min(1, brush.bruMixWater)) : D.dynamicsMixSoftening),
       dynamicsWetAccumulation: brush.wetEdgesAccumulation !== undefined ? Math.max(0, Math.min(1, Number(brush.wetEdgesAccumulation) || 0)) : (brush.smudgeOn && brush.source !== 'procreate' ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : D.dynamicsWetAccumulation),
       dynamicsJitterHue: (colorDynOff || brush.colorPerTip === false) ? 0 : Math.max(0, Math.min(1, brush.colorJitterHue || 0)),
       dynamicsJitterSaturation: (colorDynOff || brush.colorPerTip === false) ? 0 : Math.max(0, Math.min(1, brush.colorJitterSat || 0)),
@@ -1785,6 +1791,10 @@
         wetDepthField: !!brush._bruWetDepthField,
         taperOpacity: brush.taperOpacity,
         smudgeAmount: brush.smudgeAmount,
+        mixLen: brush.bruMixLen,
+        mixWater: brush.bruMixWater,
+        mixLight: brush.bruMixLight,
+        mixTaper: brush.bruMixTaper,
         f109: brush._bruF109,
         f87Raw: brush._bruF87Raw ? bytesToB64(brush._bruF87Raw) : undefined,
         f31Field: !!brush._bruF31Field,
