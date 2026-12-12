@@ -242,8 +242,27 @@
     return null;
   };
 
+  // Native hard-mix Grain is an ink pattern, rather than a paper wash. The
+  // 2026-12-11 iPad reference has clear holes at depth=1; the wash depth cap
+  // adds a uniform gray floor. Round 509 native strokes require coverage
+  // multiplication: BRU's same-named Hard Mix saturates the core instead.
+  // Explicit target settings and BRU round trips already use BRU conventions.
+  m.isProcreateHardMixGrain = function (brush) {
+    return !!(brush && brush.source === 'procreate' && brush.hasTexture &&
+      !brush._bruExtra && !brush._bruTexParams && !brush._nativeTexFromBru &&
+      brush.bruTextureBlendMode === undefined && Number(brush.grainBlendMode) === 7);
+  };
+
   m.computeGrainUiDepth = function (brush, match) {
     let uiDepth = Math.max(0, Math.min(1, brush.textureDepth === undefined ? 1 : Number(brush.textureDepth) || 0));
+    // 主笔移动纹理已烘焙，副笔纸纹又衰减一次。只限制同为模式 8 的深纹双笔。
+    // 第519轮辉石岩，保留纸纹方向，画世界深度 55% → 25%。
+    const sub = match && match.fromSubGrain && brush.dualSubBrush;
+    if (sub && brush.source === 'procreate' && !brush._bruExtra && !brush._nativeDualFromBru &&
+        Number(brush.procreateDualBlendMode) === 0 && Number(brush.grainBlendMode) === 8 &&
+        Number(sub.grainBlendMode) === 8 && uiDepth >= 0.9 && Number(sub.textureDepth) >= 0.9 &&
+        !(match.uiDepthOverride > 0)) return Math.min(0.25, Number(sub.textureDepth) * 0.25);
+    if (match && match.grainLayer && !match.fromSubGrain && m.isProcreateHardMixGrain(brush)) return uiDepth;
     if (match && match.grainLayer) {
       if (match.uiDepthOverride > 0) {
         uiDepth = match.uiDepthOverride;
@@ -526,7 +545,9 @@
       apply: function (b, baseOp) {
         const hollowSub = b.dualSubBrush || b.bruDualSubBrush;
         const subOp = hollowSub && hollowSub.opacity !== undefined ? Number(hollowSub.opacity) : 1;
-        return baseOp > 0.6 ? Math.max(0.25, Math.round(baseOp * Math.max(0.35, 1 - subOp * 0.75) * 1000) / 1000) : baseOp;
+        /* 【第512轮真机标定】MuMu 3000px 实绘：原 0.75 系数使 op=0.467→灰 216.9（iPad 165.0，Δ+51.9 过淡），
+           op=1.0→灰 62.6（Δ-102.4 过黑）；按两点实绘线性标定为 0.50（op≈0.645）。 */
+        return baseOp > 0.6 ? Math.max(0.25, Math.round(baseOp * Math.max(0.35, 1 - subOp * 0.50) * 1000) / 1000) : baseOp;
       }
     },
     {
@@ -655,6 +676,53 @@
           !(Number.isFinite(c.subSecPressure) && c.subSecPressure > 0.001);
       },
       apply: function (c, out) { out.inheritedSecPressure = Math.min(1, c.mainSecPressure); }
+    },
+    {
+      id: 'dense-hard-mix-pair',
+      scope: '移动实色混合主笔与移动副笔叠加，极密点距且主笔低流量',
+      counterexample: '固定网点、无压感不透明度、关闭流量和原生画世界往返不参与',
+      why: '第519轮流光纱实绘，保留颗粒极性，有限补偿主笔流量',
+      when: function (c) {
+        return c.isNativeProDual && m.isProcreateHardMixGrain(c.brush) &&
+          Number(c.brush.procreateDualBlendMode) === 0 && Number(c.p.textureApplication) === 0 &&
+          c.sub.hasTexture && Number(c.sp.textureApplication) === 0 && c.p.renderingModulatedTransfer &&
+          Number(c.p.dynamicsPressureOpacity) > 0 && c.mainSpacing > 0 && c.mainSpacing <= 0.5 &&
+          c.priFlowBase > 0 && c.priFlowBase < 0.4;
+      },
+      apply: function (c, out) {
+        out.priFlow = Math.min(0.4, c.priFlowBase * 2);
+        // 双层都带压力副色时，满触控下画世界几乎用副色填满笔芯。
+        if (c.mainSecPressure > 0 && c.subSecPressure > 0 && !c.brush.textureInverted &&
+            Number(c.sub.grainBlendMode) === 1) out.priSecondaryLimit = 0.32;
+      }
+    },
+    {
+      id: 'inverted-dense-color-pair',
+      scope: '零点距反相深纹主笔，正片叠底散布副笔，双层满压力副色',
+      counterexample: '单笔、非反相、未提供点距或已有画世界参数时保留原值',
+      why: '第522轮同色触控实绘，保留原颗粒方向，限制笔芯副色占比',
+      when: function (c) {
+        return c.isNativeProDual && !c.brush._bruExtra && c.brush.procreateDualBlendMode === 0 &&
+          c.brush.spacingPct === 0 && c.brush.hasTexture && c.brush.textureInverted &&
+          c.brush.grainBlendMode === 10 && c.brush.textureDepth >= 0.99 &&
+          c.sub.hasTexture && c.sub.grainBlendMode === 1 && c.sub.scatterOn && c.sub.scatterCount > 1 &&
+          c.mainSecPressure === 1 && c.subSecPressure === 1;
+      },
+      apply: function (c, out) { out.priSecondaryLimit = 0.68; }
+    },
+    {
+      id: 'dense-secondary-color-glaze',
+      scope: '低载荷、极密移动颗粒、满压力副色的浅釉组合笔',
+      counterexample: '保留显式低不透明度、压力不透明度和独立纸纹的原设置',
+      why: '主副笔密集叠印使浅釉偏黑，限制主笔不透明度。第519轮序章横线灰阶 135 → 166，原生 169。',
+      when: function (c) {
+        return c.isNativeProDual && !c.brush._bruExtra && Number(c.brush.procreateDualBlendMode) === 28 &&
+          c.p.renderingModulatedTransfer && !c.p.renderingMaxTransfer && c.mainLoad > 0 && c.mainLoad <= 0.15 &&
+          c.mainSpacing > 0 && c.mainSpacing <= 0.5 && c.mainSecPressure === 1 &&
+          Number(c.p.dynamicsPressureOpacity) === 0 && c.priOpacityBase === 1 && c.priFlowBase === 1 &&
+          c.brush.hasTexture && c.sub.hasTexture && Number(c.p.textureApplication) === 0 && Number(c.sp.textureApplication) === 0;
+      },
+      apply: function (c, out) { out.priOpacity = 0.85; }
     },
     {
       id: 'low-load-glaze-pair',
@@ -898,7 +966,7 @@
     10: Object.freeze({ blend: 5, name: 'COLOR_BURN', scope: 'Procreate colorBurn 焦边（>=40%）-> 画世界 f95=5 颜色加深混边', counterexample: '无纹理单笔走双笔黑框套壳；overlay/colorDodge 及大覆盖干画笔不适用' })
   });
 
-  m.resolveBurntEdgeBorder = function (brush, opts) {
+  m.resolveBurntEdgeBorder = function (brush, opts, textureMatch) {
     if (!brush || brush.source !== 'procreate' || brush._bruExtra) return null;
     if (opts && (opts.fidelity === false || opts.burntOutline === 'off')) return null;
     if (brush.borderOn !== undefined || brush.borderBlend !== undefined ||
@@ -912,8 +980,15 @@
         (brush.burntEdgesBlendModeExtended !== undefined ? brush.burntEdgesBlendModeExtended : brush.burntEdgesBlendMode));
     const entry = m.BURNT_EDGE_BORDER_MAP[Number(rawMode)];
     if (!entry) return null;
+    // R511: on dense wet strokes with an independent multiply grain, the
+    // native burn modes also darken the interior of the stroke. Preserve the
+    // watercolor coverage and leave the equivalent border settings editable.
+    const spacing = Number(brush.spacingPct);
+    const denseWetPaper = textureMatch && textureMatch.grainLayer && !textureMatch.fromSubGrain &&
+      Number(brush.grainBlendMode) === 1 && Number(brush.textureDepth) >= 0.99 &&
+      Number(p.wetEdgesAmount) > 0 && spacing > 0 && spacing <= 1.5;
     return {
-      on: true,
+      on: !denseWetPaper,
       blend: entry.blend,
       brightness: Math.round(Math.max(20, Math.min(100, burnt * 100))),
       strength: 100

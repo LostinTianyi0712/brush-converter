@@ -854,6 +854,14 @@
 
   /* Block-driven multi-brush reader. Fallbacks keep older/odd containers readable. */
   function parseBru(bytes) {
+    const steps = parseBruSteps(bytes);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  // 只报告物理记录。末尾解析双笔关系时的临时副笔不进入预览。
+  function* parseBruSteps(bytes) {
     if (!isBru(bytes)) throw new Error('不是画世界Pro .bru 文件');
     const version = util.u32(bytes, 6);
     const totalSize = util.u32(bytes, 10);
@@ -1259,6 +1267,7 @@
       pushBrush(BODY_START, BODY_START + firstMetaLen, BODY_START + firstMetaLen,
         Math.min(bytes.length, BODY_START + firstMetaLen + firstTipSize),
         undefined, Math.min(bytes.length, firstEnd || bytes.length), firstTexSize, firstSubHdr);
+      yield { brush: brushes[brushes.length - 1], index: brushes.length, count };
       if (firstEnd && firstEnd > pos && firstEnd <= bytes.length) pos = firstEnd;
     }
 
@@ -1286,6 +1295,7 @@
         // 副图尾部扫描上限传给 extraEnd，否则变体容器里的双笔内嵌副笔尖永远扫不到。
         const pngEnd = pngAt > 0 ? pngEndAt(pngAt, limit) : -1;
         pushBrush(metaStart, metaEnd, pngAt > 0 ? pngAt : -1, pngEnd, undefined, limit);
+        yield { brush: brushes[brushes.length - 1], index: brushes.length, count };
         pos = nextMeta > 0 ? nextMeta - 50 : bytes.length;
         continue;
       }
@@ -1304,6 +1314,7 @@
       };
       const pngStart = metaStart + metaLen;
       pushBrush(metaStart, pngStart, pngStart, Math.min(bytes.length, pngStart + img1Len), undefined, endOff, img2Len, subHdr);
+      yield { brush: brushes[brushes.length - 1], index: brushes.length, count };
       pos = endOff > pos ? endOff : Math.min(bytes.length, pngStart + img1Len + img2Len);
     }
     if (!brushes.length) throw new Error('.bru 中没有找到可用笔刷');
@@ -1345,7 +1356,7 @@
     return { version, totalSize, count: count || brushes.length, brushes, warnings };
   }
 
-  const api = { isBru, writeBrush, writePack, parseBru, buildMetadata, MAGIC, dualBlendValue, dualBlendUnmappedName };
+  const api = { isBru, writeBrush, writePack, parseBru, parseBruSteps, buildMetadata, MAGIC, dualBlendValue, dualBlendUnmappedName };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { bru: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

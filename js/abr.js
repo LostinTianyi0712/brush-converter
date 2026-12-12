@@ -129,6 +129,24 @@
     const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
     const version = util.u16(bytes, 0), subversion = util.u16(bytes, 2);
     if (!(version >= 1)) return parse(bytes);
+    if (version === 1 || version === 2) {
+      const steps = legacySteps(bytes, subversion, 4, version);
+      let deadline = 0;
+      let step = steps.next();
+      while (!step.done) {
+        const { brush, index } = step.value;
+        if (opts.onBrush) opts.onBrush(brush, index, subversion);
+        if (Date.now() >= deadline) {
+          onProgress(index / subversion, '解析笔刷 ' + index + '/' + subversion);
+          await new Promise(resolve => setTimeout(resolve, 0));
+          deadline = Date.now() + 12;
+        }
+        if (opts.shouldCancel && opts.shouldCancel()) throw new Error('已停止本次导入');
+        step = steps.next();
+      }
+      onProgress(1, '解析完成');
+      return { version, brushes: step.value, warnings: [] };
+    }
     let start = 4;
     if (util.ascii(bytes, 0, 4) === '8BPS') start = 4 + 26 + 4 + 4 + 4 + 4;
     const blocks = readBlocks(bytes, start);
@@ -147,6 +165,7 @@
     const entries = [];
     at = 0;
     let i = 0;
+    let deadline = 0;
     const sleep = function () { return new Promise(function (r) { setTimeout(r, 0); }); };
     while (at + 4 <= data.length) {
       const len = util.u32(data, at);
@@ -154,17 +173,21 @@
       entries.push(parseSampEntryBody(data.subarray(at + 4, at + 4 + len), documented));
       at = (at + 4 + len + 3) & ~3;
       i++;
-      if (i % 8 === 0 || i === total) {
+      const tip = entries[i - 1].tip;
+      if (tip && opts.onBrush) opts.onBrush({ tip, name: '采样 ' + i }, i, total);
+      if (Date.now() >= deadline || i === total) {
         onProgress(total ? i / total : 1, '解析采样 ' + i + '/' + total);
         await sleep();
+        deadline = Date.now() + 12;
       }
+      if (opts.shouldCancel && opts.shouldCancel()) throw new Error('已停止本次导入');
     }
     const result = parse(bytes, { sampEntries: entries });
     onProgress(1, '解析完成');
     return result;
   }
 
-  function legacyParse(bytes, count, startPos, legacyVersion) {
+  function* legacySteps(bytes, count, startPos, legacyVersion) {
     const r = new util.Reader(bytes, startPos);
     const brushes = [];
     for (let i = 0; i < count; i++) {
@@ -178,6 +201,7 @@
       }
       const entryLen = r.u32();
       const entryEnd = r.p + entryLen;
+      const previous = brushes.length;
       try {
         r.u32(); r.u16();
         let name = '';
@@ -226,6 +250,7 @@
         }
       } catch (e) { r.seek(entryEnd); }
       r.seek(entryEnd);
+      if (brushes.length > previous) yield { brush: brushes[previous], index: i + 1 };
     }
     return brushes;
   }
@@ -260,7 +285,10 @@
       version = util.u16(bytes, 0); subversion = util.u16(bytes, 2); start = 4;
     }
     if (version === 1 || version === 2) {
-      const brushes = legacyParse(bytes, subversion, start, version);
+      const steps = legacySteps(bytes, subversion, start, version);
+      let step = steps.next();
+      while (!step.done) step = steps.next();
+      const brushes = step.value;
       return { version, brushes, warnings };
     }
     const blocks = readBlocks(bytes, start);

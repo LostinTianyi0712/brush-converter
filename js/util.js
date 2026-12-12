@@ -98,15 +98,28 @@
   u.crc32 = function (bytes, start, end) {
     start = start || 0; end = end === undefined ? bytes.length : end;
     if (!crcTable) {
-      crcTable = new Int32Array(256);
+      // CRC-32 slicing-by-8。首表也用于不足八字节的尾部和非对齐范围。
+      crcTable = new Int32Array(8 * 256);
       for (let n = 0; n < 256; n++) {
         let c = n;
         for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
         crcTable[n] = c;
       }
+      for (let i = 256; i < crcTable.length; i++) {
+        const c = crcTable[i - 256];
+        crcTable[i] = (c >>> 8) ^ crcTable[c & 255];
+      }
     }
     let crc = -1;
-    for (let i = start; i < end; i++) crc = crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    let i = start;
+    const t = crcTable;
+    for (; i + 8 <= end; i += 8) {
+      const a = crc ^ bytes[i] ^ (bytes[i + 1] << 8) ^ (bytes[i + 2] << 16) ^ (bytes[i + 3] << 24);
+      crc = t[1792 + (a & 255)] ^ t[1536 + ((a >>> 8) & 255)] ^
+        t[1280 + ((a >>> 16) & 255)] ^ t[1024 + (a >>> 24)] ^
+        t[768 + bytes[i + 4]] ^ t[512 + bytes[i + 5]] ^ t[256 + bytes[i + 6]] ^ t[bytes[i + 7]];
+    }
+    for (; i < end; i++) crc = t[(crc ^ bytes[i]) & 255] ^ (crc >>> 8);
     return (crc ^ -1) >>> 0;
   };
 

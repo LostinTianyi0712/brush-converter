@@ -29,16 +29,23 @@ function loadCore() {
   throw lastErr || new Error('core scripts failed to load');
 }
 
-self.onmessage = function (ev) {
+self.onmessage = async function (ev) {
   var msg = ev.data || {};
   var id = msg.id;
   try {
     loadCore();
     var bytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
     var opts = Object.assign({}, msg.opts, {
-      onProgress: function (p) { self.postMessage({ id: id, progress: p }); }
+      onProgress: function (p) { self.postMessage({ id: id, progress: p }); },
+      onPreview: msg.preview ? function (brush, index, count) {
+        self.postMessage({ id: id, preview: brush, index: index, count: count },
+          brush.tip ? [brush.tip.data.buffer] : []);
+      } : undefined
     });
-    var parsed = BC.convert.parseFile(msg.name, bytes, opts);
+    // 未请求渐进预览的任务沿用一次性解析，避免在后台额外分片等待。
+    var parsed = msg.preview
+      ? await BC.convert.parseFileAsync(msg.name, bytes, opts)
+      : BC.convert.parseFile(msg.name, bytes, opts);
     /* 【第182轮】回传零拷贝：解析结果里带着每支笔刷的笔尖像素（Uint8Array），
        原来不带 transfer 列表 = 结构化克隆整份复制。53 支 2048² 的 brushset
        就是 848MB 的搬运，主线程解析完还要卡好几秒，界面上点两下就没响应。

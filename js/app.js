@@ -109,6 +109,8 @@
        一支 2048² 的笔尖就是 419 万次 + 16MB 像素；解析 53 支（黄土笔刷那种 brushset）
        等于 2.2 亿次循环、数百 MB 内存，主线程被占满，界面点两下就没响应。
        预览只需要 260×96 的画布，笔尖按 256 上限抽样即可，视觉上无差别。 */
+    const coverage = BC.procreate.bruCoverage(brush, tip);
+    const colorStamp = brush.source === 'gimp' && brush._rawGbrBpp === 4 && tip.rgba;
     const MAXP = (opts && opts.maxPreviewPx) || 256;
     const scale = Math.max(1, Math.ceil(Math.max(w, h) / MAXP));
     const dw = Math.max(1, Math.floor(w / scale)), dh = Math.max(1, Math.floor(h / scale));
@@ -121,8 +123,10 @@
       for (let x = 0; x < dw; x++) {
         const si = ((sy * w) + (x * scale)) * 4 + 3;
         const di = (y * dw + x) * 4;
-        img.data[di] = 30; img.data[di + 1] = 30; img.data[di + 2] = 30;
-        img.data[di + 3] = rgba[si];
+        img.data[di] = colorStamp ? rgba[si - 3] : 30;
+        img.data[di + 1] = colorStamp ? rgba[si - 2] : 30;
+        img.data[di + 2] = colorStamp ? rgba[si - 1] : 30;
+        img.data[di + 3] = coverage ? coverage(si - 3) : rgba[si];
       }
     }
     ctx.putImageData(img, 0, 0);
@@ -152,7 +156,7 @@
     layer.width = W; layer.height = H;
     const lctx = layer.getContext('2d');
     lctx.save();
-    lctx.globalAlpha = Math.max(0.15, Math.min(1, alpha));
+    lctx.globalAlpha = Math.max(0, Math.min(1, alpha));
     for (let x = 12; x < W - 12; x += step) {
       const t = (x - 12) / (W - 24);
       const y0 = H / 2 + Math.sin(t * Math.PI * 1.6) * 14;
@@ -293,9 +297,14 @@
       }
     } catch (e) { /* ignore */ }
   }
+  let cardInputsLocked = false;
   function updateConvertButton() {
-    const allBrushes = state.files.reduce(function (acc, f) { return acc.concat(f.brushes || []); }, []);
-    const total = allBrushes.filter(function (b) { return b.enabled !== false; }).length;
+    let count = 0, total = 0;
+    for (const rec of state.files) {
+      if (!rec.brushes) continue;
+      count += rec.brushes.length;
+      for (const brush of rec.brushes) if (brush.enabled !== false) total++;
+    }
     const sel = $('#optTarget');
     const fmtLabel = sel && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex].text : '';
     const packMode = $('#optPack') ? $('#optPack').value !== 'files' : true;
@@ -311,12 +320,17 @@
     filesEl.classList.toggle('locked', busy);
     // 转换/保存期间卡片内的勾选框也要禁用：pointer-events 只挡鼠标，Tab+空格仍能改状态，
     // 会让输出结果随按键漂移（#259）。
-    filesEl.querySelectorAll('input').forEach(function (el) { el.disabled = busy; });
+    // 新建的勾选框在 makeBrushItem 中初始化，只有忙闲切换才需要同步旧卡片。
+    if (cardInputsLocked !== busy) {
+      cardInputsLocked = busy;
+      filesEl.querySelectorAll('input').forEach(function (el) { el.disabled = busy; });
+    }
     dz.setAttribute('aria-disabled', String(busy));
     btnConvert.textContent = total
       ? outText + '（已选 ' + total + ' 支 · ' + fmtLabel + '）'
-      : (allBrushes.length ? '请至少勾选 1 支笔刷' : outText);
-    updatePreviewToolbar(allBrushes.length, total);
+      : (count ? '请至少勾选 1 支笔刷' : outText);
+    updatePreviewToolbar(count, total);
+    refreshSelAllLabel(count, total);
   }
 
   function matchesBrushFilter(b) {
@@ -338,11 +352,6 @@
     const tb = $('#previewToolbar');
     const sum = $('#previewSummary');
     if (!tb) return;
-    if (totalCount === undefined) {
-      const all = state.files.reduce(function (acc, f) { return acc.concat(f.brushes || []); }, []);
-      totalCount = all.length;
-      selectedCount = all.filter(function (b) { return b.enabled !== false; }).length;
-    }
     tb.hidden = !state.files.length || !totalCount;
     if (sum) {
       sum.textContent = '共 ' + state.files.length + ' 个文件 · 已选 ' + selectedCount + ' / ' + totalCount + ' 支';
@@ -359,7 +368,8 @@
   function observePreview(cv, brush) {
     if (typeof IntersectionObserver === 'undefined') { schedulePreview(cv, brush); return; }
     if (!previewObserver) {
-      previewObserver = new IntersectionObserver(function (entries) {
+      previewObserver = new IntersectionObserver(function (entries, observer) {
+        if (observer !== previewObserver) return;
         for (const en of entries) {
           if (!en.isIntersecting) continue;
           const t = en.target;
@@ -402,7 +412,6 @@
       });
     }
     updateConvertButton();
-    refreshSelAllLabel();
     if (typeof updatePrecheck === 'function') { clearTimeout(state._precheckT); state._precheckT = setTimeout(updatePrecheck, 120); }
   }
 
@@ -443,7 +452,6 @@
       inputEl.checked = checked;
       item.classList.toggle('off', !checked);
       updateConvertButton();
-      refreshSelAllLabel();
       if (typeof updatePrecheck === 'function') { clearTimeout(state._precheckT); state._precheckT = setTimeout(updatePrecheck, 120); }
     };
     inputEl.onchange = e => applyToggle(e.target.checked);
@@ -467,22 +475,98 @@
     }
   }
 
-  function render() {
-    // render() 会整体重建卡片：旧 canvas 必须从 observer 里断开，
-    // 否则反复切换目标格式时旧 canvas（含 _brush 像素引用）一直被持有。
+  // 只跟踪尚未生成预览的占位卡。筛选、删除等全量刷新也会重新登记它们。
+  const pendingCards = new WeakMap();
+  // 临时预览不进入 rec.brushes，避免未关联的双笔、副采样参与勾选、统计或导出。
+  const liveViews = new WeakMap();
+  function addLivePreview(rec, brush, index, count) {
+    const card = pendingCards.get(rec);
+    if (!card || !card.isConnected) return;
+    let view = liveViews.get(rec);
+    if (!view) {
+      const panel = document.createElement('div');
+      panel.className = 'live-preview';
+      const label = document.createElement('div');
+      label.className = 'live-status';
+      const grid = document.createElement('div');
+      grid.className = 'grid';
+      panel.appendChild(label);
+      panel.appendChild(grid);
+      card.appendChild(panel);
+      view = { panel, label, grid, queue: [], frame: 0 };
+      liveViews.set(rec, view);
+    }
+    view.label.textContent = '实时笔尖预览 · ' + (count > 60 && index >= 60
+      ? '预览前 60 项，继续解析中' : index + (count ? ' / ' + count : '')) +
+      ' · 纹理和双笔将在解析完成后更新';
+    view.queue.push({ brush, index });
+    if (!view.frame) {
+      const draw = function () {
+        view.frame = 0;
+        if (!view.panel.isConnected) return;
+        const start = performance.now();
+        do {
+          const entry = view.queue.shift();
+          const item = document.createElement('div');
+          item.className = 'brush-item';
+          const cv = document.createElement('canvas');
+          cv.className = 'tip';
+          const name = document.createElement('div');
+          name.className = 'bname';
+          name.textContent = (entry.brush.name || '笔尖 ' + entry.index) + (entry.brush.tip ? '' : '（参数示意）');
+          try { strokePreview(entry.brush, cv); } catch (e) { cv.hidden = true; }
+          item.appendChild(cv);
+          item.appendChild(name);
+          view.grid.appendChild(item);
+        } while (view.queue.length && performance.now() - start < 6);
+        if (view.queue.length) view.frame = requestAnimationFrame(draw);
+      };
+      // 第一支在解析器下次让出主线程前画好，之后按帧预算批量绘制。
+      if (!view.grid.childElementCount) draw();
+      else view.frame = requestAnimationFrame(draw);
+    }
+  }
+
+  function clearLivePreview(rec) {
+    const view = liveViews.get(rec);
+    if (!view) return;
+    if (view.frame) cancelAnimationFrame(view.frame);
+    view.panel.remove();
+    liveViews.delete(rec);
+  }
+  function render(changedRecord) {
+    if (changedRecord) return renderImportRecord(changedRecord);
     if (previewObserver) { previewObserver.disconnect(); previewObserver = null; }
     filesEl.innerHTML = '';
     previewQueue.length = 0;
-    previewScheduled = false;
+    // 已预约的帧会接管新队列，避免快速刷新时有多个绘制循环并行。
     state.__brushUI = new Map();
-    const allBrushes = state.files.reduce((acc, f) => acc.concat(f.brushes || []), []);
-    const total = allBrushes.filter(b => b.enabled !== false).length;
+    state.files.forEach((rec, fi) => filesEl.appendChild(makeFileCard(rec, fi)));
+    refreshFileSummary();
+  }
+
+  function refreshFileSummary() {
     emptyEl.style.display = state.files.length ? 'none' : 'block';
     updateConvertButton();
-    if (typeof updatePrecheck === 'function') { clearTimeout(state._precheckT); state._precheckT = setTimeout(updatePrecheck, 120); }
-    const filtering = (state.filterKind && state.filterKind !== 'all') || String(state.searchQuery || '').trim().length > 0;
+    clearTimeout(state._precheckT);
+    state._precheckT = setTimeout(updatePrecheck, 120);
+  }
 
-    state.files.forEach((rec, fi) => {
+  function renderImportRecord(rec) {
+    const fi = state.files.lastIndexOf(rec);
+    if (fi < 0) return;
+    const pending = pendingCards.get(rec);
+    if (pending) {
+      pendingCards.delete(rec);
+      filesEl.replaceChild(makeFileCard(rec, fi), pending);
+    } else {
+      filesEl.appendChild(makeFileCard(rec, fi));
+    }
+    refreshFileSummary();
+  }
+
+  function makeFileCard(rec, fi) {
+      const filtering = (state.filterKind && state.filterKind !== 'all') || String(state.searchQuery || '').trim().length > 0;
       const card = document.createElement('div');
       card.className = 'file-card card';
       const head = document.createElement('div');
@@ -495,7 +579,7 @@
       }
       const countText = rec.brushes
         ? (filtering ? '匹配 ' + matchedIndices.length + ' / ' + rec.brushes.length + ' 支' : rec.brushes.length + ' 支笔刷')
-        : (rec.error ? '出错' : '解析中…');
+        : (rec.error ? '出错' : '');
       head.innerHTML = `
         <div class="fname" title="${esc(rec.name)}">${esc(rec.name)}</div>
         <div class="badge ${rec.error ? 'err' : (rec.kind || 'parsing')}">${rec.error ? '无法识别' : (rec.kind ? (rec.kindLabel || rec.kind) : (rec.parsing ? '解析中…' : '待解析'))}</div>
@@ -505,10 +589,16 @@
         <button class="btn tiny ghost remove" title="移除">✕</button>`;
       head.querySelector('.remove').onclick = () => {
         // #262 导入中删卡：同时停掉正在跑的导入，否则下一张卡会把它顶回来
-        if (isImporting()) { state.importToken++; toast('已停止本次导入'); }
+        const stopImport = isImporting();
+        if (stopImport) {
+          state.importToken++;
+          if (state.cancelImportWorker) state.cancelImportWorker();
+          toast('已停止本次导入');
+        }
         state.files.splice(fi, 1);
+        // 移除已完成的文件也会停止当前批次，未完成的占位卡不会再收到解析结果。
+        if (stopImport) state.files = state.files.filter(file => !file.parsing);
         render();
-        updateConvertButton();
       };
       if (head.querySelector('.selall')) head.querySelector('.selall').onclick = () => {
         if (filtering) matchedIndices.forEach(bi => { rec.brushes[bi].enabled = true; });
@@ -521,6 +611,8 @@
         syncSelectionUI();
       };
       card.appendChild(head);
+      const live = liveViews.get(rec);
+      if (rec.parsing && live) card.appendChild(live.panel);
 
       if (rec.error) {
         const err = document.createElement('div');
@@ -697,9 +789,8 @@
           }
         }
       }
-      filesEl.appendChild(card);
-    });
-    refreshSelAllLabel();
+      if (rec.parsing) pendingCards.set(rec, card);
+      return card;
   }
 
   /* ---------------- loading ---------------- */
@@ -754,13 +845,17 @@
      15.5MB 字节被 495 个视图共享），转 .brushset 时还要再翻一份，内存峰值直接
      把浏览器/WebView 压崩——用户报的「转出 Procreate 有概率崩溃」就是这个。
      默认上限 512 与设置里一致；用户显式选了更大值就按他的来（并自行承担内存）。 */
-  function downsampleParsedTips(parsed) {
+  function parsedTipLimit() {
     let cap = 512;
     try {
       const el = document.getElementById('optTipSize');
       const v = Number(el && el.value);
       if (v > 0) cap = Math.max(64, Math.min(2048, v));
     } catch (e) { /* 用默认 512 */ }
+    return cap;
+  }
+  function downsampleParsedTips(parsed) {
+    const cap = parsedTipLimit();
     const list = (parsed && parsed.brushes) || [];
     let scaled = 0;
     function shrink(t) {
@@ -784,11 +879,11 @@
       if (b.embeddedTips && b.embeddedTips.length) b.embeddedTips = b.embeddedTips.map(shrink);
     }
     if (scaled) pushLog('解析后按 ' + cap + 'px 上限压缩了 ' + scaled + ' 张笔尖（防止内存峰值崩溃）');
-    return parsed;
+    return cap;
   }
 
   function adoptParsed(rec, bytes, parsed, displayName) {
-    try { downsampleParsedTips(parsed); } catch (e) { pushLog('笔尖压缩失败（继续用原图）：' + ((e && e.message) || e)); }
+    try { rec.tipLimit = downsampleParsedTips(parsed); } catch (e) { pushLog('笔尖压缩失败（继续用原图）：' + ((e && e.message) || e)); }
     rec.sizeBytes = bytes ? bytes.length : 0;
     rec.pkgId = BC.util.uid();
     rec.baseName = (displayName || rec.name).replace(/\.[^.]+$/, '').split('/').pop();
@@ -831,7 +926,7 @@
     workerJobs.clear();
     jobs.forEach(function (job) { job.cleanup(); job.reject(new Error(reason)); });
   }
-  function parseViaWorker(name, bytes, opts, onProgress) {
+  function parseViaWorker(name, bytes, opts, onProgress, onPreview) {
     return new Promise(function (resolve, reject) {
       if (!window.Worker || workerBroken) return reject(new Error('worker unavailable'));
       try {
@@ -849,6 +944,10 @@
       function onMsg(ev) {
         const m = ev.data || {};
         if (m.id !== id) return;
+        if (m.preview) {
+          if (onPreview) onPreview(m.preview, m.index, m.count);
+          return;
+        }
         if (typeof m.progress === 'number') {
           if (onProgress) onProgress(m.progress);
           return;
@@ -864,7 +963,7 @@
       w.addEventListener('message', onMsg);
       w.addEventListener('error', onErr);
       const copy = bytes.slice ? bytes.slice() : new Uint8Array(bytes);
-      w.postMessage({ id: id, name: name, bytes: copy, opts: opts || {} }, [copy.buffer]);
+      w.postMessage({ id: id, name: name, bytes: copy, opts: opts || {}, preview: !!onPreview }, [copy.buffer]);
     });
   }
 
@@ -1420,6 +1519,9 @@
   async function parseRecord(rec, displayName, bytes, opts) {
     const importToken = state.importToken;
     const shouldCancel = function () { return importToken !== state.importToken; };
+    const onPreview = rec.parsing ? function (brush, index, count) {
+      if (!shouldCancel()) addLivePreview(rec, brush, index, count);
+    } : undefined;
     try {
       // 已加载的图库可能很大：留在主线程，走分块解析，避免复制整套图库到 Worker。
       // 注意：导入 .brushset 单文件时 opts 是 null，这里必须自己造对象，否则图库永远传不进去
@@ -1432,9 +1534,10 @@
       if (useWorker) {
         try {
           setProgress(0, '后台解析：' + displayName);
+          if (rec.parsing) state.cancelImportWorker = () => killWorker('已停止本次导入');
           const parsed = await parseViaWorker(displayName, bytes, opts, function (p) {
             if (!shouldCancel()) setProgress(p, '后台解析：' + displayName);
-          });
+          }, onPreview);
           if (shouldCancel()) return;
           setProgress(null);
           await restoreHsjResources(parsed);
@@ -1443,15 +1546,19 @@
           return;
         } catch (e) {
           if (shouldCancel()) return;
+          clearLivePreview(rec);
           // #266：以前这里静默回退，用户盯着「后台解析」几分钟后界面又冻结却不知道发生了什么。
           pushLog('WORKER 回退：' + (e && e.message ? e.message : e));
           toast('后台解析未能完成，已改为主线程重新解析（大文件会短暂卡顿）：' + friendlyError(e && e.message ? e.message : e), 9000);
+        } finally {
+          if (rec.parsing) state.cancelImportWorker = null;
         }
         setProgress(null);
       }
       // 压缩后的 brushset 即使不到 8MB，也可能有许多高分辨率笔尖。
-      if ((big || /\.brush(?:set)?$/i.test(displayName)) && BC.convert.parseFileAsync) {
+      if ((big || /\.(?:bru|abr|brush|brushset)$/i.test(displayName)) && BC.convert.parseFileAsync) {
         const parsed = await BC.convert.parseFileAsync(displayName, bytes, Object.assign({}, opts, {
+          onPreview: onPreview,
           onProgress: function (p, text) { if (!shouldCancel()) setProgress(p, text + '：' + displayName); },
           shouldCancel: shouldCancel
         }));
@@ -1470,6 +1577,8 @@
       if (shouldCancel()) return;
       setProgress(null);
       rec.error = friendlyError(e.message);
+    } finally {
+      clearLivePreview(rec);
     }
   }
 
@@ -1491,7 +1600,7 @@
       // #267：全站错误都走 friendlyError，唯独 ZIP 把裸英文丢给用户
       rec.error = friendlyError(e && e.message ? e.message : e) || '压缩包解析失败';
       rec.kindLabel = '压缩包';
-      render();
+      render(rec);
       return 0;
     }
     let added = 0;
@@ -1502,20 +1611,20 @@
       // 大文件会走 Worker/异步分块解析：必须 await 后重新 render，否则卡片停在「解析中」
       // 且首次导入时转换按钮一直禁用。
       rec.parsing = true;
-      render();
+      render(rec);
       await parseRecord(rec, inner.name, inner.bytes, innerOpts);
       if (token !== state.importToken) break;
       rec.parsing = false;
       rec.fromZip = name;
       added++;
-      render();
+      render(rec);
       await sleep(0);
     }
     if (!added && token === state.importToken) {
       const rec = makeRecord(name, bytes);
       rec.kindLabel = '压缩包';
       rec.error = (res.warnings && res.warnings[0]) || '压缩包里没有可识别的笔刷文件';
-      render();
+      render(rec);
     }
     return added;
   }
@@ -1548,7 +1657,7 @@
         if (!bytes) {
           rec = makeRecord(f.name, null, item.relDir);
           rec.error = '读取文件失败';
-          render();
+          render(rec);
           continue;
         }
         const mb = Math.round(bytes.length / 1048576);
@@ -1579,9 +1688,10 @@
             await addZip(f.name, bytes, 0, token);
             setProgress(null);
           } catch (e) {
+            if (token !== state.importToken) break;
             rec = makeRecord(f.name, null, item.relDir);
             rec.error = friendlyError(e.message) || '压缩包解析失败';
-            render();
+            render(rec);
           }
           continue;
         }
@@ -1590,12 +1700,13 @@
         rec = makeRecord(f.name, null, item.relDir);
         rec.sizeBytes = bytes.length;
         rec.parsing = true;
-        render();
+        render(rec);
         await sleep(0);
+        if (token !== state.importToken) break;
         if (!kind) {
           rec.parsing = false;
           rec.error = '无法识别的文件格式（支持 .abr/.tpl/.bru/.brush/.brushset/.sut/.mtd/.gobrush/.gbr/.gih/.myb/.kpp/.bundle/.brushcategory、toolnrm 等，或包含笔刷的 ZIP）';
-          render();
+          render(rec);
           continue;
         }
         const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
@@ -1607,16 +1718,17 @@
         rec.parsing = false;
         rec.parseMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
         setProgress(null);
-        render();
+        render(rec);
         await sleep(0);
       } catch (e) {
+        if (token !== state.importToken) break;
         if (!rec) {
           try { rec = makeRecord(f.name, null); } catch (e2) { rec = null; }
         }
         if (rec) {
           rec.parsing = false;
           rec.error = friendlyError(e && e.message ? e.message : String(e));
-          render();
+          render(rec);
         }
         setProgress(null);
         toast('导入失败：' + (e && e.message ? e.message : e), 6000);
@@ -2783,11 +2895,8 @@
 
   /* ---------------- 全选 / 取消全选 ---------------- */
   const btnSelAll = document.getElementById('btnSelectAll');
-  function refreshSelAllLabel() {
-    if (!btnSelAll) return;
-    const all = state.files.flatMap(r => r.brushes || []);
-    const anyOff = all.some(b => b.enabled === false);
-    btnSelAll.textContent = all.length && !anyOff ? '取消全选' : '全选笔刷';
+  function refreshSelAllLabel(count, selected) {
+    if (btnSelAll) btnSelAll.textContent = count && count === selected ? '取消全选' : '全选笔刷';
   }
   if (btnSelAll) {
     btnSelAll.onclick = () => {
@@ -2847,7 +2956,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.171';
+const APP_VERSION = '2.8.172';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
@@ -4011,6 +4120,7 @@ const UPDATE_ENABLED = false;
   btnClear.addEventListener('click', () => {
     // #262 导入中清空：token+1 让正在跑的循环立即停手，清空后不会再冒卡片
     state.importToken++;
+    if (state.cancelImportWorker) state.cancelImportWorker();
     state.files = [];
     render();
     updateConvertButton();
@@ -4110,20 +4220,22 @@ const UPDATE_ENABLED = false;
   }
   async function shapeLibFromZipBytes(bytes, onProgress) {
     const map = new Map();
+    let deadline = Date.now() + 10;
     let index = null;
     const entries = BC.zip.read(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
       const base = String(e.name || '').split(/[\\/]/).pop().toLowerCase();
       if (base === 'index.json') {
-        try { index = JSON.parse(BC.util.utf8Decode(e.data())); } catch (err) { index = null; }
+        const data = e.data();
+        try { index = JSON.parse(BC.util.utf8Decode(data)); } catch (err) { index = null; }
       } else if (/\.(png|jpe?g)$/i.test(base)) {
         map.set(base, e.data());
       }
-      // 一口气解完 560 张会把界面钉住：每 8 张让出一帧（安卓低端机尤其明显）
-      if ((i & 7) === 7) {
+      if (Date.now() >= deadline) {
         if (onProgress) onProgress(i + 1, entries.length);
         await sleep(0);
+        deadline = Date.now() + 10;
       }
     }
     if (index && Number.isFinite(index.count) && index.count > map.size) {
@@ -4376,7 +4488,9 @@ const UPDATE_ENABLED = false;
     }
     let packError = null;
     let zipFailed = false;
-    for (const f of list) {
+    const pending = [];
+    for (let fileIndex = 0; fileIndex < list.length; fileIndex++) {
+      const f = list[fileIndex];
       const isZip = /\.zip$/i.test(f.name);
       try {
         if (isZip) {
@@ -4384,6 +4498,7 @@ const UPDATE_ENABLED = false;
           const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
           const entries = BC.zip.read(bytes);
           const out = newOut();
+          let deadline = Date.now() + 10;
           /* R205-01：目录条目（name 以 / 结尾）没有 data()，7-Zip/资源管理器打的包几乎都带；
              以前无条件 entries[i].data() 一抛 TypeError，整个 ZIP 后面所有资源都读不到，
              下载入口严格模式还会把这种完全合法的包判成坏包。
@@ -4393,24 +4508,27 @@ const UPDATE_ENABLED = false;
             if (e.dir) continue;
             const base = String(e.name || '').split(/[\\/]/).pop().toLowerCase();
             if (base === 'index.json') {
+              const data = e.data();
               try {
                 const idxText = (BC.util && typeof BC.util.utf8Decode === 'function')
-                  ? BC.util.utf8Decode(e.data()) : new TextDecoder().decode(e.data());
+                  ? BC.util.utf8Decode(data) : new TextDecoder().decode(data);
                 const idx = JSON.parse(idxText);
-                if (idx && Number.isFinite(idx.count) && idx.count > 0) out.count = idx.count;
+                if (idx && (strictPack || idx.format === 'brushconv-shape-lib') && Number.isFinite(idx.count) && idx.count > 0) {
+                  out.count = Math.max(out.count, idx.count);
+                }
               } catch (err) { /* 旧包/自定义包索引不可用：按实际读到的资源数装载 */ }
               continue;
             }
-            await addOne(base, e.data(), out);
-            // 安卓：整包解压会把界面钉住 → 每 16 张让出一帧并报进度
-            if ((i & 15) === 15) {
-              setProgress(0.15 + 0.5 * (i / (entries.length || 1)), '正在读取图库 ' + map.size + ' 张…');
+            if (base === 'hsj-shapes.js' || /\.(png|jpe?g)$/i.test(base)) await addOne(base, e.data(), out);
+            if (Date.now() >= deadline) {
+              setProgress(0.15 + 0.5 * ((i + 1) / entries.length), '正在读取图库 ' + out.map.size + ' 张…');
               await sleep(0);
+              deadline = Date.now() + 10;
             }
           }
           /* R205-03：发布包自带 index.json 声明资源数。少一张都说明这不是完整发布版，
-             严格模式必须整包作废——否则「合法但只剩 2 张图」的坏包照样替换 292 张旧图库。 */
-          if (strictPack && out.count && out.map.size < out.count) {
+             手动导入发布包和严格下载模式都必须整包作废——否则「合法但只剩 2 张图」的坏包照样替换 292 张旧图库。 */
+          if (out.count && out.map.size < out.count) {
             throw new Error('图库资源数量不足：声明 ' + out.count + ' 张，实际 ' + out.map.size + ' 张');
           }
           for (const [k, v] of out.map) map.set(k, v);
@@ -4418,7 +4536,19 @@ const UPDATE_ENABLED = false;
           inputBytes += bytes.byteLength;
           setProgress(null);
         } else {
-          const imageBytes = new Uint8Array(await f.arrayBuffer());
+          // 散图按选择顺序提交，限制在途字节，ZIP 单独处理。
+          if (!pending.length) {
+            let size = 0;
+            for (let j = fileIndex; j < list.length && pending.length < 6; j++) {
+              const next = list[j];
+              size += next.size || 0;
+              if (/\.zip$/i.test(next.name) || (j > fileIndex && size > 12 * 1024 * 1024)) break;
+              pending.push(Promise.resolve().then(() => next.arrayBuffer()).then(data => ({ data }), error => ({ error })));
+            }
+          }
+          const result = await pending.shift();
+          if ('error' in result) throw result.error;
+          const imageBytes = new Uint8Array(result.data);
           const out = newOut();
           await addOne(f.name, imageBytes, out);
           for (const [k, v] of out.map) map.set(k, v);
@@ -4426,6 +4556,7 @@ const UPDATE_ENABLED = false;
           inputBytes += imageBytes.byteLength;
         }
       } catch (e) {
+        if (isZip) setProgress(null);
         pushLog('图库读取失败 ' + f.name + '：' + e.message);
         if (!packError) packError = e;
         /* R205-02：散图保持「坏一张不牵连其余」，ZIP 必须整包不作废才算成功。
@@ -4505,7 +4636,13 @@ const UPDATE_ENABLED = false;
             if (state.files.indexOf(rec) < 0) continue;
             const staged = Object.assign({}, rec, { warnings: [], brushes: null, error: null });
             try {
-              await parseRecord(staged, rec.parseName || rec.name, rec.bytes);
+              const reuseFolders = new Map();
+              if (rec.tipLimit === parsedTipLimit()) {
+                for (const b of rec.brushes) {
+                  if (b._brushsetFolder && !libraryResourceCount(b, true)) reuseFolders.set(b._brushsetFolder, b);
+                }
+              }
+              await parseRecord(staged, rec.parseName || rec.name, rec.bytes, { reuseFolders });
               // 旧图库的异步结果不得覆盖新图库；最后一次刷新必须执行。
               if (state.shapeLib !== library) { relibAgain = true; relibForce = true; break; }
               if (staged.error || !staged.brushes || staged.brushes.length !== rec.brushes.length ||
@@ -4517,7 +4654,7 @@ const UPDATE_ENABLED = false;
               staged.warnings = Array.from(new Set((rec.warnings || []).filter(function (w) {
                 return String(w).indexOf('内置笔尖原图') < 0;
               }).concat(staged.warnings || [])));
-              ['sizeBytes','baseName','kind','kindLabel','warnings','brushes','origBrushes','parseName','bytes','error'].forEach(function (key) {
+              ['sizeBytes','baseName','kind','kindLabel','warnings','brushes','origBrushes','parseName','bytes','error','tipLimit'].forEach(function (key) {
                 if (Object.prototype.hasOwnProperty.call(staged, key)) rec[key] = staged[key];
               });
             } catch (e) {
@@ -5463,12 +5600,17 @@ const UPDATE_ENABLED = false;
     }
     async function takeFiles(el) {
       if (isBusy()) { el.value = ''; toast('正在转换，稍后再加载图库', 5000); return; }
-      const picked = el.target.files;
+      const picked = Array.from(el.target.files || []);
+      el.target.value = '';
+      if (window.BrushNative && picked.length === 1 && /\.zip$/i.test(picked[0].name)) {
+        const file = picked[0];
+        let data;
+        picked[0] = { name: file.name, size: file.size, arrayBuffer: () => data || (data = file.arrayBuffer()) };
+      }
       /* R205-02：只有本次完整装载成功才落盘。以前只看 state.shapeLib 非空——
          已经加载过图库的用户再选一个坏 ZIP，半包替换内存图库后，原始坏包照样写进
          App 私有目录/程序目录，下次启动又把坏缓存恢复出来。 */
       const loaded = await loadShapeLibrary(picked);
-      el.value = '';
       if (loaded && state.shapeLib && state.shapeLib.size) await persistPickedLib(picked);
     }
     if (input) input.addEventListener('change', takeFiles);

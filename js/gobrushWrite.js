@@ -120,7 +120,7 @@
     const step = Math.max(1, size * spacing);
     const scatter = b.scatterOn ? Math.max(0, Math.min(1, (b.scatterPct || 0) / 200)) : 0;
     const count = b.scatterOn ? Math.max(1, Math.min(8, b.scatterCount || 1)) : 1;
-    const alpha = Math.max(0.05, Math.min(1, b.opacity === undefined ? 1 : b.opacity));
+    const alpha = Math.max(0, Math.min(1, b.opacity === undefined ? 1 : b.opacity));
     let seed = 12345;
     const rnd = function () { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
     const stamp = function (cx, cy) {
@@ -546,7 +546,7 @@
     return out;
   }
 
-  function patchGobrushContainer(rawBytes, nativeUuid, name, size, opacity, extra) {
+  function patchGobrushContainer(rawBytes, nativeUuid, name, size, opacity, extra, brush) {
     if (!rawBytes || !rawBytes.length || !zip.isZip(rawBytes)) return null;
     let entries;
     try { entries = zip.read(rawBytes).filter(function (e) { return !e.dir; }); } catch (e) { return null; }
@@ -573,7 +573,31 @@
     const patchedInfo = patchInfoInPlace(entries[primaryIdx].data(), targetUuid, name, size, opacity, extra);
     if (!patchedInfo) return null;
     const outFiles = entries.map(function (e, i) {
-      return { name: e.name, data: i === primaryIdx ? patchedInfo : e.data() };
+      const data = i === primaryIdx ? patchedInfo : e.data();
+      const old = brush && brush.gopaintPropBase && brush.gopaintPropBase.opacity;
+      // 仅调整主笔透明底预览。保留原笔迹、颜色、副笔及其他原生资源。
+      const previewFile = /^snapshot_(light_)?(.+)\.png$/i.exec(e.name);
+      if (extra.opacityTouched && Number.isFinite(old) && Math.round(old * 100) !== opacity &&
+          previewFile && previewFile[2].toLowerCase() === targetUuid.toLowerCase()) {
+        try {
+          const im = png.decode(data);
+          let peak = 0, clear = false;
+          for (let j = 3; j < im.rgba.length; j += 4) {
+            peak = Math.max(peak, im.rgba[j]);
+            if (!im.rgba[j]) clear = true;
+          }
+          if (clear && peak && old > 0) {
+            const scale = opacity / Math.max(old * 100, peak * 100 / 255);
+            for (let j = 3; j < im.rgba.length; j += 4) im.rgba[j] = Math.round(im.rgba[j] * scale);
+            return { name: e.name, data: png.encode(im.width, im.height, im.rgba) };
+          }
+          if (!peak && old === 0 && opacity > 0 && brush.tip) {
+            const preview = renderSnapshot(whiteShape(tipRgba(brush)), !!previewFile[1], brush);
+            return { name: e.name, data: png.encode(preview.w, preview.h, preview.rgba) };
+          }
+        } catch (err) { /* 无法解码的原生预览保留原件 */ }
+      }
+      return { name: e.name, data };
     });
     return { bytes: zip.writeGopaint(outFiles, targetUuid), name: name, uuid: targetUuid, nativePatched: true };
   }
@@ -752,7 +776,7 @@
       }
       if (EXTRA.grainScale !== undefined) EXTRA.grainScale = Math.max(1, Math.min(100, Math.round(Number(EXTRA.grainScale) || 25)));
       populatePropPlan(brush, USER, spacing, opacity);
-      const patched = patchGobrushContainer(brush._rawGobrush, brush.gopaintUuid, name, size, opacity, EXTRA);
+      const patched = patchGobrushContainer(brush._rawGobrush, brush.gopaintUuid, name, size, opacity, EXTRA, brush);
       if (patched) return patched;
     }
     const tip = limitImage(whiteShape(tipRgba(brush)), Math.max(1, Math.min(2048, opts.maxTipSize || 2048)));

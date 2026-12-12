@@ -681,6 +681,14 @@ body.studio-open #precheck { display: none !important; }
 /* 【第307轮】✕ 永远贴右：换行时也靠在可视区右边缘，不会被后续内容顶出去 */
 .file-head .remove { margin-left: auto; }
 .fmeta { color: var(--sub); font-size: 12px; white-space: nowrap; }
+.live-status {
+  padding: 10px 14px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.live-preview .brush-item { pointer-events: none; }
 /* 【第307轮】≤560px：文件名独占第一行，badge/元信息/按钮在下面自行折行，✕ 始终可见可点 */
 @media (max-width: 560px) {
   .file-head { column-gap: 8px; row-gap: 6px; }

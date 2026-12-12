@@ -277,6 +277,50 @@
     return {shapeRotation:follows?1:0,shapeAzimuth:false};
   }
 
+  function opaqueLightShape(w, h, rgba) {
+    let minA = 255, maxL = 0, borderL = 0, borderN = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const a = rgba[o + 3];
+        if (a < minA) minA = a;
+        if (minA < 250) return false;
+        const l = (rgba[o] + rgba[o + 1] + rgba[o + 2]) / 3;
+        if (l > maxL) maxL = l;
+        if (x === 0 || y === 0 || x === w - 1 || y === h - 1) { borderL += l; borderN++; }
+      }
+    }
+    return borderN > 0 && borderL / borderN < 24 && maxL > 32;
+  }
+
+  // RGB 影响透明度的笔尖按亮处着墨。无此标志时先区分黑底亮形与彩色立体图案，
+  // 后者用暗部表现阴影。Alpha 只乘一次，原始像素留给原生往返。
+  function bruCoverage(brush, tip) {
+    if (brush.source !== 'bru' || !tip || !tip.rgba) return null;
+    const { w, h, rgba } = tip;
+    let light = brush.bruShapeRgbOpacity;
+    if (!light) {
+      if (brush._carriedProcreateGrain) return null;
+      light = opaqueLightShape(w, h, rgba);
+      if (!light && !isShadedRgbaBruTip(tip)) return null;
+    }
+    const read = function (o) {
+      const v = Math.max(rgba[o], rgba[o + 1], rgba[o + 2]);
+      return Math.round((light ? v : 255 - v) * rgba[o + 3] / 255);
+    };
+    // 第345轮楠.bru 黑色 RGB + Alpha：亮度结果全空时仍按原 Alpha 着墨。
+    for (let i = 0; i < rgba.length; i += 4) if (read(i)) return read;
+    return null;
+  }
+
+  function bruMaskTip(brush, tip) {
+    const read = bruCoverage(brush, tip);
+    if (!read) return tip;
+    const rgba = new Uint8Array(tip.rgba.length).fill(255);
+    for (let i = 0; i < rgba.length; i += 4) rgba[i + 3] = read(i);
+    return { w: tip.w, h: tip.h, rgba };
+  }
+
   function luminanceToTip(im, inverted) {
     // Procreate shape: white = opaque, black = transparent (luminance as coverage)
     // shapeInverted（笔刷工作室 → 形状 → 反转）翻转明暗，透明底仍保持透明
@@ -321,14 +365,21 @@
     if (!bundledPath || !shapeResources) return null;
     const base = String(bundledPath).split(/[\\/]/).pop().toLowerCase();
     const stem = base.replace(/\.[a-z0-9]+$/i, '');
-    const keys = [base, stem + '.png', stem + '.jpg', stem + '.jpeg', stem];
-    if (shapeResources.keys) {
-      for (const k of shapeResources.keys()) {
-        if (String(k).toLowerCase().replace(/\.[a-z0-9]+$/i, '') === stem) keys.push(k);
+    // 先尝试精确文件名和常见扩展名，命中时不再遍历整套图库。
+    function* candidates() {
+      yield base;
+      yield stem + '.png';
+      yield stem + '.jpg';
+      yield stem + '.jpeg';
+      yield stem;
+      if (shapeResources.keys) {
+        for (const k of shapeResources.keys()) {
+          if (String(k).toLowerCase().replace(/\.[a-z0-9]+$/i, '') === stem) yield k;
+        }
       }
     }
     const seen = new Set();
-    for (const k of keys) {
+    for (const k of candidates()) {
       if (seen.has(k)) continue;
       seen.add(k);
       const lib = shapeResources.get ? shapeResources.get(k) : shapeResources[k];
@@ -768,7 +819,8 @@
        textureInverted / textureDepth 会被存档里的旧值覆盖回去，f29/f123 全写错。 */
     if (brush._bruExtra) {
       const ex = brush._bruExtra;
-      if (Number.isFinite(ex.opacity) && Number.isFinite(ex.procreateMaxOpacity) &&
+      // 原 BRU 线性值只对应写出时的满档滑块，不能覆盖用户后来调整的画笔不透明度。
+      if (paintOpacity === 1 && Number.isFinite(ex.opacity) && Number.isFinite(ex.procreateMaxOpacity) &&
           Math.abs(maxOpacity - ex.procreateMaxOpacity) <= 1e-4) {
         brush.opacity = ex.opacity;
       }
@@ -961,6 +1013,16 @@
     yield 0;
     if (!zip.isZip(bytes)) throw new Error('不是 Procreate 笔刷文件（ZIP 容器）');
     const entries = zip.read(bytes);
+    // 同一次解析中，解码、原始素材备份和双笔可能读取同一条目。仅缓存校验成功的字节。
+    for (const entry of entries) {
+      if (entry.dir) continue;
+      const read = entry.data;
+      entry.data = function () {
+        const data = read.call(entry);
+        entry.data = () => data;
+        return data;
+      };
+    }
     const brushes = [];
     const warnings = [];
     const baseName = (fileName || 'brush').replace(/\.(brush|brushset)$/i, '');
@@ -1015,11 +1077,16 @@
     for (const folder of orderedFolders) {
       autoIndex++;
       const prefix = folder + '/';
+      const previous = brushes.length;
       try {
-        const b = readBrushFolder(entries, prefix, opts.shapeResources, entryByName, entriesByFolder.get(folder));
+        // 只在同一文件重新挂载图库时复用不依赖图库的目录，按原始目录而非显示名区分重名笔刷。
+        const previousBrush = opts.reuseFolders && opts.reuseFolders.get(folder);
+        const b = previousBrush ? Object.assign({}, previousBrush)
+          : readBrushFolder(entries, prefix, opts.shapeResources, entryByName, entriesByFolder.get(folder));
         if (b) {
           if (!b.name) b.name = /^[0-9A-Fa-f-]{20,}$/.test(folder) ? (setName + ' ' + autoIndex) : folder;
           // 整包组名：导出 .brushset 时写回 brushset.plist（否则会退回第一支笔刷名）
+          b._brushsetFolder = folder;
           b._brushsetName = setName;
           if (!b.tip) warnings.push(missingShapeWarning(b, true, opts && opts.shapeResources));
           brushes.push(b);
@@ -1027,6 +1094,7 @@
       } catch (e) {
         warnings.push('解析失败 ' + folder + ': ' + e.message);
       }
+      if (opts.onBrush && brushes.length > previous) opts.onBrush(brushes[previous], autoIndex, orderedFolders.length);
       if (autoIndex < orderedFolders.length) yield autoIndex / orderedFolders.length;
     }
     if (!brushes.length) {
@@ -1731,7 +1799,7 @@
        白占 archive 体积（每支几百字节到 1KB），删除。字段保真现在走两条路：
        逐字段 `brushConvBruExtra` + 白名单外的未知字段原样透传。 */
     if (brush.source === 'bru') {
-      const bruLowOpExtra = typeof brush.opacity === 'number' && isFinite(brush.opacity) && brush.opacity > 0 && brush.opacity < 1;
+      const bruLowOpExtra = typeof brush.opacity === 'number' && isFinite(brush.opacity) && brush.opacity >= 0 && brush.opacity < 1;
       const rawSpacingPct = brush.spacingPct === undefined ? 10 : brush.spacingPct;
       const bruScaledSpacingExtra = Math.abs(bruToProcreateSpacingPct(brush) - rawSpacingPct) > 1e-6;
       params.brushConvBruExtra = JSON.stringify({
@@ -2175,25 +2243,7 @@
     }
     const tip = tipRGBA(brush, opts);
     if (!tip) throw new Error('该笔刷没有笔尖图像，无法写入 Procreate 格式');
-    // BRU RGB-to-alpha uses bright pixels as coverage, modulated by the source alpha.
-    // 第345轮真机实测（楠.bru 波光01 / 噪点-36 等 4 支）：若源笔尖开启 f42 但 RGB 全为 0（纯黑+Alpha），
-    // luminanceToTip 会把整张 Shape.png 算成全 0 黑色导致 Procreate 完全不出墨；全空时回退直接用源 Alpha 通道。
-    let mask = tip;
-    if (brush.source === 'bru' && brush.bruShapeRgbOpacity) {
-      const lum = luminanceToTip({ width: tip.w, height: tip.h, rgba: tip.rgba }, false);
-      let hasInk = false;
-      for (let i = 3; i < lum.rgba.length; i += 4) {
-        if (lum.rgba[i] > 0) { hasInk = true; break; }
-      }
-      if (hasInk) mask = lum;
-    } else if (brush.source === 'bru' && !brush._carriedProcreateGrain && isShadedRgbaBruTip(tip)) {
-      const shaded = luminanceToTip({ width: tip.w, height: tip.h, rgba: tip.rgba }, true);
-      let hasInk = false;
-      for (let i = 3; i < shaded.rgba.length; i += 4) {
-        if (shaded.rgba[i] > 0) { hasInk = true; break; }
-      }
-      if (hasInk) mask = shaded;
-    }
+    const mask = bruMaskTip(brush, tip);
     const omitCarriedShape = !!(brush._carriedProcreateGrain && brush._carriedProcreateGrain.noShape);
     const shape = shapePng(mask, opts.maxTipSize || 2048);
     const thumb = brush._nativeArchiveRestore && brush._nativeThumbnailRestore ? brush._nativeThumbnailRestore :
@@ -2288,7 +2338,7 @@
 
   const api = { isProcreate, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
     unchanged, isValidNativeArchive, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, dualBlendCodes,
-    orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, isShadedRgbaBruTip, PROCREATE_CALIB };
+    orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, isShadedRgbaBruTip, bruCoverage, bruMaskTip, opaqueLightShape, PROCREATE_CALIB };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { procreate: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

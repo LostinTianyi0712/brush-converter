@@ -87,6 +87,7 @@
       pressure: false,
       pressureSize: false,
       minSizeRatio: 1,
+      _rawGbrBpp: h.bpp,
       source: 'gimp'
     };
   }
@@ -172,8 +173,6 @@
     if (!tip) throw new Error('该笔刷没有笔尖图像');
     if (tip.data && tip.w > 0 && tip.h > 0) return { w: tip.w, h: tip.h, bpp: 1, data: tip.data };
     if (tip.rgba && tip.w > 0 && tip.h > 0) {
-      /* 【第252轮】灰度蒙版转成 RGBA 后 RGB 恒 255，不该写成 bpp4——那会把体积×4，
-         也会把「灰度笔刷」变成 GIMP 的「彩色笔刷」（落笔自带颜色）。只有真彩色才走 bpp4。 */
       /* 只有**源本身就是彩色 GBR/GIH**（_rawGbrBpp===4）才保留 RGBA；其余一律按笔尖蒙版写灰度——
          这是项目既有约定（GIMP 里落笔用前景色而不是笔刷自带颜色），不能按像素是否带色自动升级。 */
       const keepColor = brush._rawGbrBpp === 4;
@@ -185,16 +184,6 @@
       return { w: tip.w, h: tip.h, bpp: 4, data: tip.rgba };
     }
     throw new Error('该笔刷没有笔尖图像');
-  }
-
-  /* RGBA 是否真的带了颜色。灰度蒙版转成 RGBA 后 RGB 恒为 255（见 maskRgbaFromTip/
-     pngTipPng），只有原生彩色笔刷才会出现非纯白 RGB。用这条判据决定写 bpp4 还是 bpp1，
-     避免把普通灰度笔刷的体积×4。 */
-  function rgbaHasColor(rgba) {
-    for (let i = 0; i < rgba.length; i += 4) {
-      if (rgba[i] !== 255 || rgba[i + 1] !== 255 || rgba[i + 2] !== 255) return true;
-    }
-    return false;
   }
 
   function buildGbrPixels(name, w, h, spacing, bpp, data, version) {
@@ -232,17 +221,6 @@
   }
 
   function writeGbr(brush) { return buildGbr(brush); }
-
-  function grayOf(brush) {
-    let tip = brush.tip;
-    if (!tip) throw new Error('该笔刷没有笔尖图像，无法写入 GIH');
-    if (tip.data) return { w: tip.w, h: tip.h, data: tip.data };
-    if (!tip.rgba) throw new Error('该笔刷没有笔尖图像，无法写入 GIH');
-    const n = tip.w * tip.h;
-    const gray = new Uint8Array(n);
-    for (let i = 0; i < n; i++) gray[i] = tip.rgba[i * 4 + 3];
-    return { w: tip.w, h: tip.h, data: gray };
-  }
 
   function padGray(t, nw, nh, bpp) {
     const k = bpp || 1;
@@ -346,11 +324,8 @@
        旧实现用 cell spacing 覆盖它等于改掉了笔刷间距。 */
     const step = (opts && opts.step !== undefined) ? opts.step
       : (srcParams && srcParams.map.step !== undefined ? srcParams.map.step : spacing);
-    /* bpp：所有 cell 都带真实颜色才写 RGBA(4)，否则仍写 8-bit 灰度(1)。
-       灰阶来源转出来的 rgba 的 RGB 恒为 255（见 rgbaHasColor），不会误判。 */
-    const allRgba = px.every(function (t) { return t.bpp === 4; });
-    const keepColor = allRgba && px.some(function (t) { return rgbaHasColor(t.data); });
-    const bpp = keepColor ? 4 : 1;
+    // 原生白色 RGBA 印章也必须保留颜色，不能变成使用前景色的灰度蒙版。
+    const bpp = px.every(t => t.bpp === 4) ? 4 : 1;
     /* cell 头的版本：整组同源自 v1 pipe 时写回 v1（否则头长度会从 20+N 变 28+N） */
     const srcVer = g0 && brushes.every(function (b) { return b && b._cellVersion === 1; }) ? 1 : 2;
     const cellVersion = (srcParams && srcVer === 1) ? 1 : 2;
@@ -362,13 +337,7 @@
       const t = px[i];
       let data;
       if (bpp === 4) {
-        data = t.bpp === 4 ? padGray(t, w, h, 4) : (function () {          /* 灰阶 cell 补成 RGBA */
-          const g = padGray(t, w, h, 1), out2 = new Uint8Array(w * h * 4);
-          for (let k = 0; k < w * h; k++) {
-            out2[k * 4] = 255; out2[k * 4 + 1] = 255; out2[k * 4 + 2] = 255; out2[k * 4 + 3] = g[k];
-          }
-          return out2;
-        })();
+        data = padGray(t, w, h, 4);
       } else {
         data = t.bpp === 4 ? (function () {                                /* 彩色 cell 降成 alpha 蒙版 */
           const g0b = new Uint8Array(t.w * t.h);
@@ -392,7 +361,7 @@
      偏移用确定性伪随机：同一支笔刷每次导出结果一致，测试才能断言。 */
   function scatterCells(brush, opts) {
     opts = opts || {};
-    const tip = grayOf(brush);
+    const tip = pixelsOf(brush);
     const w = tip.w, h = tip.h;
     const pct = Number(brush.scatterPct);
     if (!(pct > 0) || !(w > 0 && h > 0)) return null;
@@ -400,7 +369,7 @@
     const ratio = Math.min(0.5, (pct / 100) * 0.5);
     const r = Math.max(1, Math.round(Math.max(w, h) * ratio));
     const cw = w + r * 2, ch = h + r * 2;
-    if (cw * ch * n > 64 * 1024 * 1024) return null;   /* 防御：4 倍放大 + 8 cell 仍超 64MB 就不做 */
+    if (cw * ch * n * tip.bpp > 64 * 1024 * 1024) return null;   /* 防御：4 倍放大 + 8 cell 仍超 64MB 就不做 */
     function rnd(k, salt) {
       let x = (k * 1103515245 + salt * 12345 + 0x9e3779b9) >>> 0;
       x ^= x >>> 15; x = Math.imul(x, 2246822519) >>> 0;
@@ -413,21 +382,18 @@
     for (let k = 0; k < n; k++) {
       const dx = Math.round((rnd(k, 1) * 2 - 1) * r);
       const dy = Math.round((rnd(k, 2) * 2 - 1) * r);
-      const cell = new Uint8Array(cw * ch);            /* 0 = 无墨 */
+      const cell = new Uint8Array(cw * ch * tip.bpp);            /* 0 = 无墨 */
       const ox = r + dx, oy = r + dy;
       for (let y = 0; y < h; y++) {
         const ty = oy + y;
-        if (ty < 0 || ty >= ch) continue;
-        for (let x = 0; x < w; x++) {
-          const tx = ox + x;
-          if (tx < 0 || tx >= cw) continue;
-          cell[ty * cw + tx] = tip.data[y * w + x];
-        }
+        const row = w * tip.bpp;
+        cell.set(tip.data.subarray(y * row, (y + 1) * row), (ty * cw + ox) * tip.bpp);
       }
       cells.push({
         name: baseName + ' #' + (k + 1),
         spacingPct: brush.spacingPct,
-        tip: { w: cw, h: ch, data: cell }
+        _rawGbrBpp: tip.bpp,
+        tip: tip.bpp === 4 ? { w: cw, h: ch, rgba: cell } : { w: cw, h: ch, data: cell }
       });
     }
     return cells;
