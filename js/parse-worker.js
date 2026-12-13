@@ -36,7 +36,8 @@ self.onmessage = async function (ev) {
     loadCore();
     var bytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
     var opts = Object.assign({}, msg.opts, {
-      onProgress: function (p) { self.postMessage({ id: id, progress: p }); },
+      ownsAbrInput: true,
+      onProgress: function (p, stage) { self.postMessage({ id: id, progress: p, stage: stage }); },
       onPreview: msg.preview ? function (brush, index, count) {
         self.postMessage({ id: id, preview: brush, index: index, count: count },
           brush.tip ? [brush.tip.data.buffer] : []);
@@ -52,6 +53,7 @@ self.onmessage = async function (ev) {
        收集所有视图的 buffer 一次性转移（Set 去重，同一 buffer 不能传两次）。 */
     var transfer = [];
     var seen = new Set();
+    var visited = new WeakSet();
     (function collect(o, depth) {
       if (!o || typeof o !== 'object' || depth > 6) return;
       if (ArrayBuffer.isView(o)) {
@@ -59,6 +61,8 @@ self.onmessage = async function (ev) {
         if (buf && buf.byteLength > 0 && !seen.has(buf)) { seen.add(buf); transfer.push(buf); }
         return;
       }
+      if (visited.has(o)) return;
+      visited.add(o);
       if (Array.isArray(o)) { for (var i = 0; i < o.length; i++) collect(o[i], depth + 1); return; }
       for (var k in o) {
         if (!Object.prototype.hasOwnProperty.call(o, k)) continue;

@@ -240,10 +240,25 @@
     doubleBrushSwitch: ['dualOn'],
     doubleBrushBlendMode: ['dualBlendMode'],
     doubleBrushOutline: ['dualOutline'],
-    dynamicsJitterSize: ['jitterSizePct'],
-    dynamicsJitterAlpha: ['jitterOpacityPct'],
+    dynamicsJitterSize: ['sizeJitterPct', 'jitterSizePct'],
+    dynamicsJitterAlpha: ['opacityJitterPct', 'jitterOpacityPct'],
     dynamicsSpeedSize: ['speedSizePct'],
     dynamicsSpeedAlpha: ['speedOpacityPct'],
+    shapeRoundnessJitter: ['roundnessJitterPct'],
+    grainBrightness: ['textureBrightness'],
+    grainContrast: ['textureContrast'],
+    grainDepthMin: ['grainDepthMinimum'],
+    grainDepthJitter: ['grainDepthJitter'],
+    grainOffsetJitterSwitch: ['textureOffsetJitter'],
+    stabilizationNumber: ['smoothingStrength'],
+    colorDynamicsStampHue: ['colorDynamicsOn', 'colorPerTip', 'colorJitterHue'],
+    colorDynamicsStampSaturation: ['colorDynamicsOn', 'colorPerTip', 'colorJitterSat'],
+    colorDynamicsStampLightness: ['colorDynamicsOn', 'colorPerTip', 'colorJitterVal'],
+    colorDynamicsStampSecondaryColor: ['colorDynamicsOn', 'colorPerTip', 'colorJitterFgBg'],
+    colorDynamicsStrokeHue: ['colorDynamicsOn', 'colorPerTip', 'colorJitterHue'],
+    colorDynamicsStrokeSaturation: ['colorDynamicsOn', 'colorPerTip', 'colorJitterSat'],
+    colorDynamicsStrokeLightness: ['colorDynamicsOn', 'colorPerTip', 'colorJitterVal'],
+    colorDynamicsStrokeSecondaryColor: ['colorDynamicsOn', 'colorPerTip', 'colorJitterFgBg'],
     /* ── 第2步：三段「恒写常量」改成有源就用源值 ─────────────────────────── */
     pencilPressureSize: ['pressureSize'],
     pencilPressureAlpha: ['pressureOpacity'],
@@ -656,6 +671,25 @@
     const taperHead = brush.taperStartLength !== undefined ? brush.taperStartLength : brush.taperSize;
     const taperTail = brush.taperEndLength !== undefined ? brush.taperEndLength : brush.taperSize;
     const smudgeKnown = brush.smudgeOn !== undefined;
+    const sizeJitVal = brush.sizeJitterPct !== undefined ? brush.sizeJitterPct : brush.jitterSizePct;
+    const opJitVal = brush.opacityJitterPct !== undefined ? brush.opacityJitterPct : brush.jitterOpacityPct;
+    const texBrightGo = brush.textureBrightness === undefined ? undefined : (
+      brush.source === 'bru'
+        ? (brush.textureBrightness === 51 ? 0 : Math.max(-75, Math.min(75, Math.round((Number(brush.textureBrightness) - 51) * 1.5))))
+        : Math.max(-75, Math.min(75, Math.round(Number(brush.textureBrightness) || 0)))
+    );
+    const texContrastGo = brush.textureContrast === undefined ? undefined : (
+      brush.source === 'bru'
+        ? (brush.textureContrast === 100 ? 0 : Math.max(-100, Math.min(100, Math.round(Number(brush.textureContrast) || 0))))
+        : Math.max(-100, Math.min(100, Math.round(Number(brush.textureContrast) || 0)))
+    );
+    const hasColorDyn = !!(brush.colorDynamicsOn || (brush.colorJitterHue || 0) > 0 || (brush.colorJitterSat || 0) > 0 || (brush.colorJitterVal || 0) > 0 || (brush.colorJitterFgBg || 0) > 0);
+    const colorKnown = brush.colorDynamicsOn !== undefined || hasColorDyn;
+    const colorPerTipOn = brush.colorPerTip !== false;
+    const cH = hasColorDyn ? pctOf(brush.colorJitterHue, 0) : 0;
+    const cS = hasColorDyn ? pctOf(brush.colorJitterSat, 0) : 0;
+    const cL = hasColorDyn ? pctOf(brush.colorJitterVal, 0) : 0;
+    const c2 = hasColorDyn ? pctOf(brush.colorJitterFgBg, 0) : 0;
     const explicitProps = {
       strokeSpacing: spacing,
       propertiesMaxSize: EXTRA.maxSizePct,
@@ -665,7 +699,26 @@
       renderingFlow: Math.max(0, Math.min(100, flow)),
       grainDepth: Math.max(0, Math.min(100, depth)),
       grainScale: EXTRA.grainScale,
+      grainBrightness: texBrightGo,
+      grainContrast: texContrastGo,
+      grainDepthMin: brush.grainDepthMinimum === undefined ? undefined : pctOf(brush.grainDepthMinimum, 0),
+      grainDepthJitter: brush.grainDepthJitter === undefined ? undefined : pctOf(brush.grainDepthJitter, 0),
+      grainOffsetJitterSwitch: brush.textureOffsetJitter === undefined ? undefined : (brush.textureOffsetJitter ? 1 : 0),
       shapeScatter: scatter,
+      shapeRoundnessJitter: brush.roundnessJitterPct === undefined ? undefined : Math.max(0, Math.min(100, Math.round(Number(brush.roundnessJitterPct) || 0))),
+      dynamicsJitterSize: sizeJitVal === undefined ? undefined : Math.max(0, Math.min(100, Math.round(Number(sizeJitVal) || 0))),
+      dynamicsJitterAlpha: opJitVal === undefined ? undefined : Math.max(0, Math.min(100, Math.round(Number(opJitVal) || 0))),
+      dynamicsSpeedSize: brush.speedSizePct === undefined ? undefined : Math.max(0, Math.min(100, Math.round(Number(brush.speedSizePct) || 0))),
+      dynamicsSpeedAlpha: brush.speedOpacityPct === undefined ? undefined : Math.max(0, Math.min(100, Math.round(Number(brush.speedOpacityPct) || 0))),
+      stabilizationNumber: brush.smoothingStrength === undefined ? undefined : pctOf(brush.smoothingStrength, 0),
+      colorDynamicsStampHue: colorKnown ? (colorPerTipOn ? cH : 0) : undefined,
+      colorDynamicsStampSaturation: colorKnown ? (colorPerTipOn ? cS : 0) : undefined,
+      colorDynamicsStampLightness: colorKnown ? (colorPerTipOn ? cL : 0) : undefined,
+      colorDynamicsStampSecondaryColor: colorKnown ? (colorPerTipOn ? c2 : 0) : undefined,
+      colorDynamicsStrokeHue: colorKnown ? (colorPerTipOn ? 0 : cH) : undefined,
+      colorDynamicsStrokeSaturation: colorKnown ? (colorPerTipOn ? 0 : cS) : undefined,
+      colorDynamicsStrokeLightness: colorKnown ? (colorPerTipOn ? 0 : cL) : undefined,
+      colorDynamicsStrokeSecondaryColor: colorKnown ? (colorPerTipOn ? 0 : c2) : undefined,
       strokeJitter: Math.max(0, Math.min(200, Math.round(EXTRA.jitterPct || 0))),
       strokeFallOff: Math.max(0, Math.min(100, Math.round(EXTRA.falloffPct || 0))),
       pencilPressureSize: brush.pressureSize === undefined ? undefined : (brush.pressureSize ? 100 : 0),

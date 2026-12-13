@@ -90,9 +90,9 @@
      会跳过本次已写出的字段号，不会重复。 */
   const BRU_KNOWN_FIELDS = new Set([
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-    28, 29, 31, 32, 33, 35, 36, 37, 41, 42, 43, 44, 47, 49, 50, 51, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+    28, 29, 30, 31, 32, 33, 35, 36, 37, 41, 42, 43, 44, 47, 49, 50, 51, 56, 57, 58, 59, 60, 61, 62, 63, 64,
     65, 67, 74, 77, 78, 79, 80, 81, 82, 83, 84, 87, 90, 92, 93, 94, 95, 96, 97, 99, 100, 101, 103,
-    104, 105, 106, 107, 108, 109, 115, 117, 119, 120, 121, 122, 123, 125, 129, 134, 135, 136, 138, 139, 158
+    104, 105, 106, 107, 108, 109, 115, 117, 119, 120, 121, 122, 123, 125, 126, 127, 129, 130, 134, 135, 136, 137, 138, 139, 158
   ]);
 
   // The engine distinguishes missing fields from explicit defaults on
@@ -239,6 +239,7 @@
     // Native texture panel stores “apply texture to each tip” inverted.
     if (b.bruTexturePerTip === false) parts.push(u8arr(fVarint(99, 1)));
     if (!absent.has(29) && (!omitted.has(29) || b.textureInverted)) parts.push(u8arr(fVarint(29, b.textureInverted ? 1 : 0))); // REVERSETEX
+    if (b.textureOffsetJitter) parts.push(u8arr(fVarint(30, 1))); // USETEXOFFSET
     /* 【第206轮 R204-02（作者：Claude）】f35 必须写 **varint**（wire type 0），不是 float。
        依据：bru_标定 / 样本 / pressure193 / 官方小方块等 165 份原生 BRU 的 f35 全部是 varint（如 `98 02 64` = 100）；
        全字段 wire type 对照里，我们写出的字段只有 f35 与原生不符。App 用 protobuf 读，类型不符的字段按未知字段
@@ -456,9 +457,13 @@
     if (fingerPressVal > 1e-6) parts.push(u8arr(fF32(117, fingerPressVal))); // FINGERPRESSURE
     /* f134 = 淡入淡出。**1 = 关闭（反相）**，不写 = 开启。
        标定：s6(开)→s7(误触关) 出现 `f134: — → 1`；s10(关)→s11(开) 又变回 `1 → —`。 */
+    if (b.flipXJitter) parts.push(u8arr(fVarint(126, 1)));      // SHAPEDYNAMICFLIPX
+    if (b.flipYJitter) parts.push(u8arr(fVarint(127, 1)));      // SHAPEDYNAMICFLIPY
+    if ((b.roundnessJitterPct || 0) > 0) parts.push(u8arr(fF32(130, Math.max(0, Math.min(1, b.roundnessJitterPct / 100))))); // ROUNDNESSDYNAMIC
     if (!fadeInOutOn) parts.push(u8arr(fVarint(134, 1)));       // FADEOFF
     parts.push(u8arr(fF32(135, Number.isFinite(b._bruF135) ? b._bruF135 : maxSize / 500))); // BRUWMAXSCALE
     parts.push(u8arr(fF32(136, Number.isFinite(b._bruF136) ? b._bruF136 : size / maxSize))); // BRUWSCALE
+    if (b.minRoundnessRatio !== undefined && Number.isFinite(Number(b.minRoundnessRatio))) parts.push(u8arr(fF32(137, Math.max(0.01, Math.min(1, Number(b.minRoundnessRatio)))))); // ROUNDNESSMIN
     /* f138 / f139 = 大小压力·压力影响 / 流量压力·压力影响，取值为 `面板%/100 − 1`（-2..0）。
        标定：s3→s3b `-1 → -1.5`（0%→-50%）、s3b→s3c `-1.5 → -0.51`（-50%→49%）；
        s3c→s4 出现 `f138: — → -1`。面板 100%（默认）时值为 0，App 省略不写。 */
@@ -853,15 +858,15 @@
   }
 
   /* Block-driven multi-brush reader. Fallbacks keep older/odd containers readable. */
-  function parseBru(bytes) {
-    const steps = parseBruSteps(bytes);
+  function parseBru(bytes, parseOpts) {
+    const steps = parseBruSteps(bytes, parseOpts);
     let step = steps.next();
     while (!step.done) step = steps.next();
     return step.value;
   }
 
   // 只报告物理记录。末尾解析双笔关系时的临时副笔不进入预览。
-  function* parseBruSteps(bytes) {
+  function* parseBruSteps(bytes, parseOpts) {
     if (!isBru(bytes)) throw new Error('不是画世界Pro .bru 文件');
     const version = util.u32(bytes, 6);
     const totalSize = util.u32(bytes, 10);
@@ -892,7 +897,7 @@
       const rawMeta = embeddedMeta || bytes.subarray(metaStart, metaEnd);
       const fields = readFields(rawMeta, 0, rawMeta.length);
       const o = fieldsToObj(fields);
-      // 字段语义依据实机标定：D:\dsh项目\笔刷\bru_标定\字段映射.md
+      // 字段语义依据实机标定：画世界字段映射记录
       const num = (v, dflt) => (typeof v === 'number' && isFinite(v) ? v : dflt);
       const name = o[3] ? util.utf8Decode(o[3]) : '';
       const size = num(o[8], 100);
@@ -985,8 +990,12 @@
       if (pngStart >= 0 && pngEnd > pngStart) {
         try {
           rawTipPng = bytes.slice(pngStart, pngEnd);
-          const im = decodeBrushImage(rawTipPng);
-          tip = { w: im.width, h: im.height, rgba: im.rgba };
+          if (parseOpts && parseOpts._predecodedTip && brushes.length === 0) {
+            tip = parseOpts._predecodedTip;
+          } else {
+            const im = decodeBrushImage(rawTipPng);
+            tip = { w: im.width, h: im.height, rgba: im.rgba };
+          }
         } catch (e) {
           rawTipPng = null;
           warnings.push('第 ' + (brushes.length + 1) + ' 支笔刷图像解码失败（可能为 JPEG 纹理）');
@@ -1066,6 +1075,10 @@
         angleJitterDeg: angleJitterDeg,
         bruRotationMode: Math.max(0, Math.min(4, Math.round(num(o[115], o[19] ? 1 : 0)))),
         roundness: roundnessPct,
+        roundnessJitterPct: o[130] === undefined ? 0 : Math.max(0, Math.min(100, num(o[130], 0) * 100)),
+        minRoundnessRatio: o[137] === undefined ? undefined : Math.max(0.01, Math.min(1, num(o[137], 0.25))),
+        flipXJitter: !!o[126],
+        flipYJitter: !!o[127],
         hardness: hardnessPct / 100,
         smoothingStrength: smoothingStrength,
         bruUuid: bruUuid,
@@ -1098,6 +1111,7 @@
         bruShapeRgbOpacity: !!(o[42] && typeof o[42] === 'object' && (o[42][1] === 1 || o[42][1] === true)),
         texAssetId: o[6] instanceof Uint8Array ? util.utf8Decode(o[6]).replace(/\u0000+$/, '') : undefined,
         textureInverted: !!o[29],
+        textureOffsetJitter: !!o[30],
         textureScale: texScale,
         textureBrightness: texBrightness,
         textureContrast: texContrast,

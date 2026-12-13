@@ -21,7 +21,6 @@
     <div class="logo"><img src="img/icon-192.png" alt=""></div>
     <div class="brand-text">
       <h1>笔刷转换器</h1>
-      <span class="brand-sub">纯本地离线 · 跨软件笔刷互转</span>
     </div>
   </div>
   <div class="actions">
@@ -66,7 +65,6 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </div>
         <p class="dz-title">拖入笔刷文件到此处，或点击选择</p>
-        <p class="dz-sub">支持多选文件、文件夹或 ZIP 压缩包（自动保留子文件夹分组）</p>
         <div class="dz-formats" aria-hidden="true">
           <span>Procreate</span><span>画世界Pro</span><span>Photoshop</span><span>CSP / 优动漫</span><span>天生会画</span><span>Krita</span><span>SAI2</span><span>GIMP</span>
         </div>
@@ -127,6 +125,7 @@
           <option value="512">512 px（均衡）</option>
           <option value="1024">1024 px（高清）</option>
           <option value="2048" selected>2048 px（原图高清 · 推荐）</option>
+          <option value="5000">5000 px（PS/ABR 大图）</option>
         </select>
       </div>
       <div class="opt">
@@ -167,7 +166,6 @@
                       <option value="1" selected>内嵌单支（原生3.0，推荐）</option>
                       <option value="0">主笔+辅助条目（旧写法）</option>
                     </select>
-                    <div class="hint">旧写法会在列表里多出一支辅助笔刷</div>
                   </div>
                   <div class="opt">
                     <label>单独文件模式下的双笔刷</label>
@@ -175,7 +173,6 @@
                       <option value="1" selected>输出主笔+第二支（原生双重笔刷）</option>
                       <option value="0">合成进单一笔尖</option>
                     </select>
-                    <div class="hint">只在「每支笔刷单独文件」时生效</div>
                   </div>
                   <div class="opt">
                     <label>真纹理（纹理层）</label>
@@ -184,7 +181,6 @@
                       <option value="auto">开：叠加内置沙纸（真颗粒）</option>
                       <option value="pt24">开：沙纸（细颗粒）</option>
                     </select>
-                    <div class="hint">开启后建议先下载下面的纹理库</div>
                   </div>
                   <div class="opt">
                     <label>笔迹浓度</label>
@@ -199,7 +195,6 @@
                       <option value="outline" selected>自动加深色描边（默认）</option>
                       <option value="off">不加（保持原样）</option>
                     </select>
-                    <div class="hint">画世界没有焦边，用双笔模拟：芯跟画笔颜色，框固定深色</div>
                   </div>
                   <div class="opt">
                     <label>笔尖边缘软硬</label>
@@ -209,7 +204,6 @@
                       <option value="1.4">略软：边缘过渡变宽</option>
                       <option value="2">很软：边缘更柔和</option>
                     </select>
-                    <div class="hint">仅作用于 Procreate → 画世界：数值越大边缘过渡越柔和</div>
                   </div>
                 </div>
               </div>
@@ -222,7 +216,6 @@
                       <option value="pattern" selected>PAT 自动关联（默认，可调纹理）</option>
                       <option value="bake">烘焙进笔尖 + 附纹理合集（备用）</option>
                     </select>
-                    <div class="hint">自动关联：先在 PS 导入 PAT，再导入笔刷</div>
                   </div>
                 </div>
               </div>
@@ -238,7 +231,6 @@
                       <option value="30">30</option>
                       <option value="45">45</option>
                     </select>
-                    <div class="hint">原笔刷没有散布信息时用这个值</div>
                   </div>
                 </div>
               </div>
@@ -277,7 +269,6 @@
                     <option value="on" selected>开启（默认，同格式字节级保留）</option>
                     <option value="off">关闭（强制重建笔刷）</option>
                   </select>
-                  <div class="hint">同格式转同格式时不重新生成，保留原文件</div>
                 </div>
                 <div class="opt">
                   <label>纹理烘焙进笔尖</label>
@@ -285,7 +276,6 @@
                     <option value="on" selected>开启（烘进笔尖）</option>
                     <option value="off">关闭（纯净笔尖）</option>
                   </select>
-                  <div class="hint">目标格式带不了纹理时，把纹理近似烘进笔尖</div>
                 </div>
                 <div class="opt">
                   <label>双笔刷合成（近似）</label>
@@ -293,7 +283,6 @@
                     <option value="1" selected>开启（无原生双笔刷的目标使用近似）</option>
                     <option value="0">关闭（无原生支持时仅保留主笔）</option>
                   </select>
-                  <div class="hint">目标软件没有双笔刷时：把副笔叠进主笔尖</div>
                 </div>
                 <div class="opt">
                   <label>散布换算系数（× 源值）</label>
@@ -360,7 +349,6 @@
                   <option value="zip" selected>自动打包</option>
                   <option value="files">直接输出文件</option>
                 </select>
-                <div class="hint">直接输出：桌面版选文件夹，安卓存到 下载/画世界笔刷</div>
               </div>
               <div class="opt">
                 <label>每 N 支一个包</label>
@@ -407,7 +395,7 @@
     </section>
 
     <div class="step-head step-head-tight">
-      <div class="step-title"><h2>笔刷预览</h2><p class="step-sub">点击笔刷卡片或笔刷名可取消勾选，支持搜索与特征筛选</p></div>
+      <div class="step-title"><h2>笔刷预览</h2></div>
     </div>
     <div id="previewToolbar" class="preview-toolbar card" hidden>
       <div class="pt-left">
@@ -430,7 +418,6 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/></svg>
       </div>
       <div class="empty-title">暂无已加载笔刷</div>
-      <div class="empty-sub">在上方拖入或选择笔刷包后，可在此预览笔尖、筛选并选择性导出</div>
     </section>
   </section>
   </div>
@@ -448,7 +435,6 @@
         <div id="studioDrop" class="studio-drop">
           <button type="button" id="studioPick" class="btn ghost">选择图片</button>
           <input id="studioFile" type="file" accept=".png,.jpg,.jpeg,.webp" multiple hidden>
-          <p class="hint">可同时选择或拖入多张 PNG、JPG、WebP</p>
         </div>
         <label class="opt studio-queue" for="studioQueue"><span id="studioCount">笔刷列表 · 0 支</span>
           <select id="studioQueue" size="4" disabled></select>
@@ -484,7 +470,6 @@
           <button type="button" id="studioClear" class="btn ghost" disabled>清空画布</button>
         </div>
         <canvas id="studioTrial" width="1200" height="480" aria-label="用鼠标、触控笔或手指试画"></canvas>
-        <p class="hint">在画布上拖动，预览笔刷的大致效果。</p>
       </section>
     </div>
     <section class="studio-panel studio-export card" aria-label="制作与打包">

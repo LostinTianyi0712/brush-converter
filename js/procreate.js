@@ -1198,7 +1198,7 @@
     }
     const gray = new Uint8Array(w * h);
     for (let k = 0; k < w * h; k++) gray[k] = rgba[k * 4 + 3];
-    return { png: png.encodeGray(w, h, gray), w, h };
+    return { png: png.encodeGray(w, h, gray, w * h >= 128 * 128 ? 1 : undefined), w, h };
   }
 
   function thumbPng(tip, opts) {
@@ -1236,7 +1236,7 @@
         }
       }
     }
-    return png.encode(W, H, bg);
+    return png.encode(W, H, bg, 1);
   }
 
   /* 圆头笔尖（给没有 Shape 的默认圆头笔刷做缩略图） */
@@ -1286,7 +1286,7 @@
   function sourceShapePng(w, h, rgba) {
     const scale=Math.min(1,2048/Math.max(w,h));
     const width=Math.max(1,Math.round(w*scale)),height=Math.max(1,Math.round(h*scale));
-    return png.encode(width,height,png.resize(rgba,w,h,width,height));
+    return png.encode(width,height,png.resize(rgba,w,h,width,height), width * height >= 128 * 128 ? 1 : undefined);
   }
 
   function encodeNormalizedGrain(w, h, rgba) {
@@ -1300,7 +1300,7 @@
       const a = buf[o + 3];
       gray[i] = a === 255 ? lum : Math.round((lum * a) / 255);
     }
-    return png.encodeGray(side, side, gray);
+    return png.encodeGray(side, side, gray, side * side >= 128 * 128 ? 1 : undefined);
   }
 
   function nativeGrayPng(header) {
@@ -1611,13 +1611,13 @@
         if (brush.textureBrightness === undefined) return D.textureBrightness;
         const raw = (brush.source === 'bru' && brush.textureBrightness < 0) ? 51 + brush.textureBrightness : brush.textureBrightness;
         const v = raw / 100;
-        return brush.source === 'procreate' ? Math.max(-1, Math.min(1, v)) : Math.max(0, Math.min(1, v));
+        return (brush.source === 'procreate' || brush.source === 'abr' || brush.source === 'gopaint') ? Math.max(-1, Math.min(1, v)) : Math.max(0, Math.min(1, v));
       })(),
       textureContrast: (function () {
         if (brush.textureContrast === undefined) return D.textureContrast;
         const raw = (brush.source === 'bru' && brush.textureContrast < 0) ? 100 + brush.textureContrast : brush.textureContrast;
         const v = raw / 100;
-        return brush.source === 'procreate' ? Math.max(-1, Math.min(1, v)) : Math.max(0, Math.min(1, v));
+        return (brush.source === 'procreate' || brush.source === 'abr' || brush.source === 'gopaint') ? Math.max(-1, Math.min(1, v)) : Math.max(0, Math.min(1, v));
       })(),
       textureRotation: brush.textureRotation || 0,
       // 新建 archive 的 Shape.png 写的是已烘焙像素（含源「反转」），不能再让 Procreate 反相一次

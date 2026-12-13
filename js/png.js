@@ -179,7 +179,9 @@
        并逐字节打分（2048² RGBA 每张要扫 5×8M 次）。大图相邻行高度相似，整图同一种滤波体积只差几个
        百分点，但省掉 4/5 的扫描；小图（<512²）继续逐行择优，**保证既有黄金样本字节不变**。
        任何 PNG 行滤波都是无损的（解码按行逆变换），像素一定还原。 */
-    const adaptiveAllRows = (width * height) < 512 * 512;
+    const adaptiveAllRows = (level !== undefined && level <= 3)
+      ? (width * height) < 128 * 128
+      : (width * height) < 512 * 512;
     let forced = -1;
     let cand = null;
     if (!adaptiveAllRows) {

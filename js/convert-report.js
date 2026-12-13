@@ -23,9 +23,9 @@
           '# 自动把 .abr 放进 Brushes、把 .pat 放进 Patterns（PS 启动时自动加载，无需手动导入）',
           '$roots = @()',
           '$roots += Join-Path $env:APPDATA "Adobe"',
-          '$roots += "C:\Program Files\Adobe"',
-          '$roots += "D:\Program Files\Adobe"',
-          '$roots += "H:\ps"',
+          '$roots += Join-Path $env:ProgramFiles "Adobe"',
+          'if (${env:ProgramFiles(x86)}) { $roots += Join-Path ${env:ProgramFiles(x86)} "Adobe" }',
+          '$roots = $roots | Select-Object -Unique',
           'foreach ($root in $roots) {',
           '  if (-not (Test-Path $root)) { continue }',
           '  $psDirs = Get-ChildItem $root -Directory -Recurse -Depth 2 -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "Adobe Photoshop*" }',
@@ -812,7 +812,8 @@
           /* 【第190轮】内置纹理库补位要在参数报告里明说：只有 textureGray 带
              builtinTexture 时才加这一行；源文件自带像素（_patternPixels / grain 等）
              与无纹理都不加，避免把用户自己的纹理误标成「画世界自带」。 */
-          const texSrc = textureGray(b);
+          const texSrc = b.texAssetId && !b._patternPixels && !b._grainRgba && !(b.grain && b.grain.rgba)
+            ? textureGray(b) : null;
           if (texSrc && texSrc.builtinTexture) {
             lines.push('     纹理：内置库 ' + texSrc.builtinTexture + '（画世界自带，非源文件自带像素）');
           }

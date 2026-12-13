@@ -336,10 +336,13 @@
     "974x607:5a73d080bf01b791a7f9216a16a727be": "pt156"
   };
 
+  const knownSizes = new Set(Object.keys(KNOWN_SIGS).map(function (key) { return key.split(':')[0]; }));
+
   /** 只查预计算表的精确反查：命中返回 ptN，否则 null。不解码库、不依赖库是否已下载。 */
   function matchKnown(w, h, grayArr) {
     const W = w | 0, H = h | 0;
     if (!(W > 0 && H > 0) || !grayArr || grayArr.length !== W * H) return null;
+    if (!knownSizes.has(W + 'x' + H)) return null;
     const m = md5Of(grayArr);
     if (!m) return null;
     const id = KNOWN_SIGS[W + 'x' + H + ':' + m];

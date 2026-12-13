@@ -285,13 +285,65 @@
     if (props.doubleBrushSwitch !== undefined) out.dualOn = !!props.doubleBrushSwitch;
     if (props.doubleBrushBlendMode !== undefined) out.dualBlendMode = Number(props.doubleBrushBlendMode);
     if (props.doubleBrushOutline !== undefined) out.dualOutline = !!props.doubleBrushOutline;
-    if (props.dynamicsJitterSize !== undefined) out.jitterSizePct = Number(props.dynamicsJitterSize);
-    if (props.dynamicsJitterAlpha !== undefined) out.jitterOpacityPct = Number(props.dynamicsJitterAlpha);
+    if (props.dynamicsJitterSize !== undefined) {
+      out.jitterSizePct = Number(props.dynamicsJitterSize);
+      out.sizeJitterPct = Math.max(0, Math.min(100, Number(props.dynamicsJitterSize)));
+    }
+    if (props.dynamicsJitterAlpha !== undefined) {
+      out.jitterOpacityPct = Number(props.dynamicsJitterAlpha);
+      out.opacityJitterPct = Math.max(0, Math.min(100, Number(props.dynamicsJitterAlpha)));
+    }
     if (props.dynamicsSpeedSize !== undefined) out.speedSizePct = Number(props.dynamicsSpeedSize);
     if (props.dynamicsSpeedAlpha !== undefined) out.speedOpacityPct = Number(props.dynamicsSpeedAlpha);
+    if (props.shapeRoundnessJitter !== undefined) out.roundnessJitterPct = Math.max(0, Math.min(100, Number(props.shapeRoundnessJitter)));
+    if (props.grainBrightness !== undefined) out.textureBrightness = Number(props.grainBrightness);
+    if (props.grainContrast !== undefined) out.textureContrast = Number(props.grainContrast);
+    if (props.grainDepthMin !== undefined) out.grainDepthMinimum = Math.max(0, Math.min(1, Number(props.grainDepthMin) / 100));
+    if (props.grainDepthJitter !== undefined) out.grainDepthJitter = Math.max(0, Math.min(1, Number(props.grainDepthJitter) / 100));
+    if (props.grainOffsetJitterSwitch !== undefined) out.textureOffsetJitter = !!props.grainOffsetJitterSwitch;
+    if (props.stabilizationNumber !== undefined) out.smoothingStrength = Math.max(0, Math.min(1, Number(props.stabilizationNumber) / 100));
+    if (props.renderingWetEdges !== undefined) {
+      const wv = Math.max(0, Math.min(100, Number(props.renderingWetEdges)));
+      out.wetEdgesOn = wv > 0;
+      out.wetEdgesAmount = wv / 100;
+    }
+    if (props.taperPressureHead !== undefined || props.taperPressureTail !== undefined ||
+        props.taperPressureSize !== undefined || props.taperPressureAlpha !== undefined) {
+      const th = Math.max(0, Math.min(1, Number(props.taperPressureHead || 0) / 100));
+      const tt = Math.max(0, Math.min(1, Number(props.taperPressureTail || 0) / 100));
+      const ts = Math.max(0, Math.min(1, Number(props.taperPressureSize || 0) / 100));
+      const ta = Math.max(0, Math.min(1, Number(props.taperPressureAlpha || 0) / 100));
+      out.taperStartLength = th;
+      out.taperEndLength = tt;
+      out.taperSize = ts;
+      out.taperOpacity = ta;
+      out.taperOn = (th > 0 || tt > 0) && (ts > 0 || ta > 0);
+    }
     const colorDyn = {};
     for (const k of Object.keys(props)) if (/^colorDynamics/i.test(k)) colorDyn[k] = props[k];
-    if (Object.keys(colorDyn).length) out.gopaintColorDynamics = colorDyn;
+    if (Object.keys(colorDyn).length) {
+      out.gopaintColorDynamics = colorDyn;
+      const stH = Math.max(0, Math.min(100, Number(colorDyn.colorDynamicsStampHue || 0))) / 100;
+      const stS = Math.max(0, Math.min(100, Number(colorDyn.colorDynamicsStampSaturation || 0))) / 100;
+      const stL = Math.max(0, Math.min(100, Number(colorDyn.colorDynamicsStampLightness || 0))) / 100;
+      const st2 = Math.max(0, Math.min(100, Number(colorDyn.colorDynamicsStampSecondaryColor || 0))) / 100;
+      const skH = Math.max(0, Math.min(100, Number(colorDyn.colorDynamicsStrokeHue || 0))) / 100;
+      const skS = Math.max(0, Math.min(100, Number(colorDyn.colorDynamicsStrokeSaturation || 0))) / 100;
+      const skL = Math.max(0, Math.min(100, Number(colorDyn.colorDynamicsStrokeLightness || 0))) / 100;
+      const sk2 = Math.max(0, Math.min(100, Number(colorDyn.colorDynamicsStrokeSecondaryColor || 0))) / 100;
+      const hasStamp = stH > 0 || stS > 0 || stL > 0 || st2 > 0;
+      const hasStroke = skH > 0 || skS > 0 || skL > 0 || sk2 > 0;
+      if (hasStamp || hasStroke) {
+        out.colorDynamicsOn = true;
+        out.colorPerTip = hasStamp;
+        out.colorJitterHue = hasStamp ? stH : skH;
+        out.colorJitterSat = hasStamp ? stS : skS;
+        out.colorJitterVal = hasStamp ? stL : skL;
+        out.colorJitterFgBg = hasStamp ? st2 : sk2;
+      } else {
+        out.colorDynamicsOn = false;
+      }
+    }
     out.gopaintPropCount = Object.keys(props).length;
     return out;
   }
@@ -475,8 +527,25 @@
       dualOutline: params.dualOutline,
       jitterSizePct: params.jitterSizePct,
       jitterOpacityPct: params.jitterOpacityPct,
+      sizeJitterPct: params.sizeJitterPct,
+      opacityJitterPct: params.opacityJitterPct,
+      roundnessJitterPct: params.roundnessJitterPct,
       speedSizePct: params.speedSizePct,
       speedOpacityPct: params.speedOpacityPct,
+      smoothingStrength: params.smoothingStrength,
+      wetEdgesOn: params.wetEdgesOn,
+      wetEdgesAmount: params.wetEdgesAmount,
+      taperOn: params.taperOn,
+      taperSize: params.taperSize,
+      taperOpacity: params.taperOpacity,
+      taperStartLength: params.taperStartLength,
+      taperEndLength: params.taperEndLength,
+      colorDynamicsOn: params.colorDynamicsOn,
+      colorPerTip: params.colorPerTip,
+      colorJitterHue: params.colorJitterHue,
+      colorJitterSat: params.colorJitterSat,
+      colorJitterVal: params.colorJitterVal,
+      colorJitterFgBg: params.colorJitterFgBg,
       gopaintColorDynamics: params.gopaintColorDynamics,
       gopaintPropCount: params.gopaintPropCount,
       jitterPct: params.jitter === undefined ? 0 : params.jitter,
@@ -487,6 +556,11 @@
       gopaintPressureCurves: pressureCurves.parameters,
       hasTexture: (params.textureDepth || 0) > 0,
       textureDepth: params.textureDepth || 0,
+      textureBrightness: params.textureBrightness,
+      textureContrast: params.textureContrast,
+      grainDepthMinimum: params.grainDepthMinimum,
+      grainDepthJitter: params.grainDepthJitter,
+      textureOffsetJitter: params.textureOffsetJitter,
       gopaintGrainScale: params.grainScale,
       /* 第206轮 R204-01（作者：Claude）：天生会画纹理整张平铺的画布尺寸与 grain 图分辨率无关（32/64/128 px 三张
          同周期），只由 grainScale 决定：MatePad Pro 12.2 实测平铺边长 ≈ 0.576 × grainScale² 像素
@@ -520,7 +594,36 @@
         falloffPct: params.falloff === undefined ? 0 : params.falloff,
         hasTexture: (params.textureDepth || 0) > 0,
         textureDepth: params.textureDepth || 0,
+        textureBrightness: params.textureBrightness,
+        textureContrast: params.textureContrast,
+        grainDepthMinimum: params.grainDepthMinimum,
+        grainDepthJitter: params.grainDepthJitter,
+        textureOffsetJitter: params.textureOffsetJitter,
         gopaintGrainScale: params.grainScale,
+        sizeJitterPct: params.sizeJitterPct,
+        opacityJitterPct: params.opacityJitterPct,
+        jitterSizePct: params.jitterSizePct,
+        jitterOpacityPct: params.jitterOpacityPct,
+        roundnessJitterPct: params.roundnessJitterPct,
+        speedSizePct: params.speedSizePct,
+        speedOpacityPct: params.speedOpacityPct,
+        smoothingStrength: params.smoothingStrength,
+        wetEdgesOn: params.wetEdgesOn,
+        wetEdgesAmount: params.wetEdgesAmount,
+        taperOn: params.taperOn,
+        taperSize: params.taperSize,
+        taperOpacity: params.taperOpacity,
+        taperStartLength: params.taperStartLength,
+        taperEndLength: params.taperEndLength,
+        colorDynamicsOn: params.colorDynamicsOn,
+        colorPerTip: params.colorPerTip,
+        colorJitterHue: params.colorJitterHue,
+        colorJitterSat: params.colorJitterSat,
+        colorJitterVal: params.colorJitterVal,
+        colorJitterFgBg: params.colorJitterFgBg,
+        dualOn: params.dualOn,
+        dualBlendMode: params.dualBlendMode,
+        dualOutline: params.dualOutline,
         pressureCurve: pressureCurves.global ? JSON.stringify(pressureCurves.global) : null
       },
       source: 'gopaint'

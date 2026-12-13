@@ -253,6 +253,109 @@
       brush.bruTextureBlendMode === undefined && Number(brush.grainBlendMode) === 7);
   };
 
+  // 交错点阵在 (fx, fy) 和 (fx, -fy) 同时有峰。单向斜线缺一峰，
+  // 旋转过的交叉格两峰的轴向频率不一致。只对候选纹理做局部频谱检查。
+  function hasPairedDotPeaks(gray, w, periodX, periodY) {
+    const count = 2048;
+    const values = new Float64Array(count);
+    const xs = new Uint32Array(count), ys = new Uint32Array(count);
+    let seed = 1, sum = 0, sum2 = 0;
+    // 均匀散采，避免规则采样网格和纹理同周期。
+    function coordinate() {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor(seed * w / 4294967296);
+    }
+    for (let i = 0; i < count; i++) {
+      xs[i] = coordinate(); ys[i] = coordinate();
+      const v = gray[ys[i] * w + xs[i]];
+      values[i] = v;
+      sum += v; sum2 += v * v;
+    }
+    const energy = count * sum2 - sum * sum;
+    if (!energy) return false;
+    for (let i = 0; i < count; i++) values[i] -= sum / count;
+    function waves(coords, period) {
+      const center = Math.round(w / period);
+      const radius = Math.min(8, Math.ceil(w * 0.6 / (period * (period - 0.6))));
+      const result = [];
+      for (let k = center - radius; k <= center + radius; k++) {
+        const cos = new Float64Array(count), sin = new Float64Array(count);
+        const step = 2 * Math.PI * k / w;
+        for (let i = 0; i < count; i++) {
+          cos[i] = Math.cos(step * coords[i]);
+          sin[i] = Math.sin(step * coords[i]);
+        }
+        result.push({ cos, sin });
+      }
+      return result;
+    }
+    const horizontal = waves(xs, periodX), vertical = waves(ys, periodY);
+    let strongest = 0, paired = 0;
+    for (const x of horizontal) for (const y of vertical) {
+      let cc = 0, cs = 0, sc = 0, ss = 0;
+      for (let i = 0; i < count; i++) {
+        const a = values[i] * x.cos[i], b = values[i] * x.sin[i];
+        cc += a * y.cos[i]; cs += a * y.sin[i];
+        sc += b * y.cos[i]; ss += b * y.sin[i];
+      }
+      const positive = (cc - ss) ** 2 + (sc + cs) ** 2;
+      const negative = (cc + ss) ** 2 + (sc - cs) ** 2;
+      strongest = Math.max(strongest, positive, negative);
+      paired = Math.max(paired, Math.min(positive, negative));
+    }
+    return paired > 0.01 * energy && paired > 0.25 * strongest;
+  }
+
+  // 交错网点沿横纵轴平移整周期应重合，沿单轴移半周期应错开，
+  // 两轴同时移半周期又重合。只检测密集、近方形的点阵，排除条纹和普通方格。
+  m.staggeredDotScale = function (brush, plain) {
+    const p = brush._params;
+    if (!m.isProcreateHardMixGrain(brush) || !p || Number(p.textureApplication) !== 1 ||
+        Number(p.textureOrientation) !== 1 || !brush._rawGrain || brush._patternPixels ||
+        brush.dualOn || !(brush.textureDepth >= 0.99) || !(brush.textureScale > 0) ||
+        !plain || plain.w !== plain.h || plain.w < 128) return null;
+    const { w, gray } = plain;
+    const maxPeriod = Math.min(48, Math.floor(w / 8));
+    const offsets = new Uint32Array(1024);
+    let sum = 0, sum2 = 0;
+    for (let i = 0; i < offsets.length; i++) {
+      const x = Math.floor((i % 32 + (i >> 5) / 32) * (w - maxPeriod) / 32);
+      const y = Math.floor(((i >> 5) + (i % 32) / 32) * (w - maxPeriod) / 32);
+      offsets[i] = y * w + x;
+      const v = gray[offsets[i]];
+      sum += v; sum2 += v * v;
+    }
+    const energy = sum2 - sum * sum / offsets.length;
+    if (energy < 40 * 40 * offsets.length) return null;
+    function error(delta) {
+      let diff = 0;
+      for (const at of offsets) {
+        const d = gray[at] - gray[at + delta];
+        diff += d * d;
+      }
+      return diff / energy;
+    }
+    function period(step) {
+      for (let k = 6; k <= maxPeriod; k++) {
+        const ek = error(k * step);
+        const eh = error(Math.round(k / 2) * step);
+        // 细点的亚像素偏差会放大整数平移误差。先找候选周期，再独立验证双向频率。
+        if (ek < 0.8 && eh > 1 && ek < eh * 0.4 && (k === maxPeriod || ek <= error((k + 1) * step))) return { k, eh };
+      }
+      return null;
+    }
+    const x = period(1);
+    if (!x) return null;
+    const y = period(w);
+    if (!y || Math.abs(x.k - y.k) > 0.15 * Math.max(x.k, y.k)) return null;
+    const ediag = error(Math.round(y.k / 2) * w + Math.round(x.k / 2));
+    if (ediag > 0.8 || ediag > Math.min(x.eh, y.eh) * 0.4) return null;
+    if (!hasPairedDotPeaks(gray, w, x.k, y.k)) return null;
+    // 第529轮 iPad 3000² 原图：14.93 px × 0.848448 / √2 = 8.95 px，
+    // 固定纹理与笔径无关。画世界同尺寸实绘的横纵周期与原画互换。
+    return Math.max(0.01, Math.min(20, brush.textureScale / Math.SQRT2));
+  };
+
   m.computeGrainUiDepth = function (brush, match) {
     let uiDepth = Math.max(0, Math.min(1, brush.textureDepth === undefined ? 1 : Number(brush.textureDepth) || 0));
     // 主笔移动纹理已烘焙，副笔纸纹又衰减一次。只限制同为模式 8 的深纹双笔。
@@ -393,6 +496,8 @@
   m.compensateTextureContrast = function (brush, match, mappedGrainTone, absent33) {
     if (absent33) return undefined;
     if (match && match.neutralTone) return match.contrastOverride || 0;
+    // 第529轮 F 档只限制过高的正对比度，保留更低的设置和明暗补偿。
+    if (match && match.staggeredDots && mappedGrainTone && mappedGrainTone.contrast > 50) return 50;
     const clampFabricContrast = !!(match && match.grainLayer && brush._params && !brush._bruExtra &&
       Number(brush._params.textureApplication) === 1 && (Number(brush.grainBlendMode) === 8 || Number(brush.grainBlendMode) === 10));
     if (mappedGrainTone) {

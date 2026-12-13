@@ -141,7 +141,7 @@
     let data = f.data;
     let method = 0;
     if (!isPrecompressed(f.data)) {
-      const comp = zlib.deflateRaw(f.data, 9);
+      const comp = zlib.deflateRaw(f.data, 3);
       if (comp.length < f.data.length) {
         data = comp;
         method = 8;
@@ -259,7 +259,7 @@
     for (const f of files) {
       const nameBytes = util.utf8Encode(f.name);
       const crc = util.crc32(f.data);
-      const data = zlib.deflateRaw(f.data, 9);
+      const data = zlib.deflateRaw(f.data, isPrecompressed(f.data) ? 1 : 3);
       const local = new Uint8Array(30 + nameBytes.length);
       const dv = new DataView(local.buffer);
       dv.setUint32(0, 0x04034b50, true);

@@ -126,8 +126,8 @@ main {
 .step-sub { margin: 4px 0 0; color: var(--sub); font-size: 12px; }
 .step-sep { border: 0; border-top: 1px solid var(--line); margin: 0; }
 
-#workspaceMenu { flex: 0 0 44px; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; }
-#workspaceMenu[aria-expanded="true"] { background: var(--bg); border-color: #cbd5e1; }
+#workspaceMenu { flex: 0 0 44px; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 0; background: transparent; box-shadow: none; }
+#workspaceMenu[aria-expanded="true"], #workspaceMenu:hover { color: var(--primary-dark); }
 .menu-bars { width: 18px; height: 2px; background: currentColor; box-shadow: 0 -6px currentColor, 0 6px currentColor; }
 .workspace-shell {
   display: flex; flex: 1; min-width: 0;

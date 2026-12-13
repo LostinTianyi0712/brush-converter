@@ -141,19 +141,23 @@
       _md5K = new Uint32Array(64);
       for (let i = 0; i < 64; i++) _md5K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
     }
-    const msgLen = bytes.length;
-    const withOne = new Uint8Array(((msgLen + 8) >> 6) * 64 + 64);
-    withOne.set(bytes);
-    withOne[msgLen] = 0x80;
+    // 完整分组直接读原视图，只为最后一至两个分组分配填充空间。
+    if (!ArrayBuffer.isView(bytes) || bytes.BYTES_PER_ELEMENT !== 1) bytes = new Uint8Array(bytes);
+    const msgLen = bytes.length, full = msgLen - msgLen % 64;
+    const tail = new Uint8Array(msgLen - full < 56 ? 64 : 128);
+    tail.set(bytes.subarray(full));
+    tail[msgLen - full] = 0x80;
     const totalBits = msgLen * 8;
-    const dv = new DataView(withOne.buffer);
-    const last = withOne.length;
-    dv.setUint32(last - 8, totalBits >>> 0, true);
-    dv.setUint32(last - 4, Math.floor(totalBits / 0x100000000), true);
+    const source = new DataView(bytes.buffer, bytes.byteOffset, msgLen);
+    const padding = new DataView(tail.buffer);
+    padding.setUint32(tail.length - 8, totalBits >>> 0, true);
+    padding.setUint32(tail.length - 4, Math.floor(totalBits / 0x100000000), true);
     let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
     const S = _md5S, K = _md5K;
     const M = new Uint32Array(16);
-    for (let off = 0; off < withOne.length; off += 64) {
+    for (let pos = 0; pos < full + tail.length; pos += 64) {
+      const dv = pos < full ? source : padding;
+      const off = pos < full ? pos : pos - full;
       for (let i = 0; i < 16; i++) M[i] = dv.getUint32(off + i * 4, true);
       let A = a0, B = b0, C = c0, D = d0;
       for (let i = 0; i < 64; i++) {
@@ -162,10 +166,10 @@
         else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) & 15; }
         else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) & 15; }
         else { F = C ^ (B | ~D); g = (7 * i) & 15; }
-        F = (F + A + K[i] + M[g]) >>> 0;
+        F = (F + A + K[i] + M[g]) | 0;
         A = D; D = C; C = B;
         const s = S[i];
-        B = (B + (((F << s) | (F >>> (32 - s))) >>> 0)) >>> 0;
+        B = (B + ((F << s) | (F >>> (32 - s)))) | 0;
       }
       a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
     }
@@ -227,17 +231,27 @@
   /* ---------- misc ---------- */
   u.clamp = function (v, a, b) { return Math.max(a, Math.min(b, v)); };
 
+  // Export-scoped pixel hash cache: only active during a single export call
+  // so in-place pixel edits between calls are always detected.
+  u._pixelHashCache = null;
+  u.withPixelHashCache = function (fn, cache) {
+    if (u._pixelHashCache) return fn();
+    u._pixelHashCache = cache || new WeakMap();
+    try { return fn(); } finally { u._pixelHashCache = null; }
+  };
+
   // Compare editable brush content, including nested curves and in-place pixel
   // edits. Raw containers/bookkeeping are excluded to avoid hashing whole packs.
   // The resulting string also survives Worker structured-clone boundaries.
   u.brushFingerprint = function (brush, initialPixelHashes) {
+    const pixelCache = initialPixelHashes || u._pixelHashCache;
     function value(v) {
       if (!v || typeof v !== 'object') return v;
       if (ArrayBuffer.isView(v)) {
-        let hash = initialPixelHashes && initialPixelHashes.get(v);
+        let hash = pixelCache && pixelCache.get(v);
         if (!hash) {
           hash = u.md5(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
-          if (initialPixelHashes) initialPixelHashes.set(v, hash);
+          if (pixelCache) pixelCache.set(v, hash);
         }
         return ['bytes', v.constructor.name, v.byteLength, hash];
       }

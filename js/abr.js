@@ -16,21 +16,23 @@
     return [6, 7, 9, 10].indexOf(major) >= 0 && util.ascii(bytes, 4, 4) === '8BIM';
   }
 
-  function packbitsDecode(row, out, maxOut) {
-    let i = 0;
-    while (i < row.length && out.length < maxOut) {
-      const n = (row[i] << 24) >> 24; i++;
+  // 直接解到目标行。短行仍报错，越过行末的 run 只保留本行像素。
+  function packbitsDecode(row, out, start, length) {
+    let i = 0, pos = start;
+    const end = start + length;
+    while (i < row.length && pos < end) {
+      const n = (row[i++] << 24) >> 24;
       if (n >= 0) {
-        const count = n + 1;
-        for (let k = 0; k < count && i < row.length && out.length < maxOut; k++) out.push(row[i++]);
+        const count = Math.min(n + 1, row.length - i, end - pos);
+        for (let k = 0; k < count; k++) out[pos++] = row[i++];
       } else if (n !== -128) {
-        const count = 1 - n;
-        // 截断的重复 run 没有可读取的值，不能把 undefined 当成零像素补齐。
         if (i >= row.length) break;
-        const val = row[i++];
-        for (let k = 0; k < count && out.length < maxOut; k++) out.push(val);
+        const next = Math.min(end, pos + 1 - n);
+        out.fill(row[i++], pos, next);
+        pos = next;
       }
     }
+    return pos === end;
   }
 
   function decodeBitmap(pixels, header) {
@@ -44,18 +46,13 @@
     const countsLen = h * 2;
     if (pixels.length < countsLen) return null;
     const out = new Uint8Array(need);
-    let produced = 0;
     let pos = countsLen;
     for (let row = 0; row < h; row++) {
       const cnt = (pixels[row * 2] << 8) | pixels[row * 2 + 1];
       if (pos + cnt > pixels.length) return null;
       const rowData = pixels.subarray(pos, pos + cnt);
       pos += cnt;
-      const rowOut = [];
-      packbitsDecode(rowData, rowOut, w * bpp);
-      if (rowOut.length !== w * bpp) return null;
-      out.set(rowOut, row * w * bpp);
-      produced++;
+      if (!packbitsDecode(rowData, out, row * w * bpp, w * bpp)) return null;
     }
     return { w, h, bpp, data: out };
   }
@@ -176,13 +173,24 @@
       const tip = entries[i - 1].tip;
       if (tip && opts.onBrush) opts.onBrush({ tip, name: '采样 ' + i }, i, total);
       if (Date.now() >= deadline || i === total) {
-        onProgress(total ? i / total : 1, '解析采样 ' + i + '/' + total);
+        onProgress(total ? 0.7 * i / total : 0.7, '解析采样 ' + i + '/' + total);
         await sleep();
         deadline = Date.now() + 12;
       }
       if (opts.shouldCancel && opts.shouldCancel()) throw new Error('已停止本次导入');
     }
-    const result = parse(bytes, { sampEntries: entries });
+    const steps = parseSteps(bytes, { sampEntries: entries });
+    let step = steps.next();
+    while (!step.done) {
+      if (Date.now() >= deadline) {
+        onProgress(step.value.progress, step.value.stage);
+        await sleep();
+        deadline = Date.now() + 12;
+      }
+      if (opts.shouldCancel && opts.shouldCancel()) throw new Error('已停止本次导入');
+      step = steps.next();
+    }
+    const result = step.value;
     onProgress(1, '解析完成');
     return result;
   }
@@ -276,6 +284,13 @@
   }
 
   function parse(bytes, preOpts) {
+    const steps = parseSteps(bytes, preOpts);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  function* parseSteps(bytes, preOpts) {
     if (!isAbr(bytes)) throw new Error('不是有效的 ABR 文件');
     const warnings = [];
     let start, version, subversion;
@@ -295,7 +310,9 @@
     let sampEntries = [];
     let descBlockData = null;
     let pattBlockData = null;
-    let patternRecords = [];
+    const patternRecords = [];
+    const patternSize = blocks.reduce((sum, block) => sum + (block.type === 'patt' ? block.data.length : 0), 0);
+    let patternDone = 0;
     const presets = [];
     for (const blk of blocks) {
       if (blk.type === 'samp') {
@@ -308,7 +325,11 @@
         if (blk.data && blk.data.length) {
           pattBlockData = blk.data;
           /* 【第287轮 R287-01】多个 patt 段要**累加**：以前每遇到一个段就覆盖，只有最后一段生效 */
-          patternRecords = patternRecords.concat(splitPatternBlock(blk.data));
+          for (const record of patternSteps(blk.data)) {
+            patternRecords.push(record);
+            patternDone += record.total;
+            yield { progress: 0.7 + 0.1 * patternDone / patternSize, stage: '解析纹理 ' + patternRecords.length };
+          }
         }
       } else if (blk.type === 'desc') {
         try {
@@ -425,7 +446,11 @@
       const texBlend = desc.getItem(preset, 'textureBlendMode');
       const txtrRef = desc.getItem(preset, 'Txtr');
       const texDepth = desc.unitValue(desc.getItem(preset, 'textureDepth'));
+      const texMinDepth = desc.unitValue(desc.getItem(preset, 'minimumDepth'));
+      const texDepthVr = desc.getItem(preset, 'textureDepthDynamics');
       const texScale = desc.unitValue(desc.getItem(preset, 'textureScale'));
+      const texBright = _descNum(desc.getItem(preset, 'textureBrightness'));
+      const texContrast = _descNum(desc.getItem(preset, 'textureContrast'));
       const tiltVr = desc.getItem(preset, 'ttlVr');
       const roundVr = desc.getItem(preset, 'roundnessDynamics');
       const jitterOf = (v) => {
@@ -518,7 +543,7 @@
         dynamicsFadeSteps: (function () {
           const steps = {};
           const vars = {size:szVr,opacity:opVr,angle:angleVr,roundness:roundVr,
-            tilt:tiltVr,scatter:scatterVr,count:countVr,flow:flowVr,color:clVr};   /* 第261轮：clVr 的 fStp 也要进表 */
+            tilt:tiltVr,scatter:scatterVr,count:countVr,flow:flowVr,color:clVr,textureDepth:texDepthVr};   /* 第261轮：clVr 的 fStp 也要进表 */
           Object.keys(vars).forEach(function (key) {
             const value = desc.getItem(vars[key], 'fStp');
             if (typeof value === 'number') steps[key] = value;
@@ -527,8 +552,10 @@
         })(),
         minRoundnessRatio: minRound === undefined ? undefined : minRound / 100,
         minOpacityRatio: controlOpacity ? Math.max(0, Math.min(1, (desc.unitValue(desc.getItem(opVr, 'Mnm ')) === undefined ? 25 : desc.unitValue(desc.getItem(opVr, 'Mnm '))) / 100)) : 1,
-        flipX: !!(flipX === true || (inner && desc.getItem(inner, 'flipX') === true)),
-        flipY: !!(flipY === true || (inner && desc.getItem(inner, 'flipY') === true)),
+        flipX: !!(inner && desc.getItem(inner, 'flipX') === true),
+        flipY: !!(inner && desc.getItem(inner, 'flipY') === true),
+        flipXJitter: !!(useTipDynamics === true && flipX === true),
+        flipYJitter: !!(useTipDynamics === true && flipY === true),
         noise: noiseFlag === true,
         buildUp: buildUpFlag === true,
         wetnessDynamics: wtVr ? jitterOf(wtVr) : undefined,
@@ -547,7 +574,12 @@
         colorJitterPurity: cdPur === undefined ? undefined : cdPur / 100,
         hasTexture: useTexture === true,
         textureDepth: texDepth === undefined ? undefined : texDepth / 100,
+        grainDepthMinimum: texMinDepth === undefined ? undefined : Math.max(0, Math.min(1, texMinDepth / 100)),
+        grainDepthJitter: texDepthVr ? Math.max(0, Math.min(1, jitterOf(texDepthVr) / 100)) : undefined,
+        dynamicsControlTextureDepth: useTexture === true ? readControl(texDepthVr, 'TextureDepth') : null,
         textureScale: texScale === undefined ? undefined : texScale / 100,
+        textureBrightness: texBright === undefined ? undefined : texBright,
+        textureContrast: texContrast === undefined ? undefined : texContrast,
         textureInverted: textureInverted,
         // #56：BlnM 枚举原值（'hght'/'Mltp'/'Nrml'…），跨格式映射见 convert 报告
         textureBlendMode: texBlend && texBlend.type === 'enum' && typeof texBlend.value === 'string' ? texBlend.value : undefined,
@@ -709,14 +741,18 @@
     sampEntries.forEach(function (en) {
       if (en.uuid && en.body) sampleMap.set(en.uuid.toLowerCase(), en.body);
     });
-    brushes.forEach(function (b) {
+    // 同一批的主副笔可能共用采样。只在建基线期间复用哈希，用户编辑后仍重新计算。
+    const pixelHashes = new WeakMap();
+    for (const [index, b] of brushes.entries()) {
       b._allRawSamples = allRawSamples; b._sampleMap = sampleMap;
       b._rawNormalized={};Object.keys(b).forEach(function(k){const v=b[k];if(k[0]!=='_'&&(v===null||['number','boolean','string'].indexOf(typeof v)>=0))b._rawNormalized[k]=v;});
-      b._rawTipState=util.brushFingerprint({tip:b.tip});b._rawDualTipState=util.brushFingerprint({tip:b.dualTip});
-      b._rawDualState=util.brushFingerprint({dualBrush:b.dualBrush,dualOn:b.dualOn,dualBlendMode:b.dualBlendMode});
-      b._rawFadeState=JSON.stringify(b.dynamicsFadeSteps||{});
-      b._rawBrushState=util.brushFingerprint(b);
-    });
+      b._rawTipState = util.brushFingerprint({ tip: b.tip }, pixelHashes);
+      b._rawDualTipState = util.brushFingerprint({ tip: b.dualTip }, pixelHashes);
+      b._rawDualState = util.brushFingerprint({ dualBrush: b.dualBrush, dualOn: b.dualOn, dualBlendMode: b.dualBlendMode }, pixelHashes);
+      b._rawFadeState = JSON.stringify(b.dynamicsFadeSteps || {});
+      b._rawBrushState = util.brushFingerprint(b, pixelHashes);
+      yield { progress: 0.8 + 0.19 * (index + 1) / brushes.length, stage: '整理笔刷 ' + (index + 1) + '/' + brushes.length };
+    }
     if (!brushes.length) {
       for (const en of sampEntries) {
         if (!en.tip) continue;
@@ -777,19 +813,33 @@
     let count = 0;
     for (let idx = 0; idx < items.length; idx++) {
       const it = items[idx];
-      const w = it.w | 0, h = it.h | 0, gray = it.gray;
+      const w = it.w | 0, h = it.h | 0;
+      let gray = it.gray;
       if (!w || !h || !gray || gray.length !== w * h) continue;
+      if (it.flipY) {
+        const tmp = new Uint8Array(gray.length);
+        for (let y = 0; y < h; y++) tmp.set(gray.subarray((h - 1 - y) * w, (h - y) * w), y * w);
+        gray = tmp;
+      }
       const name = String(it.name || '').slice(0, 200);
       const body = [];
-      body.push(new Uint8Array(4)); // u32 0
-      body.push(new Uint8Array(2)); // u16 0
+      body.push(new Uint8Array(4)); // u32 0 (misc)
+      const sp = new Uint8Array(2);
+      new DataView(sp.buffer).setUint16(0, Math.max(1, Math.min(999, Math.round(it.spacingPct || 25))), false);
+      body.push(sp); // u16 spacing
       const chars = name.length + 1; // include NUL
       const cnt = new Uint8Array(4);
       new DataView(cnt.buffer).setUint32(0, chars, false);
       body.push(cnt);
       body.push(utf16be(name + String.fromCharCode(0)));
-      body.push(new Uint8Array([0]));
-      body.push(new Uint8Array(8)); // 4 x i16
+      body.push(new Uint8Array([0])); // antialiasing
+      const bounds16 = new Uint8Array(8); // 4 x i16 (top, left, bottom, right)
+      const b16v = new DataView(bounds16.buffer);
+      b16v.setInt16(0, 0, false);
+      b16v.setInt16(2, 0, false);
+      b16v.setInt16(4, Math.min(32767, h), false);
+      b16v.setInt16(6, Math.min(32767, w), false);
+      body.push(bounds16);
       const rect = new Uint8Array(16);
       const rv = new DataView(rect.buffer);
       rv.setInt32(0, 0, false);
@@ -995,8 +1045,11 @@
   /* 生成一张 256×256 的 RGB 颗粒图案记录（复用 PS 导出的记录前缀，只换像素） */
   /* 把源 ABR 的 patt 块拆成单独图案记录（记录按 4 字节对齐） */
   function splitPatternBlock(data) {
-    const records = [];
-    if (!data) return records;
+    return Array.from(patternSteps(data));
+  }
+
+  function* patternSteps(data) {
+    if (!data) return;
     let at = 0;
     while (at + 16 <= data.length) {
       const len = util.u32(data, at);
@@ -1022,10 +1075,9 @@
       } catch (e) { /* header variant */ }
       const recData = data.subarray(at, at + total);
       const planes = parsePatternPlanes(recData, w, h);
-      records.push({ offset: at, total: total, len: len, mode: mode, w: w, h: h, name: name, id: id, data: recData, planes: planes });
+      yield { offset: at, total: total, len: len, mode: mode, w: w, h: h, name: name, id: id, data: recData, planes: planes };
       at += total;
     }
-    return records;
   }
 
   function parsePatternPlanes(data, w, h) {
@@ -1065,18 +1117,18 @@
         p += 23;
         if (comp === 0) {
           if (p + n * bytes > dataEnd) return null;
-          for (let i = 0; i < n; i++) gray[i] = data[p + i * bytes];
+          if (bytes === 1) gray.set(data.subarray(p, p + n));
+          else for (let i = 0; i < n; i++) gray[i] = data[p + i * bytes];
         } else {
           // All row lengths precede all PackBits row payloads.
+          const row = bytes === 1 ? gray : new Uint8Array(w * bytes);
           const counts = p; p += h * 2;
           if (p > dataEnd) return null;
           for (let y = 0; y < h; y++) {
             const rowLen = util.u16(data, counts + y * 2);
             if (p + rowLen > dataEnd) return null;
-            const row = [];
-            packbitsDecode(data.subarray(p, p + rowLen), row, w * bytes);
-            if (row.length !== w * bytes) return null;
-            for (let x = 0; x < w; x++) gray[y * w + x] = row[x * bytes];
+            if (!packbitsDecode(data.subarray(p, p + rowLen), row, bytes === 1 ? y * w : 0, w * bytes)) return null;
+            if (bytes === 2) for (let x = 0; x < w; x++) gray[y * w + x] = row[x * bytes];
             p += rowLen;
           }
         }
@@ -1325,11 +1377,13 @@
       if (it.dualGray && it.dualW && it.dualH && it.dualUuid) {
         const dualUuid = allocateUuid();
         it._dualUuidResolved = dualUuid;
+        const dUseRle = !!it.rle;
+        const dPixels = dUseRle ? rleEncode(it.dualGray, it.dualW, it.dualH) : it.dualGray;
         const dh = new Uint8Array(301);
         dh[0] = 0x24;
         dh.set(util.utf8Encode(dualUuid).subarray(0, 36), 1);
         dh[38] = 0x01; dh[44] = 0x03;
-        const dEntryLen = 301 + 19 + it.dualGray.length + 8;
+        const dEntryLen = 301 + 19 + dPixels.length + 8;
         dh.set(_u32be(dEntryLen - 49), 45);
         dh.set(_i32be(0), 49); dh.set(_i32be(0), 53);
         dh.set(_i32be(it.dualH), 57); dh.set(_i32be(it.dualW), 61);
@@ -1337,8 +1391,8 @@
         dh.set(_u32be(1), 289);
         dh.set(_u32be(dEntryLen - 305), 293);
         dh[300] = 0x08;
-        const dRect = util.concat([_i32be(0), _i32be(0), _i32be(it.dualH), _i32be(it.dualW), _u16be(8), new Uint8Array([0])]);
-        const dBody = util.concat([dh, dRect, it.dualGray, new Uint8Array(8)]);
+        const dRect = util.concat([_i32be(0), _i32be(0), _i32be(it.dualH), _i32be(it.dualW), _u16be(8), new Uint8Array([dUseRle ? 1 : 0])]);
+        const dBody = util.concat([dh, dRect, dPixels, new Uint8Array(8)]);
         const dPad = ((dBody.length + 3) & ~3) - dBody.length;
         sampParts.push(util.concat([_u32be(dEntryLen), dBody, new Uint8Array(dPad)]));
       }
@@ -1404,7 +1458,7 @@
       const presetItems = [
         _descItem('Nm  ', 'TEXT', _descText(it.name || '')),
         _descItem('Brsh', 'Objc', inner),
-        _descItem('useTipDynamics', 'bool', _descBool(!!(it.pressureSize || it.dynamicsControlSize || it.dynamicsControlAngle || it.dynamicsControlRoundness || it.sizeJitterPct || it.angleJitterDeg || it.roundnessJitterPct || it.tiltJitterPct)))
+        _descItem('useTipDynamics', 'bool', _descBool(!!(it.pressureSize || it.dynamicsControlSize || it.dynamicsControlAngle || it.dynamicsControlRoundness || it.sizeJitterPct || it.angleJitterDeg || it.roundnessJitterPct || it.tiltJitterPct || it.flipXJitter || it.flipYJitter)))
       ];
       const brv = (bVTy, jitter, mnm, parameter) => _descObjc('', 'brVr', [
         _descItem('bVTy', 'long', _u32be(bVTy)),
@@ -1448,6 +1502,12 @@
       }
       if (flowControl || it.flowJitterPct || it.rawPreset)
         presetItems.push(_descItem('prVr', 'Objc', brv(flowControl, it.flowJitterPct, 0, 'flow')));
+      const minDepthPct = Math.round(Math.max(0, Math.min(100, (it.grainDepthMinimum === undefined ? 0 : it.grainDepthMinimum) * 100)));
+      const depthJitterPct = Math.round(Math.max(0, Math.min(100, (it.grainDepthJitter || 0) * 100)));
+      const depthControl = ctlNum(it.dynamicsControlTextureDepth);
+      const texDepthDynObjc = brv(depthControl, depthJitterPct, 0, 'textureDepth');
+      const texBrightVal = Math.max(-150, Math.min(150, Math.round(Number(it.textureBrightness) || 0)));
+      const texContrastVal = Math.max(-50, Math.min(100, Math.round(Number(it.textureContrast) || 0)));
       const pref = (it.patternRef && it.psTexture) ? it.patternRef : null;
       if (pref) {
         presetItems.push(_descItem('useTexture', 'bool', _descBool(true)));
@@ -1455,31 +1515,41 @@
         presetItems.push(_descItem('interpretation', 'bool', _descBool(true)));
         presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'hght'))));
         presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.textureDepth === undefined ? 0.5 : it.textureDepth)) * 100))));
-        presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', 0)));
+        presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
+        presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
         presetItems.push(_descItem('Txtr', 'Objc', _descObjc('', 'Ptrn', [
           _descItem('Nm  ', 'TEXT', _descText('$$$/Presets/Patterns/' + pref.name + '=' + pref.name)),
           _descItem('Idnt', 'TEXT', _descText(pref.id))
         ])));
         presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100))))));
+        presetItems.push(_descItem('textureBrightness', 'long', _i32be(texBrightVal)));
+        presetItems.push(_descItem('textureContrast', 'long', _i32be(texContrastVal)));
       } else if (it.psTexture && patternTpl) {
         presetItems.push(_descItem('useTexture', 'bool', _descBool(true)));
         presetItems.push(_descItem('TxtC', 'bool', _descBool(true)));
         presetItems.push(_descItem('interpretation', 'bool', _descBool(true)));
         presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'Nrml'))));
         presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.textureDepth === undefined ? 0.5 : it.textureDepth)) * 100))));
-        presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', 0)));
+        presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
+        presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
         presetItems.push(_descItem('Txtr', 'Objc', _descObjc('', 'Ptrn', [
           _descItem('Nm  ', 'TEXT', _descText('$$$/Presets/Patterns/' + patternTpl.name + '=' + patternTpl.name)),
           _descItem('Idnt', 'TEXT', _descText(patternTpl.id))
         ])));
         presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100))))));
+        presetItems.push(_descItem('textureBrightness', 'long', _i32be(texBrightVal)));
+        presetItems.push(_descItem('textureContrast', 'long', _i32be(texContrastVal)));
       } else {
         presetItems.push(_descItem('useTexture', 'bool', _descBool(!!(it.rawPreset && it.textureEnabled))));
         // A native preset already owns its pattern reference. Expose fresh scalar
         // values for selected patches without regenerating or replacing Txtr.
         if (it.rawPreset) {
           presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.textureDepth === undefined ? 0.5 : it.textureDepth)) * 100))));
+          presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
+          presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
           presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100))))));
+          presetItems.push(_descItem('textureBrightness', 'long', _i32be(texBrightVal)));
+          presetItems.push(_descItem('textureContrast', 'long', _i32be(texContrastVal)));
         }
       }
       presetItems.push(_descItem('InvT', 'bool', _descBool(!!it.textureInverted)));
@@ -1578,8 +1648,8 @@
         // Photoshop rejects empty brVr objects even when their feature is off.
         // Keep the complete neutral schema required by PS and third-party readers.
         const neutralVariation = brv(0, 0, 0);
-        addDefault('flipX', 'bool', _descBool(!!it.brushFlipX));
-        addDefault('flipY', 'bool', _descBool(!!it.brushFlipY));
+        addDefault('flipX', 'bool', _descBool(!!it.flipXJitter));
+        addDefault('flipY', 'bool', _descBool(!!it.flipYJitter));
         addDefault('brushProjection', 'bool', _descBool(false));
         addDefault('tiltScale', 'UntF', _descUntF('#Prc', 200));
         addDefault('useScatter', 'bool', _descBool(false));
@@ -1587,12 +1657,12 @@
         addDefault('interpretation', 'bool', _descBool(false));
         addDefault('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'Ovrl')));
         addDefault('textureDepth', 'UntF', _descUntF('#Prc', 100));
-        addDefault('minimumDepth', 'UntF', _descUntF('#Prc', 0));
-        addDefault('textureDepthDynamics', 'Objc', neutralVariation);
+        addDefault('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct));
+        addDefault('textureDepthDynamics', 'Objc', texDepthDynObjc);
         addDefault('Txtr', 'Objc', _descObjc('', 'Ptrn', []));
         addDefault('textureScale', 'UntF', _descUntF('#Prc', 32));
-        addDefault('textureBrightness', 'long', _u32be(0));
-        addDefault('textureContrast', 'long', _u32be(0));
+        addDefault('textureBrightness', 'long', _i32be(texBrightVal));
+        addDefault('textureContrast', 'long', _i32be(texContrastVal));
         addDefault('prVr', 'Objc', neutralVariation);
         addDefault('wtVr', 'Objc', neutralVariation);
         addDefault('mxVr', 'Objc', neutralVariation);

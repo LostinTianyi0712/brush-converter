@@ -65,14 +65,10 @@
     }
     const CHUNK = 8 * 1024 * 1024;
     return new Promise(function (resolve, reject) {
-      const parts = [];
+      const out = new Uint8Array(file.size);
       let offset = 0;
       function next() {
         if (offset >= file.size) {
-          const total = parts.reduce(function (n, p) { return n + p.length; }, 0);
-          const out = new Uint8Array(total);
-          let p = 0;
-          parts.forEach(function (b) { out.set(b, p); p += b.length; });
           setProgress(null);
           resolve(out);
           return;
@@ -80,7 +76,10 @@
         const blob = file.slice(offset, Math.min(file.size, offset + CHUNK));
         const fr = new FileReader();
         fr.onload = function () {
-          parts.push(new Uint8Array(fr.result));
+          if (!blob.size || fr.result.byteLength !== blob.size) {
+            setProgress(null); reject(new Error('读取文件不完整')); return;
+          }
+          out.set(new Uint8Array(fr.result), offset);
           offset += blob.size;
           setProgress(Math.min(0.99, offset / file.size), '读取中：' + file.name);
           next();
@@ -95,16 +94,8 @@
   /* ---------------- brush preview canvas ---------------- */
   function tipToCanvas(brush, cv, opts) {
     const tip = brush.tip || BC.convert.synthTip(Object.assign({}, brush, { angle: 0 }), 96);
-    let rgba, w = tip.w, h = tip.h;
-    if (tip.rgba) rgba = tip.rgba;
-    else {
-      const bpp = tip.bpp || 1;
-      rgba = new Uint8Array(w * h * 4);
-      for (let i = 0; i < w * h; i++) {
-        const a = bpp === 2 ? tip.data[i * 2] : tip.data[i];
-        rgba[i * 4] = 255; rgba[i * 4 + 1] = 255; rgba[i * 4 + 2] = 255; rgba[i * 4 + 3] = a;
-      }
-    }
+    const { rgba, w, h } = tip;
+    const bpp = tip.bpp || 1;
     /* 【第182轮】预览降采样：以前按原始尺寸建 canvas 并跑 w*h 次循环，
        一支 2048² 的笔尖就是 419 万次 + 16MB 像素；解析 53 支（黄土笔刷那种 brushset）
        等于 2.2 亿次循环、数百 MB 内存，主线程被占满，界面点两下就没响应。
@@ -126,7 +117,7 @@
         img.data[di] = colorStamp ? rgba[si - 3] : 30;
         img.data[di + 1] = colorStamp ? rgba[si - 2] : 30;
         img.data[di + 2] = colorStamp ? rgba[si - 1] : 30;
-        img.data[di + 3] = coverage ? coverage(si - 3) : rgba[si];
+        img.data[di + 3] = coverage ? coverage(si - 3) : rgba ? rgba[si] : tip.data[(si >> 2) * (bpp === 2 ? 2 : 1)];
       }
     }
     ctx.putImageData(img, 0, 0);
@@ -202,30 +193,29 @@
        以前这里只取 alpha 通道 ⇒ 遮罩整片不透明 ⇒ destination-in 等于没遮 ⇒
        **所有 Procreate 源笔刷的预览都渲染成同一条没有颗粒的「默认笔刷」**（用户 2026-12-03 报的就是这个）。
        改成与烘焙同源的 convert.textureGray（RGB×alpha 的覆盖率），预览才和实际写出的纹理一致。 */
-    const tg = BC.convert && BC.convert.textureGray ? BC.convert.textureGray(brush) : null;
-    if (tg && tg.w > 0 && tg.h > 0) {
+    // 只读取预览实际采样的像素，避免先生成整张灰度图。
+    const pp = brush._patternPixels, g = brush._grainRgba;
+    const invert = brush.textureInverted;
+    if (pp && pp.w > 0) {
+      w = pp.w; h = pp.h;
+      get = function (x, y) {
+        const i = y * w + x, o = i * 3;
+        const v = pp.mode === 3 ? Math.round((pp.data[o] + pp.data[o + 1] + pp.data[o + 2]) / 3) : pp.data[i];
+        return invert ? 255 - v : v;
+      };
+    } else if (g && g.w > 0) {
+      w = g.w; h = g.h;
+      get = function (x, y) {
+        const o = (y * w + x) * 4, a = g.rgba;
+        const v = Math.round((a[o] + a[o + 1] + a[o + 2]) * a[o + 3] / 765);
+        return invert ? 255 - v : v;
+      };
+    } else {
+      const tg = BC.convert.textureGray(brush);
+      if (!tg) return null;
       w = tg.w; h = tg.h;
       get = function (x, y) { return tg.gray[y * w + x]; };
-    } else if (brush.source === 'bru') {
-      const tex = BC.convert.textureGray(brush);
-      if (!tex) return null;
-      w = tex.w; h = tex.h;
-      get = function (x, y) { return tex.gray[y * w + x]; };
-    } else if (brush._grainRgba && brush._grainRgba.w) {
-      w = brush._grainRgba.w; h = brush._grainRgba.h;
-      get = function (x, y) {
-        const o = (y * w + x) * 4;
-        const g = brush._grainRgba.rgba;
-        return Math.round((g[o] + g[o + 1] + g[o + 2]) * g[o + 3] / 765);
-      };
-    } else if (brush._patternPixels && brush._patternPixels.w) {
-      const pp = brush._patternPixels; w = pp.w; h = pp.h;
-      get = function (x, y) {
-        const i = y * w + x;
-        if (pp.mode === 3) { const o = i * 3; return Math.round((pp.data[o] + pp.data[o + 1] + pp.data[o + 2]) / 3); }
-        return pp.data[i];
-      };
-    } else return null;
+    }
     const n = 128;
     const cv = document.createElement('canvas');
     cv.width = n; cv.height = n;
@@ -247,7 +237,15 @@
 
   /* ---------------- rendering ---------------- */
   /* 事前预检：覆盖全部已勾选笔刷；参数级判断不代表视觉还原。 */
-  function updatePrecheck() {
+  let precheckVersion = 0;
+  function schedulePrecheck() {
+    precheckVersion++;
+    clearTimeout(state._precheckT);
+    state._precheckT = setTimeout(updatePrecheck, 120);
+  }
+
+  async function updatePrecheck() {
+    const version = ++precheckVersion;
     const el = $('#precheck');
     if (!el) return;
     const sel = $('#optTarget');
@@ -260,7 +258,21 @@
     }
     if (!brushes.length || !BC.convert.brushLossReport) { el.style.display = 'none'; return; }
     try {
-      const txt = BC.convert.brushLossReport(brushes, [target], getOpts());
+      // SUT 透传依赖整组选中状态。其他目标只汇总逐笔损失，分片让出界面。
+      const opts = getOpts(), reports = [];
+      const batch = target === 'sut' || target === 'udongman_sut' ? brushes.length : 4;
+      let deadline = Date.now() + 8;
+      for (let i = 0; i < brushes.length; i += batch) {
+        if (Date.now() >= deadline || state.converting) {
+          do {
+            await sleep(state.converting ? 150 : 0);
+            if (version !== precheckVersion) return;
+          } while (state.converting);
+          deadline = Date.now() + 8;
+        }
+        reports.push(BC.convert.brushLossReport(brushes.slice(i, i + batch), [target], opts));
+      }
+      const txt = reports.join('\n');
       const lines = txt.split(String.fromCharCode(10));
       const lostLines = lines.filter(function (l) { return l.indexOf('丢失：') >= 0; });
       const names = [];
@@ -412,7 +424,7 @@
       });
     }
     updateConvertButton();
-    if (typeof updatePrecheck === 'function') { clearTimeout(state._precheckT); state._precheckT = setTimeout(updatePrecheck, 120); }
+    schedulePrecheck();
   }
 
   function makeBrushItem(rec, b, bi, fi) {
@@ -452,7 +464,7 @@
       inputEl.checked = checked;
       item.classList.toggle('off', !checked);
       updateConvertButton();
-      if (typeof updatePrecheck === 'function') { clearTimeout(state._precheckT); state._precheckT = setTimeout(updatePrecheck, 120); }
+      schedulePrecheck();
     };
     inputEl.onchange = e => applyToggle(e.target.checked);
     item.addEventListener('click', e => {
@@ -548,8 +560,7 @@
   function refreshFileSummary() {
     emptyEl.style.display = state.files.length ? 'none' : 'block';
     updateConvertButton();
-    clearTimeout(state._precheckT);
-    state._precheckT = setTimeout(updatePrecheck, 120);
+    schedulePrecheck();
   }
 
   function renderImportRecord(rec) {
@@ -850,41 +861,61 @@
     try {
       const el = document.getElementById('optTipSize');
       const v = Number(el && el.value);
-      if (v > 0) cap = Math.max(64, Math.min(2048, v));
+      if (v > 0) cap = Math.max(64, Math.min(5000, v));
     } catch (e) { /* 用默认 512 */ }
     return cap;
   }
   function downsampleParsedTips(parsed) {
     const cap = parsedTipLimit();
     const list = (parsed && parsed.brushes) || [];
+    const resized = new WeakMap();
     let scaled = 0;
     function shrink(t) {
       if (!t || !t.rgba || !t.w || !t.h) return t;
       const side = Math.max(t.w, t.h);
       if (side <= cap) return t;
+      if (resized.has(t)) return resized.get(t);
       const k = cap / side;
       const nw = Math.max(1, Math.round(t.w * k)), nh = Math.max(1, Math.round(t.h * k));
       try {
         const rgba = BC.png.resize(t.rgba, t.w, t.h, nw, nh);
         scaled++;
-        return { w: nw, h: nh, rgba: rgba };
+        const small = { w: nw, h: nh, rgba: rgba };
+        resized.set(t, small);
+        return small;
       } catch (e) { return t; }
     }
-    for (let i = 0; i < list.length; i++) {
-      const b = list[i];
-      if (!b) continue;
-      b.tip = shrink(b.tip);
-      b.dualTip = shrink(b.dualTip);
-      /* 已解出的内嵌副笔/纹理同样收口，避免绕过上限 */
-      if (b.embeddedTips && b.embeddedTips.length) b.embeddedTips = b.embeddedTips.map(shrink);
+    // 只在大批缩图超出时间预算时暂停，小包可以同步完成。
+    const token = state.importToken;
+    let index = 0;
+    function run() {
+      if (token !== state.importToken) return cap;
+      const deadline = Date.now() + 12;
+      while (index < list.length) {
+        const b = list[index++];
+        if (!b) continue;
+        b.tip = shrink(b.tip);
+        b.dualTip = shrink(b.dualTip);
+        if (b.embeddedTips && b.embeddedTips.length) b.embeddedTips = b.embeddedTips.map(shrink);
+        if (index < list.length && Date.now() >= deadline) {
+          setProgress(0.95 + 0.04 * index / list.length, '整理笔尖 ' + index + '/' + list.length);
+          return sleep(0).then(run);
+        }
+      }
+      if (scaled) pushLog('解析后按 ' + cap + 'px 上限压缩了 ' + scaled + ' 张笔尖（防止内存峰值崩溃）');
+      return cap;
     }
-    if (scaled) pushLog('解析后按 ' + cap + 'px 上限压缩了 ' + scaled + ' 张笔尖（防止内存峰值崩溃）');
-    return cap;
+    return run();
   }
 
-  function adoptParsed(rec, bytes, parsed, displayName) {
-    try { rec.tipLimit = downsampleParsedTips(parsed); } catch (e) { pushLog('笔尖压缩失败（继续用原图）：' + ((e && e.message) || e)); }
-    rec.sizeBytes = bytes ? bytes.length : 0;
+  async function adoptParsed(rec, bytes, parsed, displayName) {
+    const token = state.importToken;
+    try {
+      const limit = downsampleParsedTips(parsed);
+      rec.tipLimit = typeof limit === 'number' ? limit : await limit;
+    } catch (e) { pushLog('笔尖压缩失败（继续用原图）：' + ((e && e.message) || e)); }
+    if (token !== state.importToken) return;
+    rec.sizeBytes = bytes && bytes.length || rec.sizeBytes || 0;
     rec.pkgId = BC.util.uid();
     rec.baseName = (displayName || rec.name).replace(/\.[^.]+$/, '').split('/').pop();
     rec.kind = parsed.kind;
@@ -926,7 +957,7 @@
     workerJobs.clear();
     jobs.forEach(function (job) { job.cleanup(); job.reject(new Error(reason)); });
   }
-  function parseViaWorker(name, bytes, opts, onProgress, onPreview) {
+  function parseViaWorker(name, bytes, opts, onProgress, onPreview, transferInput) {
     return new Promise(function (resolve, reject) {
       if (!window.Worker || workerBroken) return reject(new Error('worker unavailable'));
       try {
@@ -949,7 +980,7 @@
           return;
         }
         if (typeof m.progress === 'number') {
-          if (onProgress) onProgress(m.progress);
+          if (onProgress) onProgress(m.progress, m.stage);
           return;
         }
         cleanup();
@@ -962,7 +993,7 @@
       workerJobs.set(id, { reject: reject, cleanup: cleanup });
       w.addEventListener('message', onMsg);
       w.addEventListener('error', onErr);
-      const copy = bytes.slice ? bytes.slice() : new Uint8Array(bytes);
+      const copy = transferInput ? bytes : bytes.slice ? bytes.slice() : new Uint8Array(bytes);
       w.postMessage({ id: id, name: name, bytes: copy, opts: opts || {}, preview: !!onPreview }, [copy.buffer]);
     });
   }
@@ -980,7 +1011,7 @@
   }
 
   /* 画世界内置笔尖库（core/hsj-shapes.js，14MB base64 图）：
-     小包版/未内置该文件的安装包里按需加载——先用上次缓存的字节，再依次试同源、站点绝对地址、
+     安装包不内置该文件，缺库时按需加载——先用上次缓存的字节，再依次试同源、站点绝对地址、
      gh 镜像与 jsDelivr；全都拿不到就提示用户去设置里点「下载笔尖库」。 */
   const HSJ_LIB_KEY = 'hsj';
   let hsjLibState = 'unknown';       // unknown | missing | loading | ready
@@ -1010,7 +1041,7 @@
     }
   }
   /* 本地优先：网页版是 js/hsj-shapes.js，安卓/桌面壳是同包内的 ../core/hsj-shapes.js
-     （精简图库版、原图图库版内置该文件，小包版没有 → 才需要联网下载）。 */
+     （安装包不内置该文件，缺库时按需联网下载）。 */
   function hsjLocalSrc() {
     const scripts = Array.prototype.slice.call(document.scripts || []);
     const inJsDir = scripts.some(function (sc) { return /\/js\/app\.js(\?|$)/.test(sc.src || ''); });
@@ -1516,37 +1547,45 @@
     await hsjTexturesLoading;
   }
 
-  async function parseRecord(rec, displayName, bytes, opts) {
+  async function parseRecord(rec, displayName, bytes, opts, sourceFile) {
     const importToken = state.importToken;
     const shouldCancel = function () { return importToken !== state.importToken; };
     const onPreview = rec.parsing ? function (brush, index, count) {
       if (!shouldCancel()) addLivePreview(rec, brush, index, count);
     } : undefined;
     try {
-      // 已加载的图库可能很大：留在主线程，走分块解析，避免复制整套图库到 Worker。
-      // 注意：导入 .brushset 单文件时 opts 是 null，这里必须自己造对象，否则图库永远传不进去
-      if (state.shapeLib && (!opts || opts.shapeResources !== state.shapeLib)) {
+      // Photoshop 采样不需要图库。其余格式保留主线程图库引用，避免复制整库。
+      const abrInput = /\.abr$/i.test(displayName) && BC.convert.detect(displayName, bytes) === 'abr';
+      if (abrInput) {
+        if (opts && opts.shapeResources) opts = Object.assign({}, opts, { shapeResources: undefined });
+      } else if (state.shapeLib && (!opts || opts.shapeResources !== state.shapeLib)) {
         opts = Object.assign({}, opts || {}, { shapeResources: state.shapeLib });
       }
       const big = bytes && bytes.length > 8 * 1024 * 1024;
-      // 超大文件不用 Worker：结构化克隆会再复制一份，容易 OOM；改用主线程分块解析（会卡但更省内存）
-      const useWorker = !state.shapeLib && big && bytes.length <= 100 * 1024 * 1024 && window.Worker && /^https?:/.test(location.protocol);
+      // 独立 ABR 可移交输入所有权；失败才重读 File，ZIP 内的共享视图不能移交。
+      const transferInput = abrInput && sourceFile instanceof Blob && bytes.byteLength === bytes.buffer.byteLength;
+      const useWorker = !(opts && opts.shapeResources) && big && (transferInput || bytes.length <= 100 * 1024 * 1024) &&
+        window.Worker && !workerBroken && /^https?:/.test(location.protocol);
       if (useWorker) {
         try {
           setProgress(0, '后台解析：' + displayName);
           if (rec.parsing) state.cancelImportWorker = () => killWorker('已停止本次导入');
-          const parsed = await parseViaWorker(displayName, bytes, opts, function (p) {
-            if (!shouldCancel()) setProgress(p, '后台解析：' + displayName);
-          }, onPreview);
+          const parsed = await parseViaWorker(displayName, bytes, opts, function (p, stage) {
+            if (!shouldCancel()) setProgress(p * 0.95, (stage || '后台解析') + '：' + displayName);
+          }, onPreview, transferInput);
           if (shouldCancel()) return;
           setProgress(null);
           await restoreHsjResources(parsed);
           if (shouldCancel()) return;
-          adoptParsed(rec, bytes, parsed, displayName);
+          await adoptParsed(rec, bytes, parsed, displayName);
           return;
         } catch (e) {
           if (shouldCancel()) return;
           clearLivePreview(rec);
+          if (transferInput && !bytes.byteLength) {
+            bytes = await readFileBytes(sourceFile);
+            if (shouldCancel()) return;
+          }
           // #266：以前这里静默回退，用户盯着「后台解析」几分钟后界面又冻结却不知道发生了什么。
           pushLog('WORKER 回退：' + (e && e.message ? e.message : e));
           toast('后台解析未能完成，已改为主线程重新解析（大文件会短暂卡顿）：' + friendlyError(e && e.message ? e.message : e), 9000);
@@ -1559,19 +1598,19 @@
       if ((big || /\.(?:bru|abr|brush|brushset)$/i.test(displayName)) && BC.convert.parseFileAsync) {
         const parsed = await BC.convert.parseFileAsync(displayName, bytes, Object.assign({}, opts, {
           onPreview: onPreview,
-          onProgress: function (p, text) { if (!shouldCancel()) setProgress(p, text + '：' + displayName); },
+          onProgress: function (p, text) { if (!shouldCancel()) setProgress(p * 0.95, text + '：' + displayName); },
           shouldCancel: shouldCancel
         }));
         if (shouldCancel()) return;
         setProgress(null);
         await restoreHsjResources(parsed);
         if (shouldCancel()) return;
-        adoptParsed(rec, bytes, parsed, displayName);
+        await adoptParsed(rec, bytes, parsed, displayName);
       } else {
         const parsed = BC.convert.parseFile(displayName, bytes, opts);
         await restoreHsjResources(parsed);
         if (shouldCancel()) return;
-        adoptParsed(rec, bytes, parsed, displayName);
+        await adoptParsed(rec, bytes, parsed, displayName);
       }
     } catch (e) {
       if (shouldCancel()) return;
@@ -1713,7 +1752,8 @@
         setProgress(null, '解析中：' + f.name + (mb > 100 ? '（大文件，请稍候…）' : ''));
         await sleep(0);
         if (token !== state.importToken) break;
-        await parseRecord(rec, f.name, bytes, opts);
+        if (kind === 'abr') await parseRecord(rec, f.name, bytes, opts, f);
+        else await parseRecord(rec, f.name, bytes, opts);
         if (token !== state.importToken) break;
         rec.parsing = false;
         rec.parseMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
@@ -2956,7 +2996,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.172';
+const APP_VERSION = '2.8.173';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
@@ -3809,7 +3849,7 @@ const UPDATE_ENABLED = false;
     const t = ev.target;
     if (t && (t.tagName === 'SELECT' || t.tagName === 'INPUT')) {
       updateConvertButton();
-      if (typeof updatePrecheck === 'function') updatePrecheck();
+      schedulePrecheck();
     }
   });
   /* 必须等脚本全部求值完再跑：checkForUpdate → updateSources() 会读 SITE_BASE，
@@ -3945,7 +3985,7 @@ const UPDATE_ENABLED = false;
     }
     throw lastErr || new Error('没有可用的更新源');
   }
-  /* 安卓：直接下小包版 APK（发布脚本会把它传到站点的 apk/brushconv-latest.apk）；
+  /* 安卓：直接下最新 APK（发布脚本会把它传到站点的 apk/brushconv-latest.apk）；
      桌面/网页：打开下载页（网页本身就是新版本，点「刷新页面」即可）。 */
   /* 注意：SITE_BASE 的 const 声明在本文件更靠后的位置（TDZ）。这里必须**惰性求值**，
      不能在顶层算好——v2.8.45 写成 `const APK_LATEST = SITE_BASE + ...` 直接在加载时抛
@@ -4250,7 +4290,7 @@ const UPDATE_ENABLED = false;
     if (native && typeof native.shapeLibLength === 'function' && typeof native.shapeLibChunk === 'function') {
       const total = Number(native.shapeLibLength());
       if (total <= 0) {
-        // 小包版（不带图库）不能默默去拉 32MB：直接告知，让用户自己选下载或手动选图库
+        // 安装包不带图库，不能默默去拉 32MB：直接告知，让用户自己选下载或手动选图库
         throw new Error('这个安装包没带内置图库（可在下面下载，或手动选图库文件夹）');
       }
       let source = 'asset';
@@ -4680,7 +4720,7 @@ const UPDATE_ENABLED = false;
      选项区的常驻按钮和缺图笔刷提示里的指引按钮共用这一个流程：
      流式显示下载进度 → 喂给 loadShapeLibrary → 自动 reparse 补回真笔尖。
      #303：精简512（32MB 单文件，推荐）与原图高清（216MB 分 3 卷，浏览器自动合并）两档可选。 */
-  /* 图库包跨会话记忆：小包版/网页每次重开都要重下 32MB 太浪费，下过一次就存 IndexedDB。
+  /* 图库包跨会话记忆：安装包/网页每次重开都要重下 32MB 太浪费，下过一次就存 IndexedDB。
      只存精简档（32MB）；原图 216MB 不存，避免撑爆配额。 */
   const ShapeLibStore = (function () {
     const DB_NAME = 'brushconv-shapelib', STORE = 'packs';
@@ -5711,7 +5751,7 @@ const UPDATE_ENABLED = false;
     }
     refreshShapeLibStoreUI();
     // 桌面 / 安卓：图库包就在程序目录（或 APK 内置），启动就加载，用户什么都不用点（网页版要先下 32MB，改成用到才下）
-    // 小包版 / 网页：如果上次下过精简图库（IndexedDB 缓存），直接恢复，不用每次重下 32MB
+    // 安装包 / 网页：如果上次下过精简图库（IndexedDB 缓存），直接恢复，不用每次重下 32MB
     async function restoreCachedShapeLib() {
       if (state.shapeLib) return;
       if (window.BrushDesktop) return; // 桌面走程序目录
