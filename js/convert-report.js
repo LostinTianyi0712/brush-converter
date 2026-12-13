@@ -195,10 +195,34 @@
           return '未写出（缺少内置笔尖原图，无法烘焙固定翻转）';
         return '近似（固定翻转已烘焙进笔尖资源，角度/圆度继续使用原生参数；笔触待验证）';
       }
+      if (key === 'taperStartLength' || key === 'taperEndLength') {
+        if ((brush.source === 'procreate' && target === 'bru') ||
+            (brush.source === 'bru' && (target === 'brush' || target === 'brushset'))) {
+          return brush.taperOn ? '近似（起收笔滑块刻度近似；实际笔迹长度、手指和笔的差异待验证）' : '未启用';
+        }
+      }
       if (target === 'png' && ['sizePx','spacingPct','opacity','pressureSize','pressureOpacity'].indexOf(key) >= 0)
         return '未写入PNG（此项仅能随附在参数说明中，导入图片后需手动设置）';
       if (['png','gobrush','medibang','mbini','gbr','gih'].indexOf(target) >= 0 && ['angle','roundness','flipX','flipY'].indexOf(key) >= 0)
         return '近似（静态几何已烘焙进笔尖图，旋转/圆度动态未等价写入）';
+      if (target === 'kbundle' && (key === 'minOpacityRatio' || key === 'colorDynamicsOn')) {
+        // 与 Krita 写端共用源曲线优先级和随机分量筛选，不按总开关推断四路全部生效。
+        const native = brush._rawXml && opts.fidelity !== false && !opts.forceRebuild;
+        if (key === 'minOpacityRatio') {
+          if (!brush.pressureOpacity || opts.pressure === false) return '未启用';
+          if (native) return '未单独写入（沿用原生不透明度曲线）';
+          if (krita.sensorPointsFor(brush, 'Opacity')) return '近似（优先采用源曲线，不另写最小值）';
+          const min = brush.minOpacityRatio;
+          if (!Number.isFinite(min) || min < 0 || min > 1) return '未写出（下限超出有效范围）';
+          return '参数映射（Krita 不透明度压感曲线起点，笔触待验证）';
+        }
+        if (native) return '未单独写入（沿用原生颜色设置）';
+        const axes = krita.colorJitterSensors(brush);
+        if (!axes.length) return '未写出（仅支持像素画笔的随机色相、饱和度、亮度和前背景色，未映射压力等驱动）';
+        const labels = { h: '色相', s: '饱和度', v: '亮度', Mix: '前背景色' };
+        const scope = brush.colorPerTip === false ? '逐笔触' : '逐笔尖';
+        return '近似（' + scope + '随机：' + axes.map(a => labels[a.key]).join('、') + '；未映射压力等驱动，笔触待验证）';
+      }
       if (target === 'kbundle' && ['roundness','flipX','flipY'].indexOf(key) >= 0 &&
           !(brush._rawXml && opts.fidelity !== false && !opts.forceRebuild) && brush.tip)
         return '近似（采样笔尖圆度/翻转已烘焙，角度由原生字段表达）';
@@ -420,8 +444,6 @@
         ['毛刷笔尖', 'bristle', function (v) { return v.shapeName === 'flatPoint' ? '平点形（扁凿近似）' : (v.shapeName === 'roundDull' ? '圆钝形' : ('形状' + v.shape)); }],
         ['侵蚀/喷枪笔尖', 'dTips', function (v) { return (v.kind === 'erodible' ? '侵蚀·' : '喷枪·') + (v.shapeName || v.shape); }],
         ['双笔刷', 'dualOn', function () { return '开'; }],
-        /* 【第279轮】锥度起笔/收笔长度：BRU 原生有（f75/f76，0~8 刻度），Procreate/ABR 的单位与语义
-           不同（0~1，且默认值 0.2/0.3），本轮不做换算映射；但**不能静默丢**，进报告里明说。 */
         ['锥度起笔长度', 'taperStartLength', function (v) { return String(Math.round(v * 100) / 100); }],
         ['锥度收笔长度', 'taperEndLength', function (v) { return String(Math.round(v * 100) / 100); }]
       ];
@@ -728,8 +750,6 @@
         ['毛刷笔尖', 'bristle', function (v) { return v.shapeName === 'flatPoint' ? '平点形（扁凿近似）' : (v.shapeName === 'roundDull' ? '圆钝形' : ('形状' + v.shape)); }],
         ['侵蚀/喷枪笔尖', 'dTips', function (v) { return (v.kind === 'erodible' ? '侵蚀·' : '喷枪·') + (v.shapeName || v.shape); }],
         ['双笔刷', 'dualOn', function () { return '开'; }],
-        /* 【第279轮】锥度起笔/收笔长度：BRU 原生有（f75/f76，0~8 刻度），Procreate/ABR 的单位与语义
-           不同（0~1，且默认值 0.2/0.3），本轮不做换算映射；但**不能静默丢**，进报告里明说。 */
         ['锥度起笔长度', 'taperStartLength', function (v) { return String(Math.round(v * 100) / 100); }],
         ['锥度收笔长度', 'taperEndLength', function (v) { return String(Math.round(v * 100) / 100); }]
       ];
@@ -753,7 +773,7 @@
         bru: '规则软网点可写入独立原纹理；匹配到的内置纹理可直接引用。其它自定义纹理按选项烘焙，实际笔触需验证',
         brushset: 'Procreate 原生双笔刷、倾斜/速度分开写出；不同引擎效果需验证',
         brush: 'Procreate 原生双笔刷、倾斜/速度分开写出；不同引擎效果需验证',
-        kbundle: 'Krita 6 元组曲线/颜色率未映射',
+        kbundle: 'Krita 重建时优先保留源压感曲线；颜色随机按像素画笔近似，其他颜色驱动需手动调整',
         gbr: 'GIMP 格式只有「笔尖 + 间距 + 硬度」',
         gih: 'GIMP 管道格式只有「笔尖 + 间距 + 硬度」',
         myb: '当前MyPaint导出不写入自定义采样笔尖、双笔或纹理图；速度/倾斜未映射',

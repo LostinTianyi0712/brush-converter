@@ -304,6 +304,10 @@
     if (b.bruFlowSmooth) parts.push(u8arr(fVarint(67, 1)));      // FLOWSMOOTH
     /* 【第230轮】同 scatter：原生 BRU 有「f74 没写、f77 有值」的笔刷（轻舟「色块平铺」taperOn=false + 尺寸 0.36），
        旧条件只看 taperOn，往返把 0.36 抹成默认 1。改成「开关为真、或任一锥度参数存在」就写出，f74 仍只在为真时写。 */
+    // Cross-format slider values only. Native BRU f75/f76 still pass through
+    // verbatim unless an imported Procreate slider was expressly changed.
+    if (Number.isFinite(b._bruMappedTaperStart)) parts.push(u8arr(fF32(75, b._bruMappedTaperStart)));
+    if (Number.isFinite(b._bruMappedTaperEnd)) parts.push(u8arr(fF32(76, b._bruMappedTaperEnd)));
     if (b.taperOn || b._bruTaperFields) {
       if (b.taperOn) parts.push(u8arr(fVarint(74, 1)));
       /* 【第232轮】逐字段「非默认才写」：否则补上 _bruTaperFields 之后 198 支会多写 f77=1 f78=1，
@@ -1074,6 +1078,9 @@
         bruLegacyDirection: o[19] === undefined ? undefined : !!o[19],
         angleJitterDeg: angleJitterDeg,
         bruRotationMode: Math.max(0, Math.min(4, Math.round(num(o[115], o[19] ? 1 : 0)))),
+        // Native v8/proto31 off omits f115 while leaving f19 stale. Keep the
+        // raw-mode interpretation for BRU round trips, not for PC rendering.
+        _bruModernRotationOff: version === 8 && o[37] === 31 && o[115] === undefined,
         roundness: roundnessPct,
         roundnessJitterPct: o[130] === undefined ? 0 : Math.max(0, Math.min(100, num(o[130], 0) * 100)),
         minRoundnessRatio: o[137] === undefined ? undefined : Math.max(0.01, Math.min(1, num(o[137], 0.25))),

@@ -2030,16 +2030,10 @@
        噪音，把真正重要的警告（丢参数、近似映射）淹掉。用户需要时在目标下拉里单独选。 */
     const ALL_FORMATS = ['bru', 'abr', 'tpl', 'udongman', 'gopaint', 'gopaint_set', 'brushset', 'brush', 'gbr', 'gih',
       'myb', 'kbundle', 'sai2', 'png', 'painter', 'medibang', 'mbini'];
-    const usedFileNames = new Set();
+    const uniqueFile = BC.util.createOutputFileNamer();
     let doneCount = 0;
     let outBytes = 0;
 
-    function uniqueFile(base, ext) {
-      let name = base, k = 2;
-      while (usedFileNames.has((name + ext).toLowerCase())) { name = base + ' (' + k + ')'; k++; }
-      usedFileNames.add((name + ext).toLowerCase());
-      return name + ext;
-    }
     /* 【第190轮】「纹理 PNG」目标：逐支调用 makeTexturePng（它内部会让 textureGray
        兜底到画世界内置纹理库）。没有纹理的笔刷不能静默掉，必须给一条跳过警告。
        输出名走 uniqueFile + sanitizeName，与其它格式完全一致。 */
@@ -2673,18 +2667,10 @@
     // Keep original names, including existing numbered names, across batches.
     const nameKey = name => name.normalize('NFC').toLowerCase();
     const reservedNames = new Set(all.map(f => nameKey(f.name)));
-    const seen = new Set();
+    const uniqueFile = BC.util.createOutputFileNamer(reservedNames);
     all.forEach(function (f) {
-      const key = nameKey(f.name);
-      if (seen.has(key)) {
-        const m = f.name.match(/^(.*?)(\.[^./]+)$/);
-        const base = m ? m[1] : f.name, ext = m ? m[2] : '';
-        let k = 2, candidate;
-        do { candidate = base + ' (' + k++ + ')' + ext; }
-        while (reservedNames.has(nameKey(candidate)) || seen.has(nameKey(candidate)));
-        f.name = candidate;
-      }
-      seen.add(nameKey(f.name));
+      const m = f.name.match(/^(.*?)(\.[^./]+)$/);
+      f.name = m ? uniqueFile(m[1], m[2]) : uniqueFile(f.name);
     });
     const warns = [];
     let done = 0, failedCount = 0, files = 0;
@@ -2996,7 +2982,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.173';
+const APP_VERSION = '2.8.174';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;

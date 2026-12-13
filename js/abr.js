@@ -431,6 +431,7 @@
       const useColorDyn = desc.getItem(preset, 'useColorDynamics');
       const noiseFlag = desc.getItem(preset, 'Nose');
       const buildUpFlag = desc.getItem(preset, 'Rpt ');
+      const wetEdgesFlag = desc.getItem(preset, 'Wtdg');
       const usePose = desc.getItem(preset, 'useBrushPose');
       const wtVr = desc.getItem(preset, 'wtVr');
       const mxVr = desc.getItem(preset, 'mxVr');
@@ -558,6 +559,8 @@
         flipYJitter: !!(useTipDynamics === true && flipY === true),
         noise: noiseFlag === true,
         buildUp: buildUpFlag === true,
+        // Wtdg 只表示开关，缺少时不当成显式关闭；强度由目标格式按既有规则处理。
+        wetEdgesOn: typeof wetEdgesFlag === 'boolean' ? wetEdgesFlag : undefined,
         wetnessDynamics: wtVr ? jitterOf(wtVr) : undefined,
         mixDynamics: mxVr ? jitterOf(mxVr) : undefined,
         poseOn: usePose === true,

@@ -487,6 +487,23 @@
        整块用模板（真实导出「调色刀」）的值覆盖掉源笔刷（原生样本 22~34/119 项被改）。 */
     const props = infoFile ? extractProps(infoFile) : { values: {}, meta: {}, curves: {}, block: null };
     const paramTags = infoFile ? extractParamTags(infoFile) : {};
+    // C018 当前值：三路独立。通用 pressure 是尺寸/不透明度的旧别名，
+    // 流量单独进入控制源（2 = 笔压），不能借开不透明度或尺寸来表达。
+    const pencilSize = props.values.pencilPressureSize;
+    const pencilAlpha = props.values.pencilPressureAlpha;
+    const pencilFlow = props.values.pencilPressureFlow;
+    const pressureSize = pencilSize > 0;
+    const pressureOpacity = pencilAlpha > 0;
+    const pressureAxes = [pencilSize, pencilAlpha, pencilFlow];
+    if (pressureAxes.some(n => n < 0)) {
+      warnings.push('天生会画：负向压感保留在原生属性中，跨格式不按正向压感开启。');
+    }
+    if (pressureAxes.some(n => n > 0 && n < 100)) {
+      warnings.push('天生会画：非满量程压感跨格式按开关近似，不代表响应强度相同。');
+    }
+    if (pencilFlow > 0) {
+      warnings.push('天生会画：流量压感独立于不透明度，只有支持独立流量控制的目标可映射。');
+    }
     if (!shape) warnings.push('该 .gobrush 没有 shape PNG，转换时会生成程序化笔尖');
     warnings.push('天生会画尺寸按300dpi真机近似标定换算为像素（尺寸百分比会取整）；其他DPI、画布缩放和真实压感笔迹仍待核对，可用「整体尺寸倍数」微调');
     // Keep source pixels; logical brush diameter is independent of resolution.
@@ -513,8 +530,10 @@
       hardness: 1,
       angle: 0,
       roundness: 100,
-      pressure: false,
-      pressureSize: false,
+      pressure: pressureSize || pressureOpacity,
+      pressureSize,
+      pressureOpacity,
+      dynamicsControlFlow: pencilFlow === undefined ? undefined : (pencilFlow > 0 ? 2 : 0),
       minSizeRatio: (params.minSizeRatio !== undefined ? params.minSizeRatio : 1),
       minOpacityRatio: (params.minOpacityRatio !== undefined ? params.minOpacityRatio : 1),
       flowPct: (params.flowPct !== undefined ? params.flowPct : 1),
@@ -675,12 +694,9 @@
         };
       }
     }
-    /* 第2/3 步接线（压感组 / 锥度组 / 朝向组 / 混色湿边组）依赖的通用模型字段：
-       一律照抄「刚解析完」的值——原生解析出来是常量（pressureSize=false、angle=0、
-       roundness=100，taperOn / taperSize / smudgeOn / wetEdgesOn 这些根本没有），
-       所以照抄 = 没动过；之后谁真改了这些字段（用户调面板 / 从别的格式转进来），
-       写侧就按映射写。 */
-    ['pressure', 'pressureSize', 'pressureOpacity', 'angle', 'roundness',
+    // 原生基线记录的是刚解析的统一模型，不是另造的默认值。只有对应通道
+    // 真被修改，写侧才覆盖 C018；否则保留原始强度（含负值）。
+    ['pressure', 'pressureSize', 'pressureOpacity', 'dynamicsControlFlow', 'angle', 'roundness',
       'taperOn', 'taperSize', 'taperOpacity', 'taperStartLength', 'taperEndLength',
       'smudgeOn', 'smudgeAmount', 'smudgeSize', 'smudgeOpacity',
       'wetEdgesOn', 'wetEdgesAmount', 'burntEdgesAmount', 'smoothingStrength'

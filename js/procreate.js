@@ -246,6 +246,33 @@
     }
     return { paintSize: 1, maxSize: targetHigh, minSize: pressure ? targetHigh * ratio : 0 };
   }
+  function changedBridgeNumber(value, baseline) {
+    // Keyed archives store float32; the JSON snapshot stores the original JS double.
+    return Number.isFinite(value) && Number.isFinite(baseline) &&
+      Math.abs(value - baseline) > Math.max(1e-6, Math.abs(baseline) * 1e-6);
+  }
+  function bridgeSizeEdits(ex, params, fullSize) {
+    const saved = ex.procreateSize;
+    if (saved && typeof saved === 'object') {
+      const max = changedBridgeNumber(params.maxSize, saved.maxSize);
+      const size = max || changedBridgeNumber(params.minSize, saved.minSize) ||
+        changedBridgeNumber(params.paintSize, saved.paintSize);
+      return {size, max, pressure: changedBridgeNumber(params.dynamicsPressureSize, saved.dynamicsPressureSize)};
+    }
+    // Older exports did not store the native controls. Rebuild the known
+    // bounds, and only discard the exact source diameter for a visible change.
+    if (!(ex.sizePx > 0) || !Number.isFinite(params.plotSpacing)) return {size: false, max: false, pressure: false};
+    const spacing = Number.isFinite(ex.procreatePlotSpacing) ? ex.procreatePlotSpacing : params.plotSpacing;
+    const generated = sizeArchiveParams({
+      source: 'bru', sizePx: ex.sizePx, spacingPct: spacing * 100 * PROCREATE_SPACING_SCALE,
+      minSizeRatio: ex.nativeMinSizeRatio, pressureSize: params.dynamicsPressureSize > 0.05
+    });
+    const expected = nativeSizeDiameter(nativeSizeRange(Object.assign({plotSpacing: spacing}, generated)), 1);
+    const max = changedBridgeNumber(params.maxSize, generated.maxSize);
+    const size = Math.abs(fullSize - expected) > 0.51;
+    return {size, max, pressure: false};
+  }
+
   function roundnessArchiveParam(brush, range) {
     const span = (range.high - range.low) * range.slider;
     if (!(span > 0)) return 1;
@@ -273,7 +300,7 @@
       return {shapeRotation:toRatio(brush._params.shapeRotation,0),shapeAzimuth:!!brush._params.shapeAzimuth};
     }
     const follows=modeEdited ? brush.bruRotationMode===1 : controlEdited ? brush.dynamicsControlAngle===6
-      : brush.bruRotationMode===1 || brush.dynamicsControlAngle===6;
+      : !brush._bruModernRotationOff && (brush.bruRotationMode===1 || brush.dynamicsControlAngle===6);
     return {shapeRotation:follows?1:0,shapeAzimuth:false};
   }
 
@@ -587,8 +614,10 @@
     ));
     const taperSizeV = usePencilTaper ? nv('pencilTaperSize') : nv('taperSize');
     const taperOpacityV = usePencilTaper ? nv('pencilTaperOpacity') : nv('taperOpacity');
-    const taperStartLen = usePencilTaper ? nv('pencilTaperStartLength') : nv('taperStartLength');
-    const taperEndLen = usePencilTaper ? nv('pencilTaperEndLength') : nv('taperEndLength');
+    const taperStartKey = usePencilTaper ? 'pencilTaperStartLength' : 'taperStartLength';
+    const taperEndKey = usePencilTaper ? 'pencilTaperEndLength' : 'taperEndLength';
+    const taperStartLen = nv(taperStartKey);
+    const taperEndLen = nv(taperEndKey);
     const taperOn = taperSizeV > 0.001 || taperOpacityV > 0.001;
     const wetAmount = nv('wetEdgesAmount');
     const smudgeSizeV = nv('smudgeSize'), smudgeOpacityV = nv('smudgeOpacity');
@@ -730,6 +759,9 @@
       taperOpacity: taperOpacityV,
       taperStartLength: taperStartLen,
       taperEndLength: taperEndLen,
+      _pcTaperStartPresent: typeof params[taperStartKey] === 'number' && Number.isFinite(params[taperStartKey]),
+      _pcTaperEndPresent: typeof params[taperEndKey] === 'number' && Number.isFinite(params[taperEndKey]),
+      _pcTaperUsesPencil: usePencilTaper,
       wetEdgesOn: wetAmount > 0.001,
       wetEdgesAmount: wetAmount,
       smudgeOn: smudgeOnV,
@@ -819,6 +851,9 @@
        textureInverted / textureDepth 会被存档里的旧值覆盖回去，f29/f123 全写错。 */
     if (brush._bruExtra) {
       const ex = brush._bruExtra;
+      const edits = bridgeSizeEdits(ex, params, fullSize);
+      brush._bruPcSizeEdited = edits.size || edits.pressure;
+      brush._bruPcMaxSizeEdited = edits.max;
       // 原 BRU 线性值只对应写出时的满档滑块，不能覆盖用户后来调整的画笔不透明度。
       if (paintOpacity === 1 && Number.isFinite(ex.opacity) && Number.isFinite(ex.procreateMaxOpacity) &&
           Math.abs(maxOpacity - ex.procreateMaxOpacity) <= 1e-4) {
@@ -828,19 +863,23 @@
           Math.abs(nv('plotSpacing', 0) - ex.procreatePlotSpacing) <= 1e-4) {
         brush.spacingPct = ex.spacingPct;
       }
-      if (ex.fullMinSizeNoop === true && nv('minSize', 0) <= 1e-4 && nv('dynamicsPressureSize', 0) <= 1e-4) {
+      if (!edits.size && !edits.pressure && ex.fullMinSizeNoop === true &&
+          nv('minSize', 0) <= 1e-4 && nv('dynamicsPressureSize', 0) <= 1e-4) {
         brush.pressureSize = true;
         brush.pressure = true;
         brush.minSizeRatio = Number.isFinite(ex.nativeMinSizeRatio) ? ex.nativeMinSizeRatio : 1;
       }
       if (Number.isFinite(ex.hardness)) brush.hardness = ex.hardness;
-      if (Number.isFinite(ex.maxSizePx)) brush.maxSizePx = ex.maxSizePx;
+      if (!edits.max && Number.isFinite(ex.maxSizePx)) brush.maxSizePx = ex.maxSizePx;
       if (Number.isFinite(ex.scatterPct)) brush.scatterPct = ex.scatterPct;
       if (Number.isFinite(ex.scatterCount)) brush.scatterCount = ex.scatterCount;
       if (Number.isFinite(ex.antialiasLevel)) brush.antialiasLevel = ex.antialiasLevel;
       if (ex.wetEdgesOn) brush.wetEdgesOn = true;
       if (Number.isFinite(ex.wetEdgesDepth)) brush.wetEdgesDepth = ex.wetEdgesDepth;
-      if (ex.shapeInverted) brush.bruShapeInverted = true;
+      if (typeof ex.procreateShapeInverted === 'boolean') {
+        brush.bruShapeInverted = shapeInverted;
+        brush._bruPcShapeInversionEdited = shapeInverted !== ex.procreateShapeInverted;
+      } else if (ex.shapeInverted) brush.bruShapeInverted = true;
       if (ex.flowSmooth) brush.bruFlowSmooth = true;
       if (Number.isFinite(ex.blendMode)) brush.bruTextureBlendMode = ex.blendMode;
       if (typeof ex.perTip === 'boolean') brush.bruTexturePerTip = ex.perTip;
@@ -866,8 +905,8 @@
       if (typeof ex.f87Raw === 'string' && ex.f87Raw) brush._bruF87Raw = b64ToBytes(ex.f87Raw);
       if (ex.f31Field === true) brush._bruF31Field = true;
       /* 【第229轮】同上：BRU 独有标量读回，往返才能逐值一致 */
-      if (Number.isFinite(ex.sizePx)) brush.sizePx = ex.sizePx;
-      if (Number.isFinite(ex.rotationMode)) brush.bruRotationMode = ex.rotationMode;
+      if (!edits.size && Number.isFinite(ex.sizePx)) brush.sizePx = ex.sizePx;
+      if (ex.modernRotationOff !== true && Number.isFinite(ex.rotationMode)) brush.bruRotationMode = ex.rotationMode;
       if (typeof ex.bothAxes === 'boolean') brush.scatterBothAxes = ex.bothAxes;
       if (Number.isFinite(ex.roundness)) brush.roundness = ex.roundness;
       /* 【第230轮】只恢复 BRU 的数字枚举；Procreate 侧的 dualBlendMode 是数字下标，
@@ -901,11 +940,20 @@
       /* 【第297轮（作者：Lead）】第297轮补的四项回读。
          nativeSmallWidth 之前**只写不读**——Extra 里第231轮就存了，读侧漏了这一行，
          于是 brushset 往返后 f9 退回 sizePx×minSizeRatio（珠宝装饰副笔 7 → 43.45、5 → 87.45，放大 5~17 倍）。 */
-      if (Number.isFinite(ex.nativeSmallWidth) && ex.nativeSmallWidth >= 0 && ex.nativeSmallWidth <= 5000) { brush._bruNativeSmallWidth = ex.nativeSmallWidth; brush._bruNativeSmallWidthFromSource = true; }
+      if (!brush._bruPcSizeEdited && Number.isFinite(ex.nativeSmallWidth) && ex.nativeSmallWidth >= 0 && ex.nativeSmallWidth <= 5000) {
+        brush._bruNativeSmallWidth = ex.nativeSmallWidth;
+        brush._bruNativeSmallWidthFromSource = true;
+      }
       if (Number.isFinite(ex.subNativeSmallWidth) && ex.subNativeSmallWidth >= 0 && ex.subNativeSmallWidth <= 5000) { brush._bruSubNativeSmallWidth = ex.subNativeSmallWidth; }
       if (typeof ex.subTexId === 'string' && ex.subTexId) brush._bruSubTexId = ex.subTexId;
       if (Number.isFinite(ex.subEmbeddedCount)) brush._bruSubEmbeddedCount = ex.subEmbeddedCount;
       if (Array.isArray(ex.fieldSet)) brush._bruFieldSet = ex.fieldSet.filter(function (v) { return Number.isFinite(v); });
+      if (ex.modernRotationOff === true) {
+        // Preserve native omission on an untouched return, but honor a new
+        // full-direction rotation setting made in the Procreate archive.
+        if (!followsDirection) brush._bruAbsentFields = [115];
+        else if (brush._bruFieldSet && !brush._bruFieldSet.includes(115)) brush._bruFieldSet.push(115);
+      }
       if (Array.isArray(ex.subFieldSet)) brush._bruSubFieldSet = ex.subFieldSet.filter(function (v) { return Number.isFinite(v); });
       if (typeof ex.rgbOpacityDark === 'boolean') brush._bruRgbOpacityDark = ex.rgbOpacityDark;
       if (typeof ex.tipRaw === 'string' && ex.tipRaw) brush._bruTipRaw = b64ToBytes(ex.tipRaw);
@@ -924,11 +972,21 @@
     }
     if (brush._bruTexParams) {
       const tp = brush._bruTexParams;
-      if (Number.isFinite(tp.scale)) brush.textureScale = tp.scale;
+      const savedScale = Number.isFinite(tp.procreateScale) ? tp.procreateScale : boundGrainScale(tp.scale);
+      if (Number.isFinite(tp.scale) && !changedBridgeNumber(params.textureScale, savedScale)) brush.textureScale = tp.scale;
       if (Number.isFinite(tp.bright)) brush.textureBrightness = tp.bright;
       if (Number.isFinite(tp.contrast)) brush.textureContrast = tp.contrast;
-      if (typeof tp.inverted === 'boolean') brush.textureInverted = tp.inverted;
-      if (Number.isFinite(tp.depth)) brush.textureDepth = tp.depth;
+      const savedInverted = typeof tp.procreateInverted === 'boolean' ? tp.procreateInverted : tp.inverted;
+      if (typeof tp.inverted === 'boolean') {
+        if (typeof params.textureInverted !== 'boolean' || params.textureInverted === savedInverted) brush.textureInverted = tp.inverted;
+        else brush._bruPcTextureInversionEdited = true;
+      }
+      // Zero can be the visible depth of an old, baked export rather than
+      // an intentional edit. Without a snapshot, only infer positive edits
+      // when there is an actual, non-procedural source grain to compare.
+      const savedDepth = Number.isFinite(tp.procreateDepth) ? tp.procreateDepth
+        : (tp.hasTex && brush.hasGrain && !brush.bruProceduralTip && params.grainDepth > 0 ? tp.depth : undefined);
+      if (Number.isFinite(tp.depth) && !changedBridgeNumber(params.grainDepth, savedDepth)) brush.textureDepth = tp.depth;
       if (Number.isFinite(tp.blend)) brush.bruTextureBlendMode = tp.blend;
       /* 【第231轮】BRU 纹理语义还原：源 f6（UUID/ptN）、源纹理原始字节、烘焙前的 hasTexture。
          eye 类笔刷在导出时被逐笔尖烘焙强行 hasTexture=false/depth=0，没有这三条就回不去。 */
@@ -1358,7 +1416,14 @@
     }
   }
 
-  /* Grain.png：优先用源笔刷真实纹理（Procreate Grain / ABR 图案），否则程序化噪声 */
+  // Grain assets are unflipped; inversion remains on the native archive.
+  function plainGrainGray(brush) {
+    const conv = isNode ? require('./convert.js') : root.BC.convert;
+    return conv && typeof conv.textureGray === 'function'
+      ? conv.textureGray(brush.textureInverted ? Object.assign({}, brush, {textureInverted: false}) : brush) : null;
+  }
+
+  /* Grain.png：优先用源笔刷真实纹理（Procreate Grain / ABR 图案）。 */
   function grainPng(brush) {
     if (brush._carriedProcreateGrain) return brush._carriedProcreateGrain.grain;
     if (brush._grainRgba && brush._grainRgba.w > 0) {
@@ -1390,8 +1455,7 @@
        无法还原的更彻底：另 38 支的 texAssetId 是 32 位 UUID（画世界私有材质，不在库里），
        只能由上层给「纹理缺失」警告，不在这里伪造。 */
     try {
-      const conv = isNode ? require('./convert.js') : root.BC.convert;
-      const t = conv && typeof conv.textureGray === 'function' ? conv.textureGray(brush) : null;
+      const t = plainGrainGray(brush);
       if (t && t.w > 0 && t.h > 0 && t.gray && t.gray.length === t.w * t.h) {
         const out = new Uint8Array(t.w * t.h * 4);
         for (let i = 0; i < t.gray.length; i++) {
@@ -1406,6 +1470,9 @@
 
   // Procreate 的纹理缩放上限；越界时它自己的 UI 也不会给出这种值
   const PROCREATE_TEXTURE_SCALE_MAX = 4;
+  function boundGrainScale(value) {
+    return Number.isFinite(value) ? Math.max(0.01, Math.min(PROCREATE_TEXTURE_SCALE_MAX, value)) : undefined;
+  }
   const PROCREATE_EPOCH = 978307200; // 2001-01-01T00:00:00Z（NSDate 纪元）
 
   /* 【第302轮（作者：Claude）R302-01】混合模式成对字段。
@@ -1514,7 +1581,14 @@
       const raw = Number(brush._params[srcKey]);
       if (isFinite(raw)) return Math.max(0, Math.min(1, raw));
     }
-    return Math.max(0, Math.min(1, brush[key] === undefined ? (brush.taperOn ? dflt : 0) : (keep ? brush[key] : 0)));
+    const val = brush[key];
+    if (brush.source === 'bru' && (key === 'taperStartLength' || key === 'taperEndLength')) {
+      // Approximate relative slider position, not a measured stroke-length ratio.
+      if (Number.isFinite(val)) return keep ? Math.max(0, Math.min(1, val / 8)) : 0;
+      const other = key === 'taperStartLength' ? brush.taperEndLength : brush.taperStartLength;
+      if (Number.isFinite(other)) return 0; // a missing opposite end must not grow a taper
+    }
+    return Math.max(0, Math.min(1, val === undefined ? (brush.taperOn ? dflt : 0) : (keep ? val : 0)));
   }
 
   function archiveParams(brush, opts) {
@@ -1604,7 +1678,7 @@
       grainDepthMinimum: Math.max(0, Math.min(1, brush.grainDepthMinimum === undefined ? 0 : brush.grainDepthMinimum)),
       grainDepthJitter: Math.max(0, Math.min(1, brush.grainDepthJitter || 0)),
       // Procreate 自身纹理缩放范围是 0.01..4（IPA 内置 18 支 + 真实导出 1 支，最大值正好 4.000）
-      textureScale: Math.max(0.01, Math.min(PROCREATE_TEXTURE_SCALE_MAX, brush.textureScale === undefined ? 1 : brush.textureScale)),
+      textureScale: boundGrainScale(brush.textureScale) ?? 1,
       /* Procreate 源的亮度与对比度是 [-1,1] 的偏移，缺省用档案模板的中性值。
          BRU 的显式亮度与对比度继续按原有规则写入，BRU 往返用纹理快照恢复。 */
       textureBrightness: (function () {
@@ -1620,8 +1694,10 @@
         return (brush.source === 'procreate' || brush.source === 'abr' || brush.source === 'gopaint') ? Math.max(-1, Math.min(1, v)) : Math.max(0, Math.min(1, v));
       })(),
       textureRotation: brush.textureRotation || 0,
-      // 新建 archive 的 Shape.png 写的是已烘焙像素（含源「反转」），不能再让 Procreate 反相一次
-      shapeInverted: false,
+      // BRU f32 leaves original tip pixels intact. Existing PC tips and
+      // carried/baked masks already express their own shape polarity.
+      shapeInverted: brush.source === 'bru' && !!brush.bruShapeInverted &&
+        !brush.bruProceduralTip && !brush._bruSyntheticShape && !brush._bruGrainInTip && !brush._carriedProcreateGrain,
       shapeOrientation: 1,
       previewSize: 0.08,
       dynamicsPressureSize: ((brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) && !bruFullMinSizeNoop(brush)) ? 1 : 0,
@@ -1813,7 +1889,11 @@
         wetEdgesOn: !!brush.wetEdgesOn,
         wetEdgesDepth: brush.wetEdgesDepth,
         shapeInverted: !!brush.bruShapeInverted || !!brush.shapeInverted,
+        procreateShapeInverted: !brush.bruProceduralTip && !brush._bruSyntheticShape &&
+          !brush._bruGrainInTip && !brush._carriedProcreateGrain ? params.shapeInverted : undefined,
         flowSmooth: !!brush.bruFlowSmooth,
+        // The older "blendMode" backup is texture f84, not canvas f69.
+        procreateCanvasBlend: params.blendMode,
         blendMode: brush.bruTextureBlendMode, perTip: !!brush.bruTexturePerTip,
         /* 【第231轮】程序化笔尖（无笔尖图 + f99 语义）原样带回，否则往返后 bruProceduralTip 全丢。 */
         procTip: !!brush.bruProceduralTip,
@@ -1830,6 +1910,9 @@
            旋转控制/两轴散布/圆度/双笔混合模式在 Procreate 侧根本没有承载物，
            不存下来往返必丢（sizePx 59 支、rotationMode 34、bothAxes 13、roundness 12、dualBlend 10）。 */
         sizePx: brush.sizePx, rotationMode: brush.bruRotationMode,
+        procreateSize: {paintSize: params.paintSize, minSize: params.minSize, maxSize: params.maxSize,
+          dynamicsPressureSize: params.dynamicsPressureSize},
+        modernRotationOff: brush._bruModernRotationOff && params.shapeRotation === 0 ? true : undefined,
         bothAxes: brush.scatterBothAxes === undefined ? undefined : !!brush.scatterBothAxes,
         roundness: brush.roundness, dualBlendMode: brush.bruDualBlendMode,
         /* 【第229轮·第二批】混边四件套 + 散布开关 + 速度压感同样没有 Procreate 承载物：
@@ -1852,6 +1935,10 @@
            Procreate 的角度表示 wrap 成 0，不存下来往返就成了 0.00001°）。 */
         fingerPressurePct: brush.bruFingerPressurePct, taperSize: brush.taperSize, angle: brush.angle,
         taperFields: !!brush._bruTaperFields,
+        // Distinguish a native slider edit from defaults introduced by this
+        // export. Preserve untouched BRU wire bytes, including a missing end.
+        procreateTaperLengths: [params.taperStartLength, params.taperEndLength,
+          params.pencilTaperStartLength, params.pencilTaperEndLength],
         /* 【第232轮·field-matrix】字段存在性旗标与原值：写侧「源有字段就写」靠它们
            （f59/f77/f78/f87/f104/f109——源里出现过的字段不再因开关关闭而消失）。 */
         scatterCountField: !!brush._bruScatterCountField,
@@ -1949,7 +2036,9 @@
       const texOrig = brush._bruTexOrig || null;
       params.brushConvBruTex = JSON.stringify({
         scale: brush.textureScale, bright: brush.textureBrightness, contrast: brush.textureContrast,
+        procreateScale: params.textureScale, procreateDepth: params.grainDepth,
         inverted: !!brush.textureInverted,
+        procreateInverted: params.textureInverted,
         depth: (texOrig && Number.isFinite(texOrig.textureDepth)) ? texOrig.textureDepth : brush.textureDepth,
         depthJitter: brush.grainDepthJitter,
         blend: brush.bruTextureBlendMode,
@@ -1964,18 +2053,13 @@
            plainForNative 同口径取非反相灰度）用于校验 Grain 未被改动。 */
         grainBuiltin: (function () {
           try {
-            const conv2 = isNode ? require('./convert.js') : root.BC.convert;
-            /* 口径注意：不带 textureInverted:false 覆盖 —— grainPng 写进 Grain.png 的像素就是
-               textureGray(brush)（含源反相）的灰度，mid 侧 plainForNative 剥掉反相后取到的
-               恰好是同一组值，两侧指纹才能对上。 */
-            const t = conv2 && typeof conv2.textureGray === 'function' ? conv2.textureGray(brush) : null;
+            const t = plainGrainGray(brush);
             return !!(t && t.builtinTexture);
           } catch (e) { return false; }
         })(),
         grainBuiltinFp: (function () {
           try {
-            const conv2 = isNode ? require('./convert.js') : root.BC.convert;
-            const t = conv2 && typeof conv2.textureGray === 'function' ? conv2.textureGray(brush) : null;
+            const t = plainGrainGray(brush);
             return t && t.gray ? util.md5(new Uint8Array(t.gray)) : undefined;
           } catch (e) { return undefined; }
         })()

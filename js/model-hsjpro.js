@@ -77,15 +77,34 @@
     26: '更深的颜色', 27: '更浅的颜色'
   };
 
+  // 第550轮：按同一张标定表逆查；f69 的编号不等于 Procreate 的编号。
+  const BRU_CANVAS_TO_PROCREATE = new Map([[0, 0]]);
+  for (const [pc, bru] of Object.entries(m.PROCREATE_CANVAS_BLEND_TO_BRU)) {
+    BRU_CANVAS_TO_PROCREATE.set(bru, Number(pc));
+  }
+  m.procreateCanvasBlend = function (code) {
+    return BRU_CANVAS_TO_PROCREATE.get(code) ?? null;
+  };
+
   function hasConsistentProcreateCanvasBlend(brush) {
-    if (!brush || brush.source !== 'procreate' || brush._bruExtra || brush._pcLinkedSecondary) return false;
+    if (!brush || brush.source !== 'procreate' || brush._pcLinkedSecondary) return false;
     const pc = brush._params;
     const mode = Number(brush.blendMode);
-    if (!pc || !(mode > 0) || Number(pc.blendMode) !== mode) return false;
+    if (!pc || Number(pc.blendMode) !== mode) return false;
+    if (brush._bruExtra) {
+      if (!Number.isInteger(brush.blendMode) || mode < 0 || pc.blendMode !== mode) return false;
+      // 旧版没有基线，写出的「正常」可能只是回退，不能清掉原 f69。
+      const before = brush._bruExtra.procreateCanvasBlend;
+      if (!Number.isInteger(before) || before === mode) return false;
+    } else if (!(mode > 0)) return false;
     if (pc.extendedBlend !== undefined && Number(pc.extendedBlend) !== mode) return false;
     if (pc.extendedBlend2 !== undefined && Number(pc.extendedBlend2) !== mode) return false;
     return true;
   }
+
+  m.hasBridgedCanvasEdit = function (brush) {
+    return !!(brush && brush._bruExtra) && hasConsistentProcreateCanvasBlend(brush);
+  };
 
   m.mapCanvasBlendMode = function (brush) {
     if (!hasConsistentProcreateCanvasBlend(brush)) return null;
@@ -96,7 +115,7 @@
   m.canvasBlendUnmappedName = function (brush) {
     if (!hasConsistentProcreateCanvasBlend(brush)) return null;
     const mode = Number(brush.blendMode);
-    if (m.PROCREATE_CANVAS_BLEND_TO_BRU[mode] !== undefined) return null;
+    if (!mode || m.PROCREATE_CANVAS_BLEND_TO_BRU[mode] !== undefined) return null;
     return m.PROCREATE_CANVAS_BLEND_NAMES[mode] || ('模式 ' + mode);
   };
 

@@ -262,7 +262,7 @@
     /* ── 第2步：三段「恒写常量」改成有源就用源值 ─────────────────────────── */
     pencilPressureSize: ['pressureSize'],
     pencilPressureAlpha: ['pressureOpacity'],
-    pencilPressureFlow: ['pressureOpacity'],
+    pencilPressureFlow: ['dynamicsControlFlow'],
     taperPressureHead: TAPER_DEPS,
     taperPressureTail: TAPER_DEPS,
     taperPressureSize: TAPER_DEPS,
@@ -690,6 +690,10 @@
     const cS = hasColorDyn ? pctOf(brush.colorJitterSat, 0) : 0;
     const cL = hasColorDyn ? pctOf(brush.colorJitterVal, 0) : 0;
     const c2 = hasColorDyn ? pctOf(brush.colorJitterFgBg, 0) : 0;
+    // 源没有该控制时须显式关闭，不能继承模板的尺寸 55、流量 100。
+    // 原生未改的轴由 buildPropPlan 保留 C018 原值，而不是回写 0/100。
+    const pressureSize = USER.pressure === undefined
+      ? (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) : USER.pressure;
     const explicitProps = {
       strokeSpacing: spacing,
       propertiesMaxSize: EXTRA.maxSizePct,
@@ -721,9 +725,9 @@
       colorDynamicsStrokeSecondaryColor: colorKnown ? (colorPerTipOn ? 0 : c2) : undefined,
       strokeJitter: Math.max(0, Math.min(200, Math.round(EXTRA.jitterPct || 0))),
       strokeFallOff: Math.max(0, Math.min(100, Math.round(EXTRA.falloffPct || 0))),
-      pencilPressureSize: brush.pressureSize === undefined ? undefined : (brush.pressureSize ? 100 : 0),
-      pencilPressureAlpha: brush.pressureOpacity === undefined ? undefined : (brush.pressureOpacity ? 100 : 0),
-      pencilPressureFlow: brush.pressureOpacity === undefined ? undefined : (brush.pressureOpacity ? 100 : 0),
+      pencilPressureSize: pressureSize ? 100 : 0,
+      pencilPressureAlpha: USER.pressure !== false && brush.pressureOpacity ? 100 : 0,
+      pencilPressureFlow: USER.pressure !== false && brush.dynamicsControlFlow === 2 ? 100 : 0,
       taperPressureHead: taperAny ? (taperOn ? pctOf(taperHead, 1) : 0) : undefined,
       taperPressureTail: taperAny ? (taperOn ? pctOf(taperTail, 1) : 0) : undefined,
       taperPressureSize: taperAny ? (taperOn ? pctOf(brush.taperSize, 1) : 0) : undefined,
@@ -742,6 +746,9 @@
       USER.maxSizePct !== undefined || USER.minSizeRatio !== undefined ||
       (USER.canvasDpi !== undefined && Number(USER.canvasDpi) !== 300);
     const propFlags = {
+      pencilPressureSize: USER.pressure !== undefined,
+      pencilPressureAlpha: USER.pressure === false,
+      pencilPressureFlow: USER.pressure === false,
       strokeSpacing: USER.spacingOverride > 0,
       propertiesMaxSize: sizeFlag,
       propertiesMinSize: sizeFlag,

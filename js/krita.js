@@ -139,6 +139,46 @@
     };
   }
 
+  // 只把可逆的单传感器、两个端点还原成标量。复合/非线性曲线留给原始 XML，
+  // 不把第一个子传感器当作整条曲线。KisKritaSensorPack::read 先读 Sensor，
+  // 再按 UseSameCurve（默认 true）决定是否以 commonCurve 覆盖。
+  function linearSensor(params, key) {
+    const sensor = params[key + 'Sensor'];
+    const enabled = params[key + 'UseCurve'];
+    if (!sensor || (enabled && !/^(true|1)$/i.test(enabled.text))) return null;
+    const id = /<params\b[^>]*\bid="(pressure|fuzzy|fuzzystroke)"/.exec(sensor.raw);
+    const data = /<curve>([^<]*)<\/curve>/.exec(sensor.raw);
+    if (!id || !data || /<ChildSensor\b/.test(sensor.raw)) return null;
+    const common = params[key + 'commonCurve'], same = params[key + 'UseSameCurve'];
+    const text = common && (!same || /^(true|1)$/i.test(same.text)) ? common.text : data[1];
+    const pts = text.trim().replace(/;$/, '').split(';').map(s => s.split(','));
+    if (pts.length !== 2 || pts.some((p, i) => p.length !== 2 || !p[0].trim() || Number(p[0]) !== i ||
+        !p[1].trim() || !(Number(p[1]) >= 0 && Number(p[1]) <= 1))) return null;
+    return { id: id[1], start: Number(pts[0][1]), end: Number(pts[1][1]) };
+  }
+
+  function readColorJitter(params) {
+    const out = {};
+    for (const [key, field] of COLOR_AXES) {
+      const flag = params['Pressure' + key], strength = params[key + 'Value'];
+      if (!flag || !/^(true|1)$/i.test(flag.text)) continue;
+      const s = linearSensor(params, key);
+      if (!s || s.id === 'pressure' || (strength && Number(strength.text) !== 1)) continue;
+      const perTip = s.id === 'fuzzy';
+      if (key === 'Mix') {
+        const type = params['ColorSource/Type'];
+        if ((type && type.text !== 'plain') || s.end !== 1) continue;
+      } else if (Math.abs(s.start + s.end - 1) > 0.000002) continue;
+      if (s.start >= s.end) continue;
+      // 统一模型只能表示一种作用范围，不能把不同传感器静默拼成同一档。
+      if (out.colorPerTip !== undefined && out.colorPerTip !== perTip) return {};
+      out.colorDynamicsOn = true;
+      out.colorPerTip = perTip;
+      out[field] = s.end - s.start;
+    }
+    return out;
+  }
+
   function parseKpp(bytes, fileName, resourceMap) {
     const warnings = [];
     const chunks = png.readTextChunks(bytes);
@@ -374,10 +414,13 @@
       if (c) kritaCurves[sensor] = c;
     }
     const pressureCurve = kritaCurves.Size || kritaCurves.Opacity || null;
+    const op = opDyn && linearSensor(params, 'Opacity');
+    const minOpacityRatio = !opDyn ? 1 : op && op.id === 'pressure' && op.end === 1 ? op.start : undefined;
+    const color = paintop && paintop[1] === 'paintbrush' ? readColorJitter(params) : {};
     return {
       _rawXml: rawXml,
       _rawKppName: (fileName || 'brush.kpp'),
-      brushes: [{
+      brushes: [Object.assign({
         _rawXml: rawXml,
         _rawKppName: (fileName || 'brush.kpp'),
         /* 解析出来的开关原值：写回时用来判断「这个布尔是源里本来就有的，还是用户改的」。
@@ -412,7 +455,7 @@
         pressureSize: !!sizeDyn,
         minSizeRatio: minSizeRatioVal,
         pressureOpacity: !!opDyn,
-        minOpacityRatio: opDyn ? 0.3 : 1,
+        minOpacityRatio: minOpacityRatio,
         scatterOn: scatterPctVal > 0.01 || scatterCountVal > 1,
         scatterPct: scatterPctVal,
         scatterBothAxes: scatterBothVal,
@@ -422,7 +465,7 @@
         source: 'krita',
         eraser: !!(params.EraserMode && /^(true|1)$/i.test(params.EraserMode.text.trim())),
         paintop: paintop ? paintop[1] : ''
-      }],
+      }, color)],
       warnings: warnings
     };
   }
@@ -740,7 +783,7 @@
 
     let tip = brush.tip || null;
     const preview = png.encode(PREVIEW, PREVIEW, makePreview(tip));
-    return png.injectText(preview, { version: '2.2', preset: asciiEntities(xml) });
+    return png.injectText(preview, { version: '2.2', preset: asciiEntities(writeColorJitter(xml, brush)) });
   }
 
   function xmlEsc(s) {
@@ -826,8 +869,8 @@
     const fmt = function (v) { return String(Math.round(v * 1e6) / 1e6); };
     return pts.map(function (p) { return fmt(p.x) + ',' + fmt(p.y) + ';'; }).join('');
   }
-  function curveSensorInner(pts) {
-    return '<!DOCTYPE params> <params id="pressure"> <curve>' + curvePointsText(pts) + '</curve> </params> ';
+  function curveSensorInner(pts, id) {
+    return '<!DOCTYPE params> <params id="' + (id || 'pressure') + '"> <curve>' + curvePointsText(pts) + '</curve> </params> ';
   }
   /* 源文本里的曲线点与目标点集是否数值等价（源常写 0.413655，我们 round 到 1e-6，字符串比会误判）。 */
   function sameCurveText(text, pts) {
@@ -872,24 +915,70 @@
     return null;
   }
 
+  // 只在重建时补下限；原生局部回写仍只同步明确给出的源曲线。
+  function rebuildPoints(brush, prefix) {
+    const pts = sensorPointsFor(brush, prefix);
+    if (pts || prefix !== 'Opacity' || !brush.pressureOpacity) return pts;
+    const min = brush.minOpacityRatio;
+    return Number.isFinite(min) && min >= 0 && min <= 1 ? [{ x: 0, y: min }, { x: 1, y: 1 }] : null;
+  }
+
+  const COLOR_AXES = [
+    ['h', 'colorJitterHue', 'Hue', 'Hue'],
+    ['s', 'colorJitterSat', 'Saturation', 'Saturation'],
+    ['v', 'colorJitterVal', 'Lightness', 'Brightness'],
+    ['Mix', 'colorJitterFgBg']
+  ];
+
+  function colorJitterSensors(brush) {
+    if (!brush.colorDynamicsOn || safePaintop(brush.paintop) !== 'paintbrush') return [];
+    const pc = brush.source === 'procreate' && brush._params;
+    const before = brush._rawNormalized || {};
+    const sensors = [];
+    for (const [key, field, jitter, pressure] of COLOR_AXES) {
+      let amount = brush[field];
+      // Procreate 的统一 H/S/V 取了压力和随机的较大值。不能把纯压力变成随机；
+      // 原来确有随机时只取该档的随机量。明确改过的统一值仍优先。
+      const edited = Object.prototype.hasOwnProperty.call(before, field) && brush[field] !== before[field];
+      if (pc && jitter && !edited && (pc['dynamicsPressure' + pressure] > 0 ||
+          (key === 'v' && (pc.dynamicsJitterDarkness > 0 || pc.dynamicsJitterStrokeDarkness > 0)))) {
+        amount = pc[(brush.colorPerTip === false ? 'dynamicsJitterStroke' : 'dynamicsJitter') + jitter];
+      }
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 1) continue;
+      sensors.push({ key, amount });
+    }
+    return sensors;
+  }
+
+  // Krita 像素引擎：KisHSVOption 按 2*y-1 取有符号偏移（强度固定 1），
+  // KisPlainColorSource::selectColor 的 Mix 是前景权重。按范围近似，非笔迹等效。
+  // 依据 KDE/krita plugins/paintops/libpaintop/ 及 defaultpaintops/brush/KisBrushOpResources.cpp。
+  function writeColorJitter(xml, brush) {
+    const sensor = brush.colorPerTip === false ? 'fuzzystroke' : 'fuzzy';
+    for (const { key, amount } of colorJitterSensors(brush)) {
+      const mix = key === 'Mix';
+      const pts = [{ x: 0, y: mix ? 1 - amount : (1 - amount) / 2 }, { x: 1, y: mix ? 1 : (1 + amount) / 2 }];
+      if (mix) xml = setParam(xml, 'ColorSource/Type', 'plain');
+      xml = setParam(xml, 'Pressure' + key, 'true');
+      xml = setParam(xml, key + 'Sensor', curveSensorInner(pts, sensor));
+      xml = setParam(xml, key + 'UseCurve', 'true');
+      xml = setParam(xml, key + 'UseSameCurve', 'true');
+      xml = setParam(xml, key + 'curveMode', '0');
+      xml = setParam(xml, key + 'Value', '1');
+    }
+    return xml;
+  }
+
   /* 模板用：某条传感器的完整曲线族。
      `legacyFallback` 是改动前模板里那一行 Sensor 的 CDATA 兜底（直线）。传了它就意味着
-     「这条传感器原来恒定发一行 Sensor+UseCurve=true」——即使没有曲线也要原样保留，
-     只额外补 UseSameCurve/curveMode 两项，绝不悄悄删掉旧行。 */
+     「这条传感器原来恒定发一行 Sensor」；OpacityUseCurve 必须跟随实际开关。 */
   function curveFamilyRows(brush, prefix, legacyFallback) {
-    const pts = sensorPointsFor(brush, prefix);
-    if (!pts) {
-      if (!legacyFallback) return [];
-      return [
-        [prefix + 'Sensor', 'string', legacyFallback],
-        [prefix + 'UseCurve', 'string', '<![CDATA[true]]>'],
-        [prefix + 'UseSameCurve', 'string', '<![CDATA[true]]>'],
-        [prefix + 'curveMode', 'string', '<![CDATA[0]]>']
-      ];
-    }
+    const pts = rebuildPoints(brush, prefix);
+    if (!pts && !legacyFallback) return [];
+    const enabled = prefix !== 'Opacity' || !!brush.pressureOpacity;
     return [
-      [prefix + 'Sensor', 'string', '<![CDATA[' + curveSensorInner(pts) + ']]>'],
-      [prefix + 'UseCurve', 'string', '<![CDATA[true]]>'],
+      [prefix + 'Sensor', 'string', pts ? '<![CDATA[' + curveSensorInner(pts) + ']]>' : legacyFallback],
+      [prefix + 'UseCurve', 'string', '<![CDATA[' + enabled + ']]>'],
       [prefix + 'UseSameCurve', 'string', '<![CDATA[true]]>'],
       [prefix + 'curveMode', 'string', '<![CDATA[0]]>']
     ];
@@ -953,7 +1042,7 @@
     let xml = '<Preset name="' + xmlEsc(brush.name || 'brush') + '" paintopid="' + safePaintop(brush.paintop) + '"> ';
     for (const p of params) xml += '<param name="' + p[0] + '" type="' + p[1] + '">' + p[2] + '</param> ';
     xml += '</Preset>';
-    return asciiEntities(xml);
+    return asciiEntities(writeColorJitter(xml, brush));
   }
 
   /* Preset XML for a bundle preset that references an image-brush resource. */
@@ -988,7 +1077,7 @@
     let xml = '<Preset name="' + xmlEsc(brush.name || 'brush') + '" paintopid="' + safePaintop(brush.paintop) + '"> ';
     for (const p of params) xml += '<param name="' + p[0] + '" type="' + p[1] + '">' + p[2] + '</param> ';
     xml += '</Preset>';
-    return asciiEntities(xml);
+    return asciiEntities(writeColorJitter(xml, brush));
   }
 
 
@@ -1089,10 +1178,10 @@
        UseSameCurve / curveMode / Flow 整族都缺，Krita 界面曲线控件读这一族。
        点集来源统一走 sensorPointsFor（kritaCurves → pressureCurve → Procreate 曲线）。 */
     for (const prefix of CURVE_PREFIXES) {
-      const pts = sensorPointsFor(brush, prefix);
+      const pts = rebuildPoints(brush, prefix);
       if (!pts) continue;
       xml = setParam(xml, prefix + 'Sensor', curveSensorInner(pts));
-      xml = setParam(xml, prefix + 'UseCurve', 'true');
+      xml = setParam(xml, prefix + 'UseCurve', prefix === 'Opacity' ? String(pressureOpacity) : 'true');
       xml = setParam(xml, prefix + 'UseSameCurve', 'true');
       xml = setParam(xml, prefix + 'curveMode', '0');
     }
@@ -1122,7 +1211,7 @@
       xml = setParam(xml, 'Texture/Pattern/Brightness', '0');
       xml = setParam(xml, 'Texture/Pattern/Contrast', '1');
     }
-    return asciiEntities(xml);
+    return asciiEntities(writeColorJitter(xml, brush));
   }
 
   function makePatternPng(texture) {
@@ -1278,7 +1367,7 @@
     return { bytes: bytes, count: list.length, files: all.length, warnings: warnings };
   }
 
-  const api = { isKpp, parseKpp, writeKpp, writeBundle };
+  const api = { isKpp, parseKpp, writeKpp, writeBundle, sensorPointsFor, colorJitterSensors };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { krita: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

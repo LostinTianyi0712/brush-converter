@@ -320,7 +320,63 @@
        写成 CON.txt_ 的话「第一个点之前仍是 CON」，Windows 照样当设备打开；
        名字本身也还认得出来，排序不跑到最前。 */
     n = n.replace(u.WIN_RESERVED, function (m, dev, rest) { return dev + '_' + (rest || ''); });
+    // 设备名补下划线也要计入上限，避免正好卡在边界时重新超长。
+    if (n.length > maxLen) {
+      n = u.cutUtf16(n, maxLen).replace(/[. ]+$/, '');
+      if (u.WIN_RESERVED.test(n)) n = u.cutUtf16('_' + n, maxLen);
+    }
     return n;
+  };
+
+  // 一次导出独享一组名称。只裁叶子基名，不裁路径、扩展名和编号。
+  // 编号进位时可用前缀会缩短；按实际前缀和后缀宽度记录游标，
+  // 让不同长名截出相同前缀时也不用反复从 2 扫描，同时仍避开原有的 (2) 等名字。
+  u.createExportNamer = function (limit, opts) {
+    const used = new Set(), cursors = new Map();
+    const fold = name => name.normalize('NFC').toLowerCase();
+    const reserved = opts && opts.reserved;
+    const underscore = opts && opts.underscore;
+    return function (base, ext, label) {
+      ext = ext || '';
+      label = label || '';
+      const slash = base.lastIndexOf('/') + 1;
+      const dir = base.slice(0, slash), leaf = base.slice(slash);
+      const room = limit - label.length;
+      // 调用方已清洗原名；额外生成的参数、纹理等标签也要留在长度预算内。
+      const first = label && leaf.length > room ? u.cutUtf16(leaf, room).replace(/[. ]+$/, '') : leaf;
+      const original = dir + first + label + ext;
+      const key = fold(original);
+      if (!used.has(key)) {
+        used.add(key);
+        return original;
+      }
+      let n = 2;
+      for (;;) {
+        const suffix = underscore ? '_' + n : ' (' + n + ')';
+        const stem = u.cutUtf16(leaf, room - suffix.length).replace(/[. ]+$/, '') + label;
+        const slot = suffix.length + ':' + fold(dir + stem) + '\0' + fold(ext);
+        const next = cursors.get(slot);
+        if (next > n) { n = next; continue; }
+        cursors.set(slot, n + 1);
+        const name = dir + stem + suffix + ext;
+        const id = fold(name);
+        if (!used.has(id) && !(reserved && reserved.has(id))) {
+          used.add(id);
+          return name;
+        }
+        n++;
+      }
+    };
+  };
+
+  // 导出界面的派生文件名：用户起的普通笔名不匹配扩展名时不作特殊处理。
+  u.createOutputFileNamer = function (reserved) {
+    const next = u.createExportNamer(120, { reserved });
+    return function (base, ext) {
+      const tag = ext === '.txt' ? /_(?:参数|优动漫(?:SUT|MTD)?导入说明)$/.exec(base)
+        : ext === '.png' ? /_纹理$/.exec(base) : ext === '/' ? /_优动漫SUT$/.exec(base) : null;
+      return tag ? next(base.slice(0, -tag[0].length), ext, tag[0]) : next(base, ext);
+    };
   };
 
   if (isNode()) module.exports = u;

@@ -1113,7 +1113,7 @@
         sec._keepTipRgb = true;
       }
       const exact = Number(brush._bruSubSizePx);
-      if (exact > 0 && Math.round(exact) === sec.sizePx) sec.sizePx = exact;
+      if (!(sub && sub._bruPcSizeEdited) && exact > 0 && Math.round(exact) === sec.sizePx) sec.sizePx = exact;
       if (typeof brush._bruSubName === 'string' && brush._bruSubName) sec.name = util.cutUtf16(brush._bruSubName, 60);
     }
     /* 【第297轮（作者：Lead）】brushset 往返的副笔两件套：
@@ -1129,7 +1129,10 @@
     {
       const nw = Number.isFinite(brush._bruSubNativeSmallWidth) ? brush._bruSubNativeSmallWidth
         : (sub && Number.isFinite(sub._bruNativeSmallWidth) ? sub._bruNativeSmallWidth : undefined);
-      if (Number.isFinite(nw) && nw >= 0 && nw <= 5000) { sec._bruNativeSmallWidth = nw; sec._bruNativeSmallWidthFromSource = true; }
+      if (!(sub && sub._bruPcSizeEdited) && Number.isFinite(nw) && nw >= 0 && nw <= 5000) {
+        sec._bruNativeSmallWidth = nw;
+        sec._bruNativeSmallWidthFromSource = true;
+      }
     }
     /* ③ 副笔子消息的字段存在性：写侧据此不凭空补 f29/f32/f33/f35/f80/f119/f120。 */
     if (Array.isArray(brush._bruSubFieldSet) && brush._bruSubFieldSet.length) {
@@ -1144,8 +1147,8 @@
       } else if (typeof brush._bruSubOldTexId === 'string' && brush._bruSubOldTexId && !sec.oldTexId) {
         sec.oldTexId = brush._bruSubOldTexId;
       }
-      if (Number.isFinite(brush._bruSubF135)) sec._bruF135 = brush._bruSubF135;
-      if (Number.isFinite(brush._bruSubF136)) sec._bruF136 = brush._bruSubF136;
+      if (!(sub && sub._bruPcMaxSizeEdited) && Number.isFinite(brush._bruSubF135)) sec._bruF135 = brush._bruSubF135;
+      if (!(sub && sub._bruPcSizeEdited) && Number.isFinite(brush._bruSubF136)) sec._bruF136 = brush._bruSubF136;
       if (brush._bruSubTipRaw && brush._bruSubTipRaw.length) {
         sec._rawTipPng = brush._bruSubTipRaw;
         sec._bruForceRawTipPng = true;
@@ -1252,9 +1255,31 @@
     const brightness = random('colorJitterVal', 'dynamicsJitterLightness', 'dynamicsJitterStrokeLightness');
     const enabled = brush.colorDynamicsOn !== before.colorDynamicsOn && before.colorDynamicsOn !== undefined
       ? brush.colorDynamicsOn : !!(hue || saturation || brightness || brush.colorJitterFgBg);
-    // Tilt and roll have no equivalent pressure slider in BRU.
-    const secondaryFallback = 0.5 * Math.max(ratio(raw.dynamicsTiltSecondaryColor), ratio(raw.dynamicsRollSecondaryColor));
-    return { pressure, hue, saturation, brightness, enabled, secondaryFallback };
+    return { pressure, hue, saturation, brightness, enabled };
+  }
+
+  function bruSecondaryJitter(brush) {
+    const scale = ir.canonicalSecondary;
+    const raw = brush.source === 'procreate' && brush._params;
+    if (!raw) {
+      // Retain the legacy contract for brush models without a source archive.
+      const v = Math.max(scale(brush.secondaryColorAmount), scale(brush.colorJitterFgBg));
+      return brush.source === 'procreate' && brush.colorPerTip === false ? ir.secondaryToProcreate(v) : v;
+    }
+    const before = brush._rawNormalized;
+    const override = before && Object.prototype.hasOwnProperty.call(before, 'colorJitterFgBg') &&
+      brush.colorJitterFgBg !== before.colorJitterFgBg;
+    const hasSourceJitter = Number.isFinite(raw.jitterSecondary) || Number.isFinite(raw.jitterStrokeSecondary);
+    const stroke = scale(raw.jitterStrokeSecondary);
+    // Round 341 calibration: stroke storage is power 2.2; stamp storage
+    // keeps its established linear approximation. Ignore native slider noise
+    // before exponentiation, or numerical residue can become visible colour.
+    const random = override || !hasSourceJitter ? scale(brush.colorJitterFgBg)
+      : Math.max(scale(raw.jitterSecondary), stroke > 0.001 ? ir.secondaryToProcreate(stroke) : 0);
+    const tiltOrRoll = 0.5 * Math.max(scale(raw.dynamicsTiltSecondaryColor), scale(raw.dynamicsRollSecondaryColor));
+    // The target has one random secondary slider. Compare the translated
+    // strengths; the pressure channel is written separately as f114.
+    return Math.max(random, tiltOrRoll);
   }
 
   /* 从笔尖 alpha 轮廓估算硬边程度：纯二值边（只有 0/255）≈1，
@@ -1624,6 +1649,44 @@
     return new Uint8Array(encodeBruVarint(field * 8).concat(encodeBruVarint(value)));
   }
 
+  // 第550轮：f69 留在原始字段中，避免改变旧归档指纹或影响其他格式。
+  // 缺省=正常；只读主记录中唯一、完整的 varint，未知或冲突不猜。
+  function bruCanvasMode(brush) {
+    let code;
+    for (const raw of brush._rawUnknown || []) {
+      const fields = pbScan(raw, 0, raw.length);
+      for (const field of fields) {
+        if (field.f !== 69) continue;
+        if (code !== undefined || field.w !== 0 || fields.length !== 1 || field.end !== raw.length) return null;
+        code = field.value;
+      }
+    }
+    return hsjModel.procreateCanvasBlend(code ?? 0);
+  }
+
+  // 原生 Procreate 可能有画世界不支持的扩展值，未改时保留它。
+  // 旧备份没有 f69 基线：明确的非零已标定值可用，缺省不能证明用户清零。
+  function editedBruCanvas(brush, state) {
+    const mode = bruCanvasMode(brush);
+    if (mode === null || mode === state.canvas || (!Number.isInteger(state.canvas) && !mode)) return undefined;
+    return mode;
+  }
+
+  function applyProcreateCanvas(brush, meta) {
+    const mapped = hsjModel.mapCanvasBlendMode(brush);
+    const edited = hsjModel.hasBridgedCanvasEdit(brush);
+    if (!edited && mapped === null) return;
+    const unknown = meta._rawUnknown || [];
+    const bytes = util.concat(unknown), fields = pbScan(bytes, 0, bytes.length);
+    if (bytes.length && (!fields.length || fields[fields.length - 1].end !== bytes.length)) return;
+    if (!edited && fields.some(x => x.f === 69)) return;
+    // 只有已确认的档案编辑才可取代原值。正常或无对应模式回到缺省；
+    // 后者由 canvasBlendReport 告知。f84/f95/f122 及其他原字段不动。
+    const next = edited ? fields.filter(x => x.f !== 69).map(x => bytes.subarray(x.start, x.end)) : unknown.slice();
+    if (mapped !== null) next.push(rawVarintField(69, mapped));
+    meta._rawUnknown = next;
+  }
+
   // BRU limits metadata on subsequent records to 64 KiB. A private PNG chunk
   // carries source assets without changing the decoded BRU tip or texture layer.
   const PC_GRAIN_CHUNK = 'bcPG';
@@ -1719,6 +1782,7 @@
       snapshot[key] = baseline[key];
     }
     snapshot.pressureSize = !!baseline.pressureSize; snapshot.pressure = !!baseline.pressure;
+    snapshot.canvas = bruCanvasMode(baseline);
     // Do not capture stale source settings after an in-memory edit.
     const sizeValid = opts.pressure === undefined && (opts.sizeScale || 1) === 1 && ['sizePx', 'minSizeRatio', 'maxSizePx', 'pressureSize', 'pressure'].every(k =>
       (k === 'sizePx' && brush._pcScalarSyncedSize) || brush[k] === before[k]);
@@ -1892,7 +1956,7 @@
     const name = String(baseline.name || '');
     const fileName = sanitizeName(name, 0);
     const record = {version:2, fingerprint:archiveLayerPrefix(baseline, 2) + fileName,
-      link:baseline.bruDualRefUuid || null, enabled:baseline.bruDualEnabled};
+      link:baseline.bruDualRefUuid || null, enabled:baseline.bruDualEnabled, canvas:bruCanvasMode(baseline)};
     if (record.link && Number.isInteger(baseline.bruDualBlendMode)) {
       const scalar = baseline._pcScalar || readPcScalar(baseline._rawTipPng);
       const dual = scalar && scalar.render && scalar.render[1];
@@ -1958,7 +2022,8 @@
     const explicitRename = typeof previousName === 'string' && previousName !== name;
     const sameName = saved.state.nameHash ? util.md5(util.utf8Encode(name)) === saved.state.nameHash : name === originalName && !explicitRename;
     const mode = editedArchiveDualMode(brush, saved.state);
-    if (sameName && mode === undefined) return saved.archive;
+    const canvas = editedBruCanvas(brush, saved.state);
+    if (sameName && mode === undefined && canvas === undefined) return saved.archive;
     try {
       // Older backups record only the cleaned BRU name. Preserve native punctuation
       // when it agrees with the original archive itself.
@@ -1969,6 +2034,11 @@
       if (mode !== undefined) {
         changes.dualBlendMode = mode;
         if ('dualBlendModeExtended' in native) changes.dualBlendModeExtended = mode;
+      }
+      if (canvas !== undefined) {
+        for (const key of ['blendMode', 'extendedBlend', 'extendedBlend2']) {
+          if (key in native && native[key] !== canvas) changes[key] = canvas;
+        }
       }
       return Object.keys(changes).length ? bplist.patchKeyedArchive(saved.archive, changes) : saved.archive;
     } catch (_) { return null; }
@@ -2016,7 +2086,7 @@
       const archive = zip.write(entries);
       const state = util.utf8Encode(JSON.stringify({ fingerprint: dualBridgeState(baseline),
         sizePx: baseline.sizePx, name: baseline.name, bruColor: baseline.bruColor,
-        colorJitterFgBg: baseline.colorJitterFgBg }));
+        colorJitterFgBg: baseline.colorJitterFgBg, canvas: bruCanvasMode(baseline) }));
       const n = 8 + state.length + archive.length;
       if (n > PC_DUAL_MAX || state.length > 4096) return null;
       const chunk = new Uint8Array(n + 12), view = new DataView(chunk.buffer);
@@ -2494,6 +2564,31 @@
     return res === undefined ? v : res;
   }
 
+  function procreateToBruTaperLength(brush, start) {
+    if (brush.source !== 'procreate') return undefined;
+    const key = start ? 'taperStartLength' : 'taperEndLength';
+    const current = brush[key];
+    const before = brush._rawNormalized;
+    if (before && current !== before[key] && Number.isFinite(current)) return Math.max(0, Math.min(1, current)) * 8;
+    if (brush._bruExtra) {
+      const baseline = brush._bruExtra.procreateTaperLengths;
+      const native = brush._params;
+      if (!Array.isArray(baseline) || !native) return undefined;
+      const touch = start ? 0 : 1;
+      const pencil = touch + 2;
+      const indexes = brush._pcTaperUsesPencil ? [pencil, touch] : [touch, pencil];
+      const names = ['taperStartLength', 'taperEndLength', 'pencilTaperStartLength', 'pencilTaperEndLength'];
+      for (const index of indexes) {
+        const v = native[names[index]];
+        if (Number.isFinite(v) && Number.isFinite(baseline[index]) &&
+            Math.abs(v - baseline[index]) > 1e-6) return Math.max(0, Math.min(1, v)) * 8;
+      }
+      return undefined;
+    }
+    const present = start ? brush._pcTaperStartPresent : brush._pcTaperEndPresent;
+    return brush.taperOn && present !== false && Number.isFinite(current) ? Math.max(0, Math.min(1, current)) * 8 : undefined;
+  }
+
   function makeBru(brush, opts) {
     return util.withPixelHashCache(function () { return makeBruInner(brush, opts); });
   }
@@ -2546,7 +2641,11 @@
       return { bytes: new Uint8Array(brush._rawBru), pngBytes: null, meta: null,
         tipW: 0, tipH: 0, passthrough: true };
     }
-    let tipImg = tipToRGBA(brush);
+    const bridgedShapeFlag = brush._bruExtra && typeof brush._bruExtra.procreateShapeInverted === 'boolean';
+    const nativeShape = bridgedShapeFlag && brush._rawShape && brush._rawShape.length &&
+      brush._rawTipState === util.brushFingerprint({tip: brush.tip})
+      ? procreate.decodeShape({data: function () { return brush._rawShape; }}, false) : null;
+    let tipImg = nativeShape || tipToRGBA(brush);
     const synthesizedTip = !tipImg;
     // 【第356轮】Procreate 内置 Brush-Preset-Flat-Ink 缺失时若回退为斜椭圆会丢失扁平直方笔头（如 #25 锡｜亮色叠加）；
     // 主笔无 Shape.png 且自身或未拆双笔的 Sub01 引用 Flat-Ink 时合成水平扁平笔头，避免 554px 斜灰块失真。
@@ -2652,7 +2751,7 @@
     const bridgeExtra = brush._bruExtra;
     const fallbackHash = bridgeExtra && (bridgeExtra.fallbackShapeHash || bridgeExtra.procShapeHash);
     const bridgeTipUnchanged = bridgeExtra && opts.fidelity !== false && !opts.forceRebuild &&
-      !brush.flipX && !brush.flipY && !brush.shapeInverted && (!brush.hasTexture || !!texMatchId) &&
+      !brush.flipX && !brush.flipY && (!brush.shapeInverted || !!nativeShape) && (!brush.hasTexture || !!texMatchId) &&
       brush._rawTipState === util.brushFingerprint({tip: brush.tip}) &&
       (!fallbackHash || (brush._rawShape && util.md5(brush._rawShape) === fallbackHash));
     const keepNoShape = !!(brush.bruProceduralTip && !bakingDual && (nativeProcedural || bridgeTipUnchanged));
@@ -2931,25 +3030,8 @@
       ? hsjModel.resolveBurntEdgeBorder(brush, opts, match) : null;
     const bruBorder = burntBorder || { on: !!(brush.borderOn || automaticBorder), blend: brush.borderBlend, brightness: brush.borderBrightness, strength: brush.borderStrength };
     const color = bruProcreateColor(brush);
-    /* 画世界的「颜色压力」和「颜色动态」各有一个辅助颜色滑块。
-       原生 Procreate 压力副色交给 bruColorPressure，倾斜和滚轮仍近似为随机副色。
-       【第341轮（作者：Lead）】两边刻度不一样，这里必须折算：
-       · Procreate 5.4.15 的「描边辅助颜色」是 power-2.2 刻度 —— archive 0.5 界面显示 73%、
-         `jitterStrokeSecondary=0.0703` 显示 30%（本项目 iPad 实测）；
-       · 画世界的 f109 是线性百分比 —— MatePad 实测 BRU 存 0.2277 显示 23%、0.0703 显示 7%。
-       不折算的话缪斯之梦忍冬在 Procreate 是 30%、转到画世界只剩 7%，副色淡到几乎看不出
-       （字段写了、强度不到原生四分之一，用户仍会认为「双色丢了」）。
-       折算后两边读数一致，且 brushset 往返也回到原值（写侧按 `pow(.,2.2)` 折回，见 procreate.js）。
-       只折「描边驱动」这一路（`colorPerTip === false`）：它是唯一实测过 power-2.2 的滑块
-       （0.5→73%、0.0703→30%）。「图章辅助颜色」`jitterSecondary` 从未标定过非零值
-       （实测样本都是 0 → 界面「无」），按未标定处理，不折算。 */
-    const dualColorAmount = (function () {
-      const a = Number(color ? color.secondaryFallback : brush.secondaryColorAmount), b = Number(brush.colorJitterFgBg);
-      const x = isFinite(a) ? Math.max(0, Math.min(1, a)) : 0;
-      const y = isFinite(b) ? Math.max(0, Math.min(1, b)) : 0;
-      const v = Math.max(x, y);
-      return brush.source === 'procreate' && brush.colorPerTip === false ? ir.secondaryToProcreate(v) : v;
-    })();
+    // The random clock (f65) and the input's slider units are independent.
+    const dualColorAmount = bruSecondaryJitter(brush);
     // A separately stored secondary still draws with the primary.
     // Pair preparation clears dualOn to skip baking.
     const linkedPrimary = brush.source === 'procreate' && !brush.dualOn &&
@@ -2963,7 +3045,7 @@
     }
     const meta = {
       name: brush.name || '',
-      bruShapeInverted: !!brush.bruShapeInverted,
+      bruShapeInverted: bridgedShapeFlag ? !!nativeShape && !!brush.shapeInverted : !!brush.bruShapeInverted,
       /* 【第289轮】方形笔尖 → 画世界「方形笔触」(f41)。原生 BRU 源读出来的值原样保留；
          非 BRU 源只在笔尖确实是「纯二值正方形」时置 true，柔边/异形笔尖一律不动。 */
       bruSquareTip: hsjModel.inferSquareTip(brush, opts, isBinarySquareTip),
@@ -3019,7 +3101,7 @@
         densityOpacity !== null ? densityOpacity : (brush.opacity === undefined ? 1 : brush.opacity), match),
       minSizeRatio: usePressure ? (brush.minSizeRatio === undefined ? 0.1 : brush.minSizeRatio) : 1,
       _bruNativeSmallWidth: brush._bruNativeSmallWidthFromSource && sizeScale === 1 ? brush._bruNativeSmallWidth
-        : ((keepNoShape || keepBuiltinTip) && bridgeTipUnchanged && opts.pressure === undefined &&
+        : ((keepNoShape || keepBuiltinTip) && bridgeTipUnchanged && !brush._bruPcSizeEdited && opts.pressure === undefined &&
           sizeScale === 1 && brush.sizePx === bridgeExtra.sizePx && brush.minSizeRatio === bridgeExtra.nativeMinSizeRatio
           ? bridgeExtra.nativeSmallWidth : undefined),
       /* 【第297轮】源字段存在性（brushset 往返时由 brushConvBruExtra 带回）：
@@ -3027,8 +3109,10 @@
       _bruAbsentFields: (function () {
         const fromSet = bruAbsentFields(brush._bruFieldSet);
         const fromExtra = Array.isArray(brush._bruAbsentFields) ? brush._bruAbsentFields : null;
-        if (!fromSet && !fromExtra) return undefined;
-        const out = [];
+        const keepNativeRotationOff = brush._bruModernRotationOff && brush._rawState &&
+          brush.bruRotationMode === brush._rawState.bruRotationMode;
+        if (!fromSet && !fromExtra && !keepNativeRotationOff) return undefined;
+        const out = keepNativeRotationOff ? [115] : [];
         (fromSet || []).concat(fromExtra || []).forEach(function (f) { if (out.indexOf(f) < 0) out.push(f); });
         return out.length ? out : undefined;
       })(),
@@ -3170,11 +3254,8 @@
       grainDepthJitter: nativeGrainJitter || (brush.grainDepthJitter > 0 && (texMatchId || texAssetId))
         ? brush.grainDepthJitter : undefined,
       taperOn: brush.taperOn,
-      /* 【第279轮】锥度起笔/收笔长度（f75/f76）**不进写侧**：BRU→BRU 由 `_rawUnknown` 原样透传
-         已经逐字节保留；改成语义写回会引入两个新问题——① 与 Procreate 的长度单位不同
-         （BRU 0~8 vs Procreate 0~1），② 跨格式回来后 Procreate 的默认值 0.2/0.3 会被当成
-         「源里有值」写进 BRU（roundtrip_baseline 的 taperStartLengthPresence 180/180 红）。
-         所以只读出来用于「跨格式提示」，不参与写出。 */
+      _bruMappedTaperStart: procreateToBruTaperLength(brush, true),
+      _bruMappedTaperEnd: procreateToBruTaperLength(brush, false),
       /* 【第232轮】源 BRU 显式带 f77/f78 的标记必须传下去：bru.js 的写侧靠它决定
          「锥度开关关着也要把尺寸/透明度写出来」。少了这个键，轻舟「色块平铺」f77=0.36 往返成 1。 */
       _bruTaperFields: brush._bruTaperFields === true,
@@ -3258,26 +3339,7 @@
       const parts = editedPressureFields(util.concat(brush._rawUnknown || []), pressureEdit);
       if (parts) meta._rawUnknown = parts;
     }
-    // Procreate's main canvas soft-light (17) maps to the calibrated BRU
-    // canvas blend (f69=8). Do not infer from grain, dual or burnt-edge modes.
-    // Conflicting archive twins and BRU roundtrip fields retain their state.
-    const pcCanvas = brush._params;
-    /* 【第399轮（作者：Lead）】第389轮把 f69 画布混合从「只认 17→8（晶冻柔光）」扩到
-       全 12 项实机标定映射（1/2/3/4/9/10/11/13/14/16/17/21 → f69=1..12），
-       归口 model-hsjpro.mapCanvasBlendMode（内部已做 archive 三值一致性拦截，不一致返回 null）。
-       未映射的模式不在此处理：由 canvasBlendReport 进损失报告，不静默降级。 */
-    if (brush.source === 'procreate' && !brush._bruExtra && !brush._pcLinkedSecondary && pcCanvas) {
-      const mapped69 = hsjModel.mapCanvasBlendMode(brush);
-      if (mapped69 !== null && mapped69 !== undefined) {
-        const unknown = meta._rawUnknown || [];
-        const bytes = util.concat(unknown);
-        const fields = pbScan(bytes, 0, bytes.length);
-        if ((!bytes.length || (fields.length && fields[fields.length - 1].end === bytes.length)) &&
-            !fields.some(function (field) { return field.f === 69; })) {
-          meta._rawUnknown = unknown.concat([rawVarintField(69, mapped69)]);
-        }
-      }
-    }
+    if (brush.source === 'procreate' && !brush._pcLinkedSecondary) applyProcreateCanvas(brush, meta);
     const embeddedEdit = nativePressureSecondaryEdit(brush.dualSubBrush);
     editEmbeddedPressure(meta, embeddedEdit === undefined ? opts._linkedPressureSecondary : embeddedEdit);
     /* 【第297轮（作者：Lead）】显式改动优先于「源里没有」：用户/调用方改过的字段一律写出去，
@@ -3293,7 +3355,10 @@
           flowPct: [51], minFlowRatio: [51], colorPerTip: [65], smoothingStrength: [80],
           bruRotationMode: [115], bruDualEnabled: [119]
         };
-        const keep = absentIn.slice();
+        // A native Procreate edit is already in its reader snapshot. An
+        // omitted f29/f32 from the original BRU cannot erase that new value.
+        const keep = absentIn.filter(f => !(f === 29 && brush._bruPcTextureInversionEdited) &&
+          !(f === 32 && brush._bruPcShapeInversionEdited));
         Object.keys(EDIT_KEYS).forEach(function (k) {
           /* 只在快照里**确实记过这个键**时才判定「改过」：快照缺键说明解析时本来就没这个语义，
              此时 meta 里的 false/0 只是 convert 侧兜底，不能当成用户改动（否则 f32/f51 会被全量补写）。 */
@@ -3466,7 +3531,7 @@
         embeddedEdits.set(linked, embeddedEdits.has(linked) && embeddedEdits.get(linked) !== edit ? null : edit);
       }
     }
-    return { opts: opts, packOpts: packOpts, byId, embeddedEdits, used: new Map(), items: [] };
+    return { opts: opts, packOpts: packOpts, byId, embeddedEdits, nextName: util.createExportNamer(60), items: [] };
   }
 
   function bruPackAddItem(ctx, brushList, brush, i) {
@@ -3480,10 +3545,7 @@
     const edit = ctx.embeddedEdits.get(brush);
     const entry = Number.isFinite(edit) ? Object.assign({}, brush, { colorPressureSecondary: edit }) : brush;
     const made = makeBru(entry, itemOpts);
-    let base = sanitizeName(brush && brush.name, i);
-    let name = base, k = 2;
-    while (ctx.used.has(name.toLowerCase())) { name = base + ' (' + k + ')'; k++; }
-    ctx.used.set(name.toLowerCase(), 1);
+    const name = ctx.nextName(sanitizeName(brush && brush.name, i));
     ctx.items.push(Object.assign({}, made.meta, { name: name, png: made.pngBytes }));
     void brushList;
   }
@@ -3872,12 +3934,15 @@ function makeBruPack(brushList, opts) {
       h = Math.max(1, Math.round(h * scale));
       rgba = png.resize(rgba, tipImg.w, tipImg.h, w, h);
     }
-    const name = String(names[i] || brush.name || ('brush_' + (i + 1)))
+    const name = String(names[i] || brush.name || ('brush_' + (i + 1)));
     // 纹理：ABR 现在可以写真实 patt 图案块；只有关闭 psTexture 时才退化为烘焙
     // 默认策略（越还原越好）：
     //  · 源有原始描述符（保留引用路径）→ 保留原纹理引用
     //  · 需要重建描述符（其他格式来源）→ 把纹理烘焙进笔尖（PS 不会从 ABR 导入图案，写图案引用会变空）
     const willUseRaw = keepRaw && !!brush._rawPreset;
+    // 合并多个原生 ABR 时，编号在参数比较之后才生成。仅补预设显示名，
+    // 不要改独立的笔尖名、采样引用或未编辑的原生属性。原包透传在入口已单独处理。
+    if (willUseRaw && name !== brush.name && name !== sanitizeName(brush.name, i)) paths.add('Nm  ');
     const textureMode = opts.textureMode === 'pattern';
     const patternRef = (brush.hasTexture && (textureMode || willUseRaw) &&
       ((opts.patternRefs && opts.patternRefs.get(textureKey(brush))) || opts.patternRef)) || null;
@@ -3920,7 +3985,7 @@ function makeBruPack(brushList, opts) {
       dynamicsControlRoundness: brush.dynamicsControlRoundness === undefined ? (brush.tiltRoundnessDyn > 0 ? 3 : undefined) : brush.dynamicsControlRoundness,
       dynamicsControlScatter: brush.dynamicsControlScatter,
       dynamicsControlCount: brush.dynamicsControlCount,
-      dynamicsControlFlow: brush.dynamicsControlFlow,
+      dynamicsControlFlow: opts.pressure === false && brush.dynamicsControlFlow === 2 ? 0 : brush.dynamicsControlFlow,
       dynamicsFadeSteps: (fade.sizeSteps !== undefined || fade.opacitySteps !== undefined)
         ? Object.assign({}, brush.dynamicsFadeSteps,
             fade.sizeSteps !== undefined ? { size: fade.sizeSteps } : null,
@@ -4760,6 +4825,10 @@ function makeBruPack(brushList, opts) {
       if (!(opts.spacingOverride > 0) && saved.spacingValid && brush.spacingPct === base.spacingPct)
         restore.plotSpacing = native.plotSpacing;
       restoreRenderSettings(brush, saved.render, opts, restore);
+      const canvas = !isSecondary ? editedBruCanvas(brush, base) : undefined;
+      if (canvas !== undefined && brush.blendMode === undefined) {
+        Object.assign(restore, {blendMode:canvas, extendedBlend:canvas, extendedBlend2:canvas});
+      }
       brush = Object.assign({}, brush, { _pcScalarRestore: restore });
     }
     if (brush.source === 'bru' && brush._procreateDualBridge && allowNativeProcreateRestore(opts)) {
@@ -4795,7 +4864,10 @@ function makeBruPack(brushList, opts) {
               const value = brush.colorPerTip === false ? Math.pow(brush.colorJitterFgBg, 2.2) : brush.colorJitterFgBg;
               original._rawArchive = bplist.patchKeyedArchive(original._rawArchive, {[key]:value});
             }
-            if (!same || brush.sizePx !== state.sizePx) {
+            const canvas = editedBruCanvas(brush, state);
+            const changedCanvas = canvas !== undefined && canvas !== original.blendMode;
+            if (changedCanvas) original.blendMode = canvas;
+            if (!same || brush.sizePx !== state.sizePx || changedCanvas) {
               for (const layer of [original, original.dualSubBrush]) {
                 if (Array.isArray(layer._rawEntries)) layer._rawEntries = layer._rawEntries.filter(e => e.name !== 'QuickLook/Thumbnail.png');
               }
@@ -4880,11 +4952,25 @@ function makeBruPack(brushList, opts) {
           });
         }
       }
+    }
+    if (!isSecondary && brush.source === 'bru' && brush.dualSubBrush) {
       const sub = brush.dualSubBrush;
-      if (!isSecondary && sub && (sub._procreateGrainChunk || sub._pcScalar || sub._noShapeMark)) {
-        const restored = procreateExportTip(prepareBruForCrossFormat(sub), opts, true);
-        if (restored._carriedProcreateGrain || restored._pcScalarRestore) brush = Object.assign({}, brush, { dualSubBrush: restored, dualTip: restored.tip });
+      const normalized = prepareBruForCrossFormat(sub);
+      const restored = opts.fidelity !== false && !opts.noTextureBake &&
+        (sub._procreateGrainChunk || sub._pcScalar || sub._noShapeMark)
+        ? procreateExportTip(normalized, opts, true) : null;
+      if (restored && (restored._carriedProcreateGrain || restored._pcScalarRestore)) {
+        brush = Object.assign({}, brush, {dualSubBrush: restored, dualTip: restored.tip});
+      } else if (normalized !== sub) {
+        // Sub01 is serialized recursively without another converter entry.
+        brush = Object.assign({}, brush, {dualSubBrush: normalized});
       }
+    }
+    // 只在备份与素材校验完成后为主笔绑定画布模式，不污染 BRU 的其他导出路径。
+    if (!isSecondary && brush.source === 'bru' && brush.blendMode === undefined) {
+      const mode = bruCanvasMode(brush);
+      if (mode === null) brush = Object.assign({}, brush, {_unknownBruCanvas:true});
+      else if (mode) brush = Object.assign({}, brush, {blendMode:mode});
     }
     if (brush.source === 'bru' && (!brush.tip || brush._tipFromBuiltin === brush.oldTexId)) {
       const builtinRef = builtinTipKey(brush);
@@ -4894,10 +4980,10 @@ function makeBruPack(brushList, opts) {
     if (tip) return Object.assign({}, brush, { tip });
     const shape = Object.assign({}, brush, { angle: 0, roundness: 100 });
     if (!usesBruDabTexture(brush, opts)) {
-      return Object.assign({}, brush, { tip: synthTip(shape, 256, opts) });
+      return Object.assign({}, brush, {tip: synthTip(shape, 256, opts), _bruSyntheticShape: true});
     }
     const texture = textureGray(brush);
-    if (!texture) return Object.assign({}, brush, { tip: synthTip(shape, 256, opts) });
+    if (!texture) return Object.assign({}, brush, {tip: synthTip(shape, 256, opts), _bruSyntheticShape: true});
     const brightnessBlend = brush.bruTextureBlendMode === 14;
     const histogram = new Uint32Array(256);
     for (const value of texture.gray) histogram[brightnessBlend ? 255 - value : value]++;
@@ -5035,6 +5121,7 @@ function makeBruPack(brushList, opts) {
     const bytes = procreate.writeBrush(b2, opts);
     const warnings = b2._bruGrainInTip ? ['画世界逐笔尖纹理已合成到形状中，目标软件的混合与深度动态为近似效果'] : [];
     if (b2._sharedSubSizeWarning) warnings.push(b2._sharedSubSizeWarning);
+    if (b2._unknownBruCanvas) warnings.push('画布混合模式未知或冲突，未按该值设置 Procreate 画布混合');
     if (b2._procreateDualBridge || b2._procreateDualBridgeInvalid) warnings.push('副笔源备份损坏或当前设置已更改，无法安全恢复原副笔；保留当前画世界笔刷内容');
     return { bytes: bytes, name: brush.name || 'brush', warnings };
   }
@@ -5080,6 +5167,8 @@ function makeBruPack(brushList, opts) {
        以前这里连 warnings 字段都没有，用户拿到的 brushset 里几十支笔刷没纹理却毫无提示，
        在 Procreate 里表现就是笔尖发糊/发花（楠.bru 实测 38/46 支属后者）。 */
     const warnings = list.map(b => b._sharedSubSizeWarning).filter(Boolean);
+    const unmappedCanvas = list.filter(b => b._unknownBruCanvas).length;
+    if (unmappedCanvas) warnings.push(unmappedCanvas + ' 支画世界笔刷的画布混合模式未知或冲突，未按该值设置 Procreate 画布混合');
     const bridgeFallback = list.filter(function (b) { return b._procreateDualBridge || b._procreateDualBridgeInvalid; }).length;
     if (bridgeFallback) warnings.push(bridgeFallback + ' 支笔刷的副笔源备份损坏或当前设置已更改，无法安全恢复原副笔，已保留当前画世界笔刷内容');
     const baked = list.filter(function (b) { return b._bruGrainInTip; }).length;
@@ -5424,15 +5513,10 @@ function makeBruPack(brushList, opts) {
     opts = opts || {};
     const files = [];
     const warnings = [];
-    const used = Object.create(null);
+    const nextName = util.createExportNamer(120, { underscore: true });
     for (const b of (brushList || [])) {
       const made = makeGih([b], opts);
-      let base = sanitizeName(String(b && b.name || 'brush'), 0, true) || 'brush';
-      /* 同名笔刷不能互相覆盖（GIMP 按文件名建索引，重名会只留一个） */
-      let uniq = base;
-      let k = 2;
-      while (used[uniq.toLowerCase()]) { uniq = base + '_' + k; k++; }
-      used[uniq.toLowerCase()] = true;
+      const uniq = nextName(sanitizeName(String(b && b.name || 'brush'), 0, true));
       files.push({ name: uniq, bytes: made.bytes, scatterPipe: !!made.scatterPipe });
       if (made.warnings && made.warnings.length) for (const w of made.warnings) if (warnings.indexOf(w) < 0) warnings.push(w);
     }
@@ -5552,19 +5636,10 @@ function makeBruPack(brushList, opts) {
     /* 第189轮：同名笔刷过去会产出两个同名 .mdp，批量保存时后者覆盖前者（只剩一支）。
        与 makeTipPngPack / makeGihFiles 同一口径：NFC 归一 + 大小写折叠去重，
        重名追加 _2/_3；追加后仍守住 60 字符上限（按码点截断，不切代理对）。 */
-    const used = new Map();
+    const nextName = util.createExportNamer(60, { underscore: true });
     for (const b of list) {
       const b2 = withTipRGBA(withExportSettings(b, opts), opts, { bake: true, fit: true });
-      const base = sanitizeName(b2.name || 'material', 0);
-      let name = base;
-      let k = 2;
-      while (used.has(name.normalize('NFC').toLowerCase())) {
-        const suffix = '_' + k;
-        k++;
-        const room = 60 - suffix.length;
-        name = (base.length > room ? util.cutUtf16(base, room).replace(/[. ]+$/, '') : base) + suffix;
-      }
-      used.set(name.normalize('NFC').toLowerCase(), true);
+      const name = nextName(sanitizeName(b2.name || 'material', 0));
       chunks.push({ name: name + '.mdp', data: medibang.writeMdp(b2) });
     }
     /* 第165轮：.mdp 是「材质/图章文档」，XML 只带图像宽高，不存任意笔刷参数；
@@ -5812,13 +5887,10 @@ Write-Host 'restart MediBang Paint Pro'
     opts = opts || {};
     const zipMod = isNode ? require('./zip.js') : root.BC.zip;
     const entries = [];
-    const used = new Map();
+    const nextName = util.createExportNamer(120);
     brushList.forEach(function (b, i) {
       const made = makeTipPng(b, Object.assign({}, opts, { maxTipSize: Math.max(opts.maxTipSize || 2048, 512) }));
-      let base = sanitizeName(b.name, i, true);
-      let name = base, k = 2;
-      while (used.has(name.toLowerCase())) { name = base + ' (' + k + ')'; k++; }
-      used.set(name.toLowerCase(), 1);
+      const name = nextName(sanitizeName(b.name, i, true));
       entries.push({ name: name + '.png', data: made.bytes });
     });
     const lines = [
@@ -6049,21 +6121,8 @@ Write-Host 'restart MediBang Paint Pro'
   function uniqueNames(brushes) {
     // #48（WorkBuddy 第106轮）：统一去重口径——大小写折叠（Windows/PS 文件名与预设名大小写不敏感，
     // 'ABC'/'abc' 会互相覆盖导致预设与采样错位）；加后缀后复核 60 字符上限。
-    const seen = new Map();
-    return brushes.map((b, i) => {
-      const base = sanitizeName(b.name, i);
-      let n = base;
-      let k = 2;
-      while (seen.has(n.normalize('NFC').toLowerCase())) {
-        const suf = ' (' + k + ')';
-        k++;
-        n = (base.length + suf.length > 60)
-          ? util.cutUtf16(base, 60 - suf.length).replace(/[. ]+$/, '') + suf
-          : base + suf;
-      }
-      seen.set(n.normalize('NFC').toLowerCase(), 1);
-      return n;
-    });
+    const nextName = util.createExportNamer(60);
+    return brushes.map((b, i) => nextName(sanitizeName(b.name, i)));
   }
 
   const api = { groupBrushBuckets, detect, parseFile, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeGbr, makeMyb, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
