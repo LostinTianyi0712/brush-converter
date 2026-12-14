@@ -90,7 +90,7 @@
             <option value="tpl">Photoshop 工具预设 .tpl</option>
           </optgroup>
           <optgroup label="Procreate">
-            <option value="brushset">Procreate .brushset</option>
+            <option value="brushset">Procreate（笔刷库 / 笔刷组）</option>
             <option value="brush">Procreate .brush</option>
           </optgroup>
           <optgroup label="优动漫 / CLIP STUDIO PAINT">
@@ -161,24 +161,25 @@
                 <div class="fmt-title">画世界 .bru 专属</div>
                 <div class="opt-row">
                   <div class="opt">
-                    <label>双笔刷写法</label>
+                    <label>双笔刷写法（单条仍在测试，若重影请选自动）</label>
                     <select id="optBruEmbed">
-                      <option value="1" selected>内嵌单支（原生3.0，推荐）</option>
-                      <option value="0">主笔+辅助条目（旧写法）</option>
+                      <option value="compact" selected>单条双笔（默认，无法内嵌时跳过）</option>
+                      <option value="1">自动（兼容，可能增加辅助条目）</option>
+                      <option value="0">主笔+辅助条目（兼容拆分）</option>
                     </select>
                   </div>
                   <div class="opt">
-                    <label>单独文件模式下的双笔刷</label>
+                    <label>Procreate / PS 双笔处理</label>
                     <select id="optDualPair">
-                      <option value="1" selected>输出主笔+第二支（原生双重笔刷）</option>
-                      <option value="0">合成进单一笔尖</option>
+                      <option value="1" selected>按上方写法（默认）</option>
+                      <option value="0">静态合成单一笔尖（覆盖上项）</option>
                     </select>
                   </div>
                   <div class="opt">
-                    <label>真纹理（纹理层）</label>
+                    <label>额外叠加沙纸</label>
                     <select id="optBruTex">
-                      <option value="off" selected>关（只烘焙，默认）</option>
-                      <option value="auto">开：叠加内置沙纸（真颗粒）</option>
+                      <option value="off" selected>关（自动匹配原纹理）</option>
+                      <option value="auto">开：叠加内置沙纸</option>
                       <option value="pt24">开：沙纸（细颗粒）</option>
                     </select>
                   </div>
@@ -271,9 +272,9 @@
                   </select>
                 </div>
                 <div class="opt">
-                  <label>纹理烘焙进笔尖</label>
+                  <label>纹理处理</label>
                   <select id="optGrainBake">
-                    <option value="on" selected>开启（烘进笔尖）</option>
+                    <option value="on" selected>开启（匹配或烘焙）</option>
                     <option value="off">关闭（纯净笔尖）</option>
                   </select>
                 </div>

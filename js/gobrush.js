@@ -438,6 +438,23 @@
     }
   }
 
+  // 每个 brush_*.info 的 C018 独立，不能用主笔猜副笔，也不能把流量归到透明度。
+  function pressureAxes(values, warnings, label) {
+    const size = values.pencilPressureSize;
+    const alpha = values.pencilPressureAlpha;
+    const flow = values.pencilPressureFlow;
+    const axes = [size, alpha, flow];
+    if (axes.some(n => n < 0)) warnings.push(label + '：负向压感保留在原生属性中，跨格式不按正向压感开启。');
+    if (axes.some(n => n > 0 && n < 100)) warnings.push(label + '：非满量程压感跨格式近似换算，不代表响应强度相同。');
+    if (flow > 0) warnings.push(label + '：流量压感独立于不透明度，只有支持独立流量控制的目标可映射。');
+    return {
+      pressure: size > 0 || alpha > 0,
+      pressureSize: size > 0,
+      pressureOpacity: alpha > 0,
+      dynamicsControlFlow: flow === undefined ? undefined : (flow > 0 ? 2 : 0)
+    };
+  }
+
   function parseOne(bytes, fileName) {
     const warnings = [];
     const entries = zip.read(bytes);
@@ -487,23 +504,7 @@
        整块用模板（真实导出「调色刀」）的值覆盖掉源笔刷（原生样本 22~34/119 项被改）。 */
     const props = infoFile ? extractProps(infoFile) : { values: {}, meta: {}, curves: {}, block: null };
     const paramTags = infoFile ? extractParamTags(infoFile) : {};
-    // C018 当前值：三路独立。通用 pressure 是尺寸/不透明度的旧别名，
-    // 流量单独进入控制源（2 = 笔压），不能借开不透明度或尺寸来表达。
-    const pencilSize = props.values.pencilPressureSize;
-    const pencilAlpha = props.values.pencilPressureAlpha;
-    const pencilFlow = props.values.pencilPressureFlow;
-    const pressureSize = pencilSize > 0;
-    const pressureOpacity = pencilAlpha > 0;
-    const pressureAxes = [pencilSize, pencilAlpha, pencilFlow];
-    if (pressureAxes.some(n => n < 0)) {
-      warnings.push('天生会画：负向压感保留在原生属性中，跨格式不按正向压感开启。');
-    }
-    if (pressureAxes.some(n => n > 0 && n < 100)) {
-      warnings.push('天生会画：非满量程压感跨格式按开关近似，不代表响应强度相同。');
-    }
-    if (pencilFlow > 0) {
-      warnings.push('天生会画：流量压感独立于不透明度，只有支持独立流量控制的目标可映射。');
-    }
+    const axes = pressureAxes(props.values, warnings, '天生会画');
     if (!shape) warnings.push('该 .gobrush 没有 shape PNG，转换时会生成程序化笔尖');
     warnings.push('天生会画尺寸按300dpi真机近似标定换算为像素（尺寸百分比会取整）；其他DPI、画布缩放和真实压感笔迹仍待核对，可用「整体尺寸倍数」微调');
     // Keep source pixels; logical brush diameter is independent of resolution.
@@ -530,10 +531,7 @@
       hardness: 1,
       angle: 0,
       roundness: 100,
-      pressure: pressureSize || pressureOpacity,
-      pressureSize,
-      pressureOpacity,
-      dynamicsControlFlow: pencilFlow === undefined ? undefined : (pencilFlow > 0 ? 2 : 0),
+      ...axes,
       minSizeRatio: (params.minSizeRatio !== undefined ? params.minSizeRatio : 1),
       minOpacityRatio: (params.minOpacityRatio !== undefined ? params.minOpacityRatio : 1),
       flowPct: (params.flowPct !== undefined ? params.flowPct : 1),
@@ -600,6 +598,7 @@
       gopaintPropBlock: props.block || undefined,
       gopaintParams: paramTags,
       gopaintPropBase: {
+        name: name,
         sizePx: sizePx,
         gopaintMaxSizePct: params.maxSizePct,
         minSizeRatio: (params.minSizeRatio !== undefined ? params.minSizeRatio : 1),
@@ -654,6 +653,7 @@
         const subTip = (subRes.shape || subRes.grayShape) ? decodePng(subRes.shape || subRes.grayShape, 'lum') : null;
         const subGrain = subRes.grain ? decodePng(subRes.grain, false) : null;
         const subParams = extractParams(subEntry.data);
+        const subProps = extractProps(subEntry.data).values;
         const subMax = subParams.maxSizePct > 0 ? subParams.maxSizePct : 262;
         const subMin = subParams.minSizePct || 0;
         const subSizePx = subParams.size >= 0 && subParams.size <= 100
@@ -665,6 +665,16 @@
         brush.dualTip = subTip || null;
         brush.dualSubBrush = {
           name: subName,
+          source: 'gopaint',
+          _gopaintSubUuid: subEntry.uuid,
+          gopaintProps: {
+            pencilPressureSize: subProps.pencilPressureSize,
+            pencilPressureAlpha: subProps.pencilPressureAlpha,
+            pencilPressureFlow: subProps.pencilPressureFlow
+          },
+          ...pressureAxes(subProps, warnings, '天生会画副笔'),
+          minSizeRatio: subParams.minSizeRatio === undefined ? 1 : subParams.minSizeRatio,
+          minOpacityRatio: subParams.minOpacityRatio === undefined ? 1 : subParams.minOpacityRatio,
           tip: subTip || null,
           grain: subGrain || null,
           sizePx: subSizePx,

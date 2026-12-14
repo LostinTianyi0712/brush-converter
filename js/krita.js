@@ -25,6 +25,7 @@
   }
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
   const util = isNode ? require('./util.js') : root.BC.util;
+  const ir = isNode ? require('./ir.js') : (root.BC && root.BC.ir);
   const png = isNode ? require('./png.js') : root.BC.png;
   const gimp = isNode ? require('./gimp.js') : root.BC.gimp;
 
@@ -110,6 +111,21 @@
 
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
+  // Read or replace an existing spacing attribute, keeping its quotes and whitespace.
+  // Consume complete quoted values so lookalike text in filenames is never edited.
+  function spacingAttr(tag, key, replacement) {
+    const attr = /\s([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*')/g;
+    let match;
+    while ((match = attr.exec(tag))) {
+      if (match[1] !== key) continue;
+      const old = match[2].slice(1, -1);
+      if (replacement === undefined) return old;
+      const end = attr.lastIndex - 1;
+      return tag.slice(0, end - old.length) + replacement + tag.slice(end);
+    }
+    return replacement === undefined ? null : tag;
+  }
+
   function parseBrushDefinition(raw) {
     if (!raw) return null;
     const brushM = /<Brush\b([^>]*?)(?:\s*\/>|>([\s\S]*?)<\/Brush>)/.exec(raw);
@@ -123,7 +139,7 @@
       return m ? m[1] : null;
     }
     return {
-      spacing: attr(attrs, 'spacing'),
+      spacing: spacingAttr(attrs, 'spacing'),
       angle: attr(attrs, 'angle'),
       density: attr(attrs, 'density'),
       randomness: attr(attrs, 'randomness'),
@@ -157,8 +173,52 @@
     return { id: id[1], start: Number(pts[0][1]), end: Number(pts[1][1]) };
   }
 
+  // KDE KisKritaSensorPack::read / KisCurveOption::sizeLikeValue:
+  // PressureSize enables the whole option (not necessarily a pressure sensor).
+  // SizeValue is its multiplier, not a minimum. A shared curve defaults to
+  // the last listed sensor's curve; a saved commonCurve takes precedence.
+  // Pixel Opacity/Flow are NotCheckable (KisStandardOptionData.h): use
+  // their own UseCurve and active sensors, not a saved Pressure* bit.
+  function pixelSensorInfo(params, key, checked) {
+    const value = key => params[key] && params[key].text;
+    const enabled = key => !params[key] || /^(true|1)$/i.test(value(key));
+    const raw = params[key + 'Sensor'] ? params[key + 'Sensor'].raw : '';
+    const idOf = tag => (/\bid\s*=\s*["']([^"']+)["']/.exec(tag) || [])[1];
+    const id = idOf((/<params\b[^>]*>/.exec(raw) || [''])[0]);
+    const list = id === 'sensorslist';
+    const nodes = list ? raw.match(/<ChildSensor\b[^>]*?(?:\/>|>[\s\S]*?<\/ChildSensor>)/g) || [] : [raw];
+    const pressure = nodes.find(n => idOf(n) === 'pressure');
+    const dynamic = checked && enabled(key + 'UseCurve');
+    const defaultPressure = !raw.trim() || (key !== 'Size' && list && !nodes.length);
+    const active = dynamic && (!!pressure || defaultPressure);
+    const same = enabled(key + 'UseSameCurve');
+    let pts = null, shared = '0,0;1,1;';
+    if (active || same) {
+      const node = same ? nodes[nodes.length - 1] : pressure;
+      const match = /<curve>([^<]*)<\/curve>/.exec(node || '');
+      let text = match ? match[1] : '';
+      if (!raw.includes('<curve>') && params['Custom' + key] && enabled('Custom' + key)) text = value('Curve' + key);
+      if (same && params[key + 'commonCurve']) text = value(key + 'commonCurve');
+      const pairs = String(text || '0,0;1,1;').trim().replace(/;$/, '').split(';').map(row => row.split(','));
+      if (pairs.every(p => p.length === 2 && p[0].trim() && p[1].trim())) {
+        const curve = sanitizeCurvePoints(pairs);
+        if (active) pts = curve;
+        if (same && curve) shared = curvePointsText(curve);
+      }
+    }
+    const strength = Number(value(key + 'Value') || 1);
+    return {
+      active, pts, list, same, pressure, nodes, shared,
+      other: dynamic && nodes.some(n => n && idOf(n) !== 'pressure'),
+      strength: checked && Number.isFinite(strength) && strength >= 0 && strength <= 1 ? strength : 1,
+      floor: !active ? 1 : pts && pts[0].x === 0 && pts[pts.length - 1].y === 1 ? pts[0].y : 0
+    };
+  }
+
   function readColorJitter(params) {
     const out = {};
+    const clocks = {}, scopes = new Set();
+    let strongest = 0;
     for (const [key, field] of COLOR_AXES) {
       const flag = params['Pressure' + key], strength = params[key + 'Value'];
       if (!flag || !/^(true|1)$/i.test(flag.text)) continue;
@@ -170,16 +230,88 @@
         if ((type && type.text !== 'plain') || s.end !== 1) continue;
       } else if (Math.abs(s.start + s.end - 1) > 0.000002) continue;
       if (s.start >= s.end) continue;
-      // 统一模型只能表示一种作用范围，不能把不同传感器静默拼成同一档。
-      if (out.colorPerTip !== undefined && out.colorPerTip !== perTip) return {};
+      const amount = s.end - s.start;
+      clocks[field] = perTip;
+      scopes.add(perTip);
       out.colorDynamicsOn = true;
-      out.colorPerTip = perTip;
-      out[field] = s.end - s.start;
+      out[field] = amount;
+      // Single-clock destinations retain the amplitude of every readable axis,
+      // while choosing the scope of the strongest axis (tie: per dab).
+      if (amount > strongest + 0.000001 || (Math.abs(amount - strongest) <= 0.000001 && (perTip || !strongest))) {
+        strongest = amount;
+        out.colorPerTip = perTip;
+      }
     }
+    if (scopes.size > 1) out._kritaColorClocks = { perTip: out.colorPerTip, fields: clocks };
     return out;
   }
 
-  function parseKpp(bytes, fileName, resourceMap) {
+  // In a KPP the top-level requiredBrushFilesList can name BOTH shapes.
+  // Only the definition and that role's own requiredBrushFile identify it.
+  const MASK_PREFIX = 'MaskingBrush/Preset/';
+  const MAX_SAVED_TIP = 16 * 1024 * 1024, MAX_SAVED_TIPS = 64 * 1024 * 1024;
+  function tipReference(params, prefix) {
+    const def = params[prefix + 'brush_definition'];
+    const brush = def && parseBrushDefinition(def.raw);
+    if (brush && brush.brushType === 'auto_brush') return '';
+    const file = params[prefix + 'requiredBrushFile'];
+    const name = (brush && brush.filename) || (file && file.text) || '';
+    return decodeXmlEntities(name.trim()).replace(/\\/g, '/');
+  }
+
+  // Index brush resources separately: patterns/ and previews can have the
+  // same basename. An ambiguous basename must not pick the first ZIP entry.
+  function brushResourcePool() {
+    const paths = new Map(), aliases = new Map();
+    function put(map, name, data) { map.set(name, map.has(name) ? null : data); }
+    return {
+      files: new WeakMap(), total: 0,
+      add(name, data) {
+        if (!/^brushes\/.+/i.test(name)) return;
+        const key = name.slice(8);
+        put(paths, key, data);
+        put(aliases, key.split('/').pop(), data);
+      },
+      get(name) {
+        const key = name.replace(/^brushes\//i, '');
+        return paths.has(key) ? paths.get(key) : aliases.get(key);
+      }
+    };
+  }
+
+  function rawBrushFile(data, name, pool, decoded) {
+    if (!data) return { issue: data === null ? '同名资源不明确' : '缺少原图' };
+    if (data.length > MAX_SAVED_TIP) return { issue:'原图超过单项保留上限' };
+    const ext = (/\.(png|gbr|gih)$/i.exec(name) || [])[1];
+    if (!ext) return { issue:'原图格式暂不支持' };
+    const kind = ext.toLowerCase();
+    const cached = pool && pool.files.get(data);
+    if (cached && cached.kind === kind) return cached;
+    if (pool && pool.total + data.length > MAX_SAVED_TIPS) return { issue:'原图超过整包保留上限' };
+    try {
+      if (kind === 'png' && png.isPng(data) && data.length >= 24) {
+        if (!decoded) {
+          const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+          if (view.getUint32(16) * view.getUint32(20) > 16777216) return { issue:'蒙版图像过大' };
+          png.decode(data);
+        }
+      } else if (kind === 'gbr' && gimp.isGbr(data)) {
+        const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        const end = view.getUint32(0) + view.getUint32(8) * view.getUint32(12) * view.getUint32(16);
+        if (end > data.length) return { issue:'GBR 原图不完整' };
+      } else if (kind === 'gih') {
+        if (!decoded && !gimp.parseGih(data, name).brushes.length) return { issue:'GIH 未找到笔尖' };
+      } else return { issue:'原图类型不匹配' };
+    } catch (_) { return { issue:'原图无法解码' }; }
+    // Uncompressed ZIP entries may be subarrays of the whole input. Never
+    // retain the entire archive through a view of a single small brush.
+    const bytes = data.byteLength === data.buffer.byteLength ? data : Uint8Array.from(data);
+    const file = { bytes, kind, md5:util.md5(bytes) };
+    if (pool) { pool.total += bytes.length; pool.files.set(data, file); }
+    return file;
+  }
+
+  function parseKpp(bytes, fileName, resourceMap, pool) {
     const warnings = [];
     const chunks = png.readTextChunks(bytes);
     const xml = chunks.preset || '';
@@ -252,10 +384,24 @@
       return !!(params[useCurve] && /^(true|1)$/i.test(params[useCurve].text.trim()) &&
         params[sensor] && /pressure/i.test(params[sensor].raw));
     }
-    const sizeDyn = pressureEnabled('PressureSize','SizeUseCurve','SizeSensor');
-    const opDyn = pressureEnabled('PressureOpacity','OpacityUseCurve','OpacitySensor');
+    const sizeChecked = pressureEnabled('PressureSize','SizeUseCurve','SizeSensor');
+    const pixelSize = paintop && paintop[1] === 'paintbrush' ? pixelSensorInfo(params, 'Size', sizeChecked) : null;
+    const sizeDyn = pixelSize ? pixelSize.active : sizeChecked;
+    // A legacy flag alone can be all that is left in an older export.
+    // Modern presets default to enabled even with PressureOpacity=false.
+    const legacyOff = params.PressureOpacity && /^(false|0)$/i.test(params.PressureOpacity.text) &&
+      !params.OpacityUseCurve && !params.OpacitySensor && !params.OpacityUseSameCurve &&
+      !params.OpacitycommonCurve && !params.CustomOpacity && !params.CurveOpacity && !params.OpacitycurveMode;
+    const pixelOpacity = pixelSize ? pixelSensorInfo(params, 'Opacity', !legacyOff) : null;
+    // Older generated presets may carry only the static FlowValue. Do not
+    // invent a pressure curve without evidence of the dynamic setting.
+    const pixelFlow = pixelSize && (params.FlowSensor || params.FlowUseCurve || params.FlowcommonCurve || params.CustomFlow)
+      ? pixelSensorInfo(params, 'Flow', true) : null;
+    const opDyn = pixelOpacity ? pixelOpacity.active : pressureEnabled('PressureOpacity','OpacityUseCurve','OpacitySensor');
     const sizeValHit = params.SizeValue;
-    const minSizeRatioVal = sizeDyn ? (sizeValHit && isFinite(sizeValHit.value) && sizeValHit.value > 0 && sizeValHit.value <= 1 ? clamp(sizeValHit.value, 0.01, 1) : 0.2) : 1;
+    const legacyMin = sizeValHit && isFinite(sizeValHit.value) && sizeValHit.value > 0 && sizeValHit.value <= 1
+      ? clamp(sizeValHit.value, 0.01, 1) : 0.2;
+    const minSizeRatioVal = pixelSize ? pixelSize.floor : sizeDyn ? legacyMin : 1;
     const scatterVal = params.ScatterValue && isFinite(params.ScatterValue.value) ? Math.max(0, params.ScatterValue.value) : 0;
     const scatterFlag = params['Scatter/Enabled'] ? /^(true|1)$/i.test(params['Scatter/Enabled'].text.trim()) : (scatterVal > 0.001);
     const scatterPctVal = scatterFlag ? clamp(scatterVal * 100, 0, 1000) : 0;
@@ -336,6 +482,8 @@
     }
 
     // brush tip: embedded brush resource (Krita 4/5) -> bundle resourceMap (bd.filename + requiredBrushFiles)
+    const mainName = tipReference(params, '');
+    const maskName = tipReference(params, MASK_PREFIX);
     let tip = null;
     const resRe = /<resource\b([^>]*)>([\s\S]*?)<\/resource>/g;
     let rm;
@@ -344,32 +492,43 @@
       const typeM = /type="([^"]*)"/.exec(attrs);
       const type = typeM ? typeM[1] : '';
       if (!/brush/i.test(type)) continue;
+      if (maskName) {
+        // Do not use the first embedded resource if it may belong to the mask.
+        const id = /\b(?:filename|name)="([^"]+)"/.exec(attrs);
+        if (!id || decodeXmlEntities(id[1]) !== mainName) continue;
+      }
       const data = b64ToBytes(rm[2].replace(/<!\[CDATA\[|\]\]>/g, ''));
       try {
         const t = decodeBrushResource(data, fileName);
         if (t) { tip = t; break; }
       } catch (e) { /* try next */ }
     }
-    if (!tip && resourceMap) {
-      // 资源包（.bundle）：同时检索 brush_definition.filename 与 requiredBrushFiles
-      const wanted = [];
-      if (bd && bd.filename) wanted.push(bd.filename.trim());
-      const nameRe = /name="requiredBrushFiles?(?:List)?"[^>]*>\s*<!\[CDATA\[([^\]]*)\]\]/g;
-      let mm;
-      while ((mm = nameRe.exec(xml))) {
-        String(mm[1] || '').split(/[,;]/).forEach(function (n) { n = n.trim(); if (n && wanted.indexOf(n) < 0) wanted.push(n); });
+    const isAutoBrush = !!(bd && bd.brushType === 'auto_brush');
+    const nativeTips = mainName || maskName ? {
+      mainName, maskName, maskOn: !!(params['MaskingBrush/Enabled'] && /^(true|1)$/i.test(params['MaskingBrush/Enabled'].text))
+    } : null;
+    function lookup(name) {
+      if (!name || !resourceMap) return undefined;
+      if (pool) return pool.get(name);
+      return resourceMap['brushes/' + name] || resourceMap[name];
+    }
+    const sourceTip = tip;
+    if (mainName) {
+      const data = lookup(mainName);
+      if (!tip && data) {
+        try { tip = decodeBrushResource(data, mainName); } catch (_) { /* missing or unsupported resource */ }
       }
-      for (const name2 of wanted) {
-        const base2 = name2.replace(/^.*\//, '');
-        const raw = resourceMap[name2] || resourceMap['brushes/' + base2] || resourceMap[base2];
-        if (!raw) continue;
-        try {
-          const t = decodeBrushResource(raw, name2);
-          if (t) { tip = t; break; }
-        } catch (e) { /* next */ }
+      nativeTips.main = rawBrushFile(data, mainName, pool, !!tip && !sourceTip);
+      nativeTips.embedded = !!sourceTip;
+    } else if (!tip && !isAutoBrush && resourceMap && !maskName) {
+      // Legacy preset with only an unambiguous, single-role resource list.
+      const list = params.requiredBrushFilesList || params.requiredBrushFiles;
+      for (const name of (list ? list.text : '').split(/[,;]/)) {
+        try { tip = decodeBrushResource(lookup(name.trim()), name.trim()); } catch (_) { /* next */ }
+        if (tip) break;
       }
     }
-    const isAutoBrush = !!(bd && bd.brushType === 'auto_brush');
+    if (maskName) nativeTips.mask = rawBrushFile(lookup(maskName), maskName, pool, false);
     if (!tip && !isAutoBrush) {
       try {
         const img = png.decode(bytes);
@@ -380,10 +539,12 @@
         // 全不透明 200x200 是 Krita 预设图标缩略图而非笔尖图，避免压成实心黑方块
         if (hasTransparent || (img.width < 128 && img.height < 128)) {
           tip = { w: img.width, h: img.height, rgba: png.toMaskRgba(img.rgba) };
-          warnings.push('该 KPP 未内嵌笔尖资源，使用预设缩略图作为笔尖（可能偏小）');
+          warnings.push(mainName ? 'Krita 主笔尖缺少原图，原格式保留引用；跨格式使用预设缩略图，笔尖可能偏小。'
+            : '该 KPP 未内嵌笔尖资源，使用预设缩略图作为笔尖（可能偏小）');
         }
       } catch (e) { /* no tip */ }
     }
+    if (nativeTips) nativeTips.tipState = util.brushFingerprint({tip});
     if (bd && /^(png|gbr)_brush$/.test(bd.type) && Number(bd.scale)>0) {
       const legacyScale = !bd.version || Number(bd.version) === 1 ? 2 : 1;
       const baseDim = tip ? Math.max(tip.w, tip.h) : sizePx;
@@ -410,23 +571,52 @@
     };
     const kritaCurves = {};
     for (const sensor of ['Size', 'Opacity', 'Flow']) {
-      const c = parseKritaCurve(sensor + 'Sensor');
+      const pixel = sensor === 'Size' ? pixelSize : sensor === 'Opacity' ? pixelOpacity : pixelFlow;
+      const c = pixel ? pixel.pts : parseKritaCurve(sensor + 'Sensor');
       if (c) kritaCurves[sensor] = c;
     }
+    if (pixelSize) {
+      if (pixelSize.other) warnings.push(sizeDyn
+        ? 'Krita：大小由多种传感器共同控制，跨格式只近似保留压力分量。'
+        : 'Krita：大小由非压力传感器控制，跨格式未将它当作笔压。');
+      if (!pixelSize.strength) warnings.push('Krita：大小强度为零，其他格式可能按最小非零笔径写出。');
+      if (pixelSize.strength !== 1) sizePx = pixelSize.strength > 0 ? sizePx * pixelSize.strength : 0.1;
+    }
     const pressureCurve = kritaCurves.Size || kritaCurves.Opacity || null;
-    const op = opDyn && linearSensor(params, 'Opacity');
-    const minOpacityRatio = !opDyn ? 1 : op && op.id === 'pressure' && op.end === 1 ? op.start : undefined;
+    if (pixelOpacity && pixelOpacity.other) warnings.push(opDyn
+      ? 'Krita：不透明度由多种传感器共同控制，跨格式只近似保留压力分量。'
+      : 'Krita：不透明度未使用普通笔压传感器，跨格式未将其他控制当作笔压。');
+    // A nonlinear or combined sensor has no independent minimum slider.
+    // OpacityValue already supplied the static alpha; do not apply it again.
+    const op = !pixelOpacity && opDyn && linearSensor(params, 'Opacity');
+    const curve = pixelOpacity && pixelOpacity.pts;
+    const singleLine = curve && !pixelOpacity.list && curve.length === 2 &&
+      curve[0].x === 0 && curve[1].x === 1 && curve[1].y === 1;
+    const minOpacityRatio = !opDyn ? 1 : singleLine ? curve[0].y :
+      op && op.id === 'pressure' && op.end === 1 ? op.start : undefined;
     const color = paintop && paintop[1] === 'paintbrush' ? readColorJitter(params) : {};
     return {
       _rawXml: rawXml,
       _rawKppName: (fileName || 'brush.kpp'),
       brushes: [Object.assign({
+        _rawKritaTips: nativeTips,
         _rawXml: rawXml,
         _rawKppName: (fileName || 'brush.kpp'),
         /* 解析出来的开关原值：写回时用来判断「这个布尔是源里本来就有的，还是用户改的」。
            PressureSize/PressureOpacity 在 Krita 里可以由 *UseCurve + *Sensor 曲线表达，
            源文件常常没有这两个 param；凭空补一条会让「源有/写有」清单失真。 */
         _rawParsedFlags: {
+          nativeAutoTip: isAutoBrush,
+          pixelFlow: pixelFlow ? {
+            other: pixelFlow.other, curve: pixelFlow.pts && curvePointsText(pixelFlow.pts)
+          } : undefined,
+          pressureFlow: pixelFlow ? pixelFlow.active : undefined,
+          pixelOpacity: pixelOpacity ? {
+            floor: minOpacityRatio, curve: pixelOpacity.pts && curvePointsText(pixelOpacity.pts)
+          } : undefined,
+          pixelSize: pixelSize ? {
+            sizePx, strength: pixelSize.strength, floor: pixelSize.floor, curve: pixelSize.pts && curvePointsText(pixelSize.pts)
+          } : undefined,
           pressureSize: !!sizeDyn,
           pressureOpacity: !!opDyn,
           scatterOn: scatterPctVal > 0.01 || scatterCountVal > 1,
@@ -455,6 +645,8 @@
         pressureSize: !!sizeDyn,
         minSizeRatio: minSizeRatioVal,
         pressureOpacity: !!opDyn,
+        // Independent Flow must never enable Size or Opacity via pressure.
+        pressureFlow: pixelFlow ? pixelFlow.active : undefined,
         minOpacityRatio: minOpacityRatio,
         scatterOn: scatterPctVal > 0.01 || scatterCountVal > 1,
         scatterPct: scatterPctVal,
@@ -556,6 +748,11 @@
   function trimNum(v) { return String(Number(Number(v).toFixed(6))); }
   function patchAttrNum(tagHtml, attr, want) {
     if (!isFinite(want)) return tagHtml;
+    if (attr === 'spacing') {
+      const old = spacingAttr(tagHtml, attr);
+      if (!old || !/^[0-9.eE+-]+$/.test(old) || nearNum(Number(old), want)) return tagHtml;
+      return spacingAttr(tagHtml, attr, trimNum(want));
+    }
     const re = new RegExp('(\\b' + attr + '=")([0-9.eE+-]+)(")');
     return tagHtml.replace(re, function (m, a, n, c) {
       if (nearNum(Number(n), want)) return m;
@@ -632,6 +829,65 @@
     return setParam(xml, prefix + 'Sensor', curveSensorInner(pts));
   }
 
+  // A Pixel sensor list can be active for speed, tilt or fuzzy alone.
+  // An unrelated edit must not switch those off or overwrite native strength.
+  function patchPixelPressure(xml, brush, was, key, enabled) {
+    const isSize = key === 'Size';
+    const before = was['pixel' + key];
+    const flag = 'Pressure' + key;
+    let pts = sensorPointsFor(brush, key);
+    const curveEdit = pts && curvePointsText(pts) !== before.curve;
+    const floorEdit = isSize && Number.isFinite(brush.minSizeRatio) && brush.minSizeRatio !== before.floor;
+    if (was['pressure' + key] === enabled && !(enabled && (curveEdit || floorEdit))) return xml;
+    const params = collectParams(xml);
+    const info = pixelSensorInfo(params, key, true);
+    const other = info.nodes.filter(s => s && s !== info.pressure);
+    if (!enabled) {
+      // Removing just pressure must not change the shared curve supplied
+      // implicitly by the last child of a list.
+      if (info.list && other.length && info.pressure) {
+        if (info.same && !params[key + 'commonCurve'] && before.curve) xml = setParam(xml, key + 'commonCurve', before.curve);
+        return setParam(xml, key + 'Sensor', params[key + 'Sensor'].raw.replace(info.pressure, ''));
+      }
+      if (isSize || params[flag]) xml = setParamBool(xml, flag, false);
+      return setParamBool(xml, key + 'UseCurve', false);
+    }
+    if (isSize || params[flag]) xml = setParamBool(xml, flag, true);
+    xml = setParamBool(xml, key + 'UseCurve', true);
+    if (info.pressure && !curveEdit && !floorEdit) return xml;
+    if (!curveEdit) pts = sizeLine(floorEdit ? brush.minSizeRatio : 0);
+    if (!other.length) {
+      if (info.same && params[key + 'commonCurve']) xml = setParam(xml, key + 'commonCurve', curvePointsText(pts));
+      return setParam(xml, key + 'Sensor', curveSensorInner(pts));
+    }
+    // A Flow list can mix fade and fuzzy children. With per-sensor
+    // curves, replace only the selected child's curve, not the list.
+    if (key === 'Flow' && info.list && info.pressure && !info.same && curveEdit) {
+      const line = '<curve>' + curvePointsText(pts) + '</curve>';
+      const node = info.pressure;
+      const edited = /<curve>/.test(node) ? node.replace(/<curve>[^<]*<\/curve>/, () => line) :
+        node.endsWith('/>') ? node.slice(0, -2) + '>' + line + '</ChildSensor>' :
+        node.replace('</ChildSensor>', () => line + '</ChildSensor>');
+      return setParam(xml, 'FlowSensor', params.FlowSensor.raw.replace(node, () => edited));
+    }
+    // Editing a single axis must not retarget a shared or non-pressure sensor.
+    // Split the shared curve into equivalent per-sensor copies when necessary.
+    const nodes = [];
+    for (let node of other) {
+      if (!info.list) node = node.slice(node.indexOf('<params')).replace(/<(\/?)params\b/g, '<$1ChildSensor').trim();
+      if (info.same) {
+        const line = '<curve>' + info.shared + '</curve>';
+        if (/<curve>/.test(node)) node = node.replace(/<curve>[^<]*<\/curve>/, () => line);
+        else if (node.endsWith('/>')) node = node.slice(0, -2) + '>' + line + '</ChildSensor>';
+        else node = node.replace('</ChildSensor>', () => line + '</ChildSensor>');
+      }
+      nodes.push(node);
+    }
+    nodes.push('<ChildSensor id="pressure"><curve>' + curvePointsText(pts) + '</curve></ChildSensor>');
+    xml = setParamBool(xml, key + 'UseSameCurve', false);
+    return setParam(xml, key + 'Sensor', '<!DOCTYPE params> <params id="sensorslist">' + nodes.join(' ') + '</params>');
+  }
+
   /* 从源 XML 出发做最小改写。只动这些：名字 / auto_brush 的几何 / 压力与不透明度等标量。
      资源型笔形（png_brush / gbr_brush，靠 filename 引用外部资源）不重算几何——
      `.kpp` 单文件里没有地方放那份资源，改了 scale/diameter 反而和资源对不上。 */
@@ -651,7 +907,8 @@
       const bodyStart = defParam.indexOf('?>');
       const isResource = /\btype="(png_brush|gbr_brush)"/.test(defBody) && !/<MaskGenerator\b/.test(defBody);
       if (!isResource) {
-        const diameter = Math.max(1, Math.min(5000, brush.sizePx || 40));
+        const pixel = brush._rawParsedFlags && brush._rawParsedFlags.pixelSize;
+        const diameter = Math.max(1, Math.min(5000, (brush.sizePx || 40) / ((pixel && pixel.strength) || 1)));
         let ratio = brush.roundness === undefined ? 1 : brush.roundness / 100;
         ratio = Math.max(0.05, Math.min(1, ratio));
         const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 1 : brush.hardness));
@@ -660,7 +917,7 @@
         let inner = defParam;
         inner = inner.replace(/<(?:Brush|MaskGenerator)\b[^>]*>/g, function (tag) {
           let t = tag;
-          if (!skipDiameter && /<MaskGenerator\b/.test(t)) t = patchAttrNum(t, 'diameter', diameter);
+          if (!skipDiameter && (!pixel || pixel.sizePx !== brush.sizePx) && /<MaskGenerator\b/.test(t)) t = patchAttrNum(t, 'diameter', diameter);
           t = patchAttrNum(t, 'hfade', hardness);
           t = patchAttrNum(t, 'vfade', brush.maskVFade === undefined ? hardness : brush.maskVFade);
           t = patchAttrNum(t, 'ratio', ratio);
@@ -694,12 +951,21 @@
     const pressureSize = brush.pressureSize === undefined ? !!brush.pressure : !!brush.pressureSize;
     const pressureOpacity = !!brush.pressureOpacity;
     const was = brush._rawParsedFlags || {};
-    const minSize = pressureSize ? Math.max(0.01, Math.min(1, brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio)) : 1;
-    xml = upsertBool(xml, 'PressureSize', pressureSize, false, was.pressureSize);
-    if (curvePairConsistent(xml, 'PressureSize', 'SizeUseCurve')) xml = upsertBool(xml, 'SizeUseCurve', pressureSize, false, was.pressureSize);
-    xml = upsertNum(xml, 'SizeValue', minSize, 1, 3);
-    xml = upsertBool(xml, 'PressureOpacity', pressureOpacity, false, was.pressureOpacity);
-    if (curvePairConsistent(xml, 'PressureOpacity', 'OpacityUseCurve')) xml = upsertBool(xml, 'OpacityUseCurve', pressureOpacity, false, was.pressureOpacity);
+    if (was.pixelSize) {
+      xml = patchPixelPressure(xml, brush, was, 'Size', pressureSize);
+    } else {
+      const minSize = pressureSize ? Math.max(0.01, Math.min(1, brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio)) : 1;
+      xml = upsertBool(xml, 'PressureSize', pressureSize, false, was.pressureSize);
+      if (curvePairConsistent(xml, 'PressureSize', 'SizeUseCurve')) xml = upsertBool(xml, 'SizeUseCurve', pressureSize, false, was.pressureSize);
+      xml = upsertNum(xml, 'SizeValue', minSize, 1, 3);
+    }
+    if (was.pixelOpacity) {
+      xml = patchPixelPressure(xml, brush, was, 'Opacity', pressureOpacity);
+    } else {
+      xml = upsertBool(xml, 'PressureOpacity', pressureOpacity, false, was.pressureOpacity);
+      if (curvePairConsistent(xml, 'PressureOpacity', 'OpacityUseCurve')) xml = upsertBool(xml, 'OpacityUseCurve', pressureOpacity, false, was.pressureOpacity);
+    }
+    if (was.pixelFlow) xml = patchPixelPressure(xml, brush, was, 'Flow', brush.pressureFlow ?? was.pressureFlow);
     if (brush.eraser !== undefined) xml = upsertBool(xml, 'EraserMode', !!brush.eraser, false, was.eraser);
     if (brush.scatterOn !== undefined) {
       if (brush.scatterOn) {
@@ -714,6 +980,7 @@
     }
     /* 曲线：源里已有同一组点就原样保留（put 不抖动），点集来源于 kritaCurves / pressureCurve / Procreate。 */
     for (const prefix of CURVE_PREFIXES) {
+      if (was['pixel' + prefix]) continue;
       const pts = sensorPointsFor(brush, prefix);
       if (pts) xml = syncCurveFamily(xml, prefix, pts);
     }
@@ -770,7 +1037,7 @@
       ['PressureSize', 'string', cdata(pressureSize ? 'true' : 'false')],
       ['PressureOpacity', 'string', cdata(pressureOpacity ? 'true' : 'false')],
       ['PressureSpacing', 'string', cdata('false')],
-      ['SizeValue', 'string', cdata(pressureSize ? num(Math.max(0.01, Math.min(1, brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio)), 0.2) : '1')],
+      ['SizeValue', 'string', cdata(rebuiltSizeStrength(brush, pressureSize, 'kpp'))],
       ['requiredBrushFile', 'string', cdata('')],
       ['requiredBrushFilesList', 'string', cdata('')]
     ];
@@ -808,7 +1075,7 @@
 
   /* 【第302轮（作者：Claude）R302-04】Procreate「压力 → 尺寸 / 不透明度」自定义曲线 → Krita 传感器曲线。
      Procreate 曲线点按原生顺序存（两端点在前），Krita 要求按 x 升序的 "x,y;x,y;"。
-     只换曲线形状；最小尺寸仍由 SizeValue 承担（与改动前一致），所以是近似映射。没有 Procreate 曲线时返回 null，调用方保持直线。 */
+     只换曲线形状；像素笔刷的明确曲线优先，另给的最小直径不再叠进曲线。 */
   function procreateSensorCurveInner(brush, nativeKey) {
     const all = brush && brush.procreatePressureCurves;
     const pts = all && all[nativeKey];
@@ -915,9 +1182,24 @@
     return null;
   }
 
-  // 只在重建时补下限；原生局部回写仍只同步明确给出的源曲线。
+  function sizeLine(min) {
+    return [{ x: 0, y: clamp(min, 0, 1) }, { x: 1, y: 1 }];
+  }
+
+  // 重建像素笔刷：SizeValue=1 保持满压尺寸，下限由曲线表达一次，明确曲线优先。
+  function rebuiltSizeStrength(brush, pressureSize, variant) {
+    if (safePaintop(brush.paintop) === 'paintbrush') return '1';
+    // Retain the existing output for other, uncalibrated paint engines.
+    if (variant === 'gbr') return pressureSize ? '0.200' : '1';
+    if (!pressureSize) return variant === 'kpp' ? '1' : '1.000';
+    return num(clamp(brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio, 0.01, 1), 0.2);
+  }
+
   function rebuildPoints(brush, prefix) {
     const pts = sensorPointsFor(brush, prefix);
+    if (!pts && prefix === 'Size' && safePaintop(brush.paintop) === 'paintbrush' && brush.pressureSize) {
+      return sizeLine(Number.isFinite(brush.minSizeRatio) ? brush.minSizeRatio : 0);
+    }
     if (pts || prefix !== 'Opacity' || !brush.pressureOpacity) return pts;
     const min = brush.minOpacityRatio;
     return Number.isFinite(min) && min >= 0 && min <= 1 ? [{ x: 0, y: min }, { x: 1, y: 1 }] : null;
@@ -937,15 +1219,38 @@
     const sensors = [];
     for (const [key, field, jitter, pressure] of COLOR_AXES) {
       let amount = brush[field];
+      let perTip = brush.colorPerTip !== false;
+      const nativeClocks = brush._kritaColorClocks;
+      if (nativeClocks && brush.colorPerTip === nativeClocks.perTip &&
+          typeof nativeClocks.fields[field] === 'boolean') perTip = nativeClocks.fields[field];
+      let collapsed = false;
       // Procreate 的统一 H/S/V 取了压力和随机的较大值。不能把纯压力变成随机；
       // 原来确有随机时只取该档的随机量。明确改过的统一值仍优先。
       const edited = Object.prototype.hasOwnProperty.call(before, field) && brush[field] !== before[field];
-      if (pc && jitter && !edited && (pc['dynamicsPressure' + pressure] > 0 ||
+      if (pc && key === 'Mix' && !edited) {
+        const stamp = Number(pc.jitterSecondary) || 0;
+        const strokeRaw = Number(pc.jitterStrokeSecondary) || 0;
+        const stroke = strokeRaw > 0.001
+          ? (ir && typeof ir.secondaryToProcreate === 'function' ? ir.secondaryToProcreate(strokeRaw) : Math.pow(strokeRaw, 1 / 2.2))
+          : 0;
+        const scopeEdited = Object.prototype.hasOwnProperty.call(before, 'colorPerTip') &&
+          brush.colorPerTip !== before.colorPerTip;
+        if (scopeEdited) {
+          // 明确修改统一频率时沿用原有覆盖行为。
+          amount = perTip ? Math.max(stamp, stroke) : stroke;
+        } else {
+          // Krita 每个颜色选项各有传感器。双频副色只能近似时按强度选较强
+          // 的原频率；平局用图章，不让无关颜色轴决定副色频率。
+          collapsed = stamp > 0 && stroke > 0;
+          perTip = stamp >= stroke;
+          amount = perTip ? stamp : stroke;
+        }
+      } else if (pc && jitter && !edited && (pc['dynamicsPressure' + pressure] > 0 ||
           (key === 'v' && (pc.dynamicsJitterDarkness > 0 || pc.dynamicsJitterStrokeDarkness > 0)))) {
         amount = pc[(brush.colorPerTip === false ? 'dynamicsJitterStroke' : 'dynamicsJitter') + jitter];
       }
       if (!Number.isFinite(amount) || amount <= 0 || amount > 1) continue;
-      sensors.push({ key, amount });
+      sensors.push({ key, amount, perTip, collapsed });
     }
     return sensors;
   }
@@ -954,8 +1259,8 @@
   // KisPlainColorSource::selectColor 的 Mix 是前景权重。按范围近似，非笔迹等效。
   // 依据 KDE/krita plugins/paintops/libpaintop/ 及 defaultpaintops/brush/KisBrushOpResources.cpp。
   function writeColorJitter(xml, brush) {
-    const sensor = brush.colorPerTip === false ? 'fuzzystroke' : 'fuzzy';
-    for (const { key, amount } of colorJitterSensors(brush)) {
+    for (const { key, amount, perTip } of colorJitterSensors(brush)) {
+      const sensor = perTip ? 'fuzzy' : 'fuzzystroke';
       const mix = key === 'Mix';
       const pts = [{ x: 0, y: mix ? 1 - amount : (1 - amount) / 2 }, { x: 1, y: mix ? 1 : (1 + amount) / 2 }];
       if (mix) xml = setParam(xml, 'ColorSource/Type', 'plain');
@@ -969,13 +1274,33 @@
     return xml;
   }
 
+  // Rebuilding the tip must not replace a Pixel Flow sensor list with
+  // only its pressure child, or reactivate a disabled sensor. Keep the
+  // whitelisted dynamic controls separate from the editable FlowValue.
+  function nativeFlowFields(brush) {
+    const was = brush._rawParsedFlags;
+    if (!was || !was.pixelFlow || brush.source !== 'krita') return null;
+    const active = brush.pressureFlow ?? was.pressureFlow;
+    if (!brush._rawXml) return active ? null : {FlowUseCurve:'false'};
+    const params = collectParams(patchPixelPressure(brush._rawXml, brush, was, 'Flow', active));
+    const fields = { FlowUseCurve:'true', FlowUseSameCurve:'true' };
+    for (const key of ['FlowSensor', 'FlowUseCurve', 'FlowUseSameCurve', 'FlowcurveMode',
+                       'FlowcommonCurve', 'CustomFlow', 'CurveFlow', 'PressureFlow']) {
+      if (params[key]) fields[key] = params[key].raw;
+    }
+    return fields;
+  }
+
   /* 模板用：某条传感器的完整曲线族。
      `legacyFallback` 是改动前模板里那一行 Sensor 的 CDATA 兜底（直线）。传了它就意味着
      「这条传感器原来恒定发一行 Sensor」；OpacityUseCurve 必须跟随实际开关。 */
   function curveFamilyRows(brush, prefix, legacyFallback) {
+    const flow = prefix === 'Flow' && nativeFlowFields(brush);
+    if (flow) return Object.entries(flow).map(([key, value]) => [key, 'string', '<![CDATA[' + value + ']]>']);
     const pts = rebuildPoints(brush, prefix);
     if (!pts && !legacyFallback) return [];
-    const enabled = prefix !== 'Opacity' || !!brush.pressureOpacity;
+    const enabled = prefix === 'Size' && safePaintop(brush.paintop) === 'paintbrush' ? !!brush.pressureSize :
+      prefix !== 'Opacity' || !!brush.pressureOpacity;
     return [
       [prefix + 'Sensor', 'string', pts ? '<![CDATA[' + curveSensorInner(pts) + ']]>' : legacyFallback],
       [prefix + 'UseCurve', 'string', '<![CDATA[' + enabled + ']]>'],
@@ -1034,7 +1359,7 @@
       ['PressureSize', 'string', cdata(pressureSize ? 'true' : 'false')],
       ['PressureOpacity', 'string', cdata(pressureOpacity ? 'true' : 'false')],
       ['PressureSpacing', 'string', cdata('false')],
-      ['SizeValue', 'string', cdata((pressureSize ? Math.max(0.01, Math.min(1, brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio)) : 1).toFixed(3))],
+      ['SizeValue', 'string', cdata(rebuiltSizeStrength(brush, pressureSize))],
       ['requiredBrushFile', 'string', cdata('')],
       ['requiredBrushFilesList', 'string', cdata('')]
     ];
@@ -1069,7 +1394,7 @@
       ['PressureSize', 'string', cdata(pressureSize ? 'true' : 'false')],
       ['PressureOpacity', 'string', cdata(pressureOpacity ? 'true' : 'false')],
       ['PressureSpacing', 'string', cdata('false')],
-      ['SizeValue', 'string', cdata(pressureSize ? '0.200' : '1')],
+      ['SizeValue', 'string', cdata(rebuiltSizeStrength(brush, pressureSize, 'gbr'))],
       ['requiredBrushFile', 'string', cdata(gbrName)],
       ['requiredBrushFilesList', 'string', cdata(gbrName)]
     ];
@@ -1166,7 +1491,7 @@
     const pressureOpacity=!!brush.pressureOpacity;
     xml = setParam(xml,'PressureSize',String(pressureSize));
     xml = setParam(xml,'SizeUseCurve',String(pressureSize));
-    xml = setParam(xml,'SizeValue',(pressureSize ? Math.max(0.01, Math.min(1, brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio)) : 1).toFixed(3));
+    xml = setParam(xml,'SizeValue',rebuiltSizeStrength(brush, pressureSize));
     xml = setParam(xml,'PressureOpacity',String(pressureOpacity));
     xml = setParam(xml,'OpacityUseCurve',String(pressureOpacity));
     /* 【第302轮（作者：Claude）R302-04】模板自带的 SizeSensor 曲线（0,0.49;1,1）换成源 Procreate 曲线 */
@@ -1178,10 +1503,15 @@
        UseSameCurve / curveMode / Flow 整族都缺，Krita 界面曲线控件读这一族。
        点集来源统一走 sensorPointsFor（kritaCurves → pressureCurve → Procreate 曲线）。 */
     for (const prefix of CURVE_PREFIXES) {
+      const flow = prefix === 'Flow' && nativeFlowFields(brush);
+      if (flow) {
+        for (const [key, value] of Object.entries(flow)) xml = setParam(xml, key, value);
+        continue;
+      }
       const pts = rebuildPoints(brush, prefix);
       if (!pts) continue;
       xml = setParam(xml, prefix + 'Sensor', curveSensorInner(pts));
-      xml = setParam(xml, prefix + 'UseCurve', prefix === 'Opacity' ? String(pressureOpacity) : 'true');
+      xml = setParam(xml, prefix + 'UseCurve', prefix === 'Size' ? String(pressureSize) : prefix === 'Opacity' ? String(pressureOpacity) : 'true');
       xml = setParam(xml, prefix + 'UseSameCurve', 'true');
       xml = setParam(xml, prefix + 'curveMode', '0');
     }
@@ -1227,6 +1557,114 @@
     return png.encode(PREVIEW, PREVIEW, makePreview(tip));
   }
 
+  // File ownership is per source bundle, not per basename. Reserve broken
+  // references too so a second preset cannot silently supply a missing tip.
+  function nativeTipWriter(list, files, manifest, warnings) {
+    const claims = new Map(), used = new Set(), written = new Map();
+    const idOf = file => file && file.bytes ? file.md5 + ':' + file.bytes.length + ':' + file.kind : null;
+    const baseOf = name => name.split('/').pop().toLowerCase();
+    for (const brush of list) {
+      const refs = brush._rawKritaTips;
+      if (!refs) continue;
+      for (const role of ['main', 'mask']) {
+        const name = refs[role + 'Name'];
+        if (!name) continue;
+        const key = baseOf(name), id = idOf(refs[role]);
+        claims.set(key, claims.has(key) && claims.get(key) !== id ? null : id);
+      }
+    }
+    let total = 0;
+    function store(file, original) {
+      const id = idOf(file), key = baseOf(original);
+      const saved = written.get(id);
+      if (saved && (saved.data === file.bytes || saved.data.every((x,i) => x === file.bytes[i]))) return saved.name;
+      if (total + file.bytes.length > MAX_SAVED_TIPS) return '';
+      const safe = /^[a-z0-9_][a-z0-9_ .()-]{0,150}\.(png|gbr|gih)$/i.test(original) &&
+        util.fileBase(original) === original && !/^bc_mask3_/i.test(original);
+      let name = original;
+      if (!safe || claims.get(key) !== id || used.has(key)) {
+        const stem = 'bc_native_' + file.md5;
+        let index = 0;
+        do { name = stem + (index ? '_' + index : '') + '.' + file.kind; index++; }
+        while (used.has(name) || (claims.has(name) && claims.get(name) !== id));
+      }
+      const path = 'brushes/' + name;
+      total += file.bytes.length;
+      used.add(name.toLowerCase());
+      written.set(id, {name, data:file.bytes});
+      files.push({name:path, data:file.bytes});
+      manifest.push({path, type:'brushes', md5:file.md5});
+      return name;
+    }
+    return function resolve(brush, xml, generated) {
+      const refs = brush._rawKritaTips, params = collectParams(xml);
+      const main = tipReference(params, ''), mask = tipReference(params, MASK_PREFIX);
+      const changed = !!brush.tip && (!refs || refs.tipState !== util.brushFingerprint({tip:brush.tip}));
+      function use(role, current) {
+        if (!current) return '';
+        const file = refs && current === refs[role + 'Name'] ? refs[role] : null;
+        const name = file && file.bytes && store(file, current);
+        if (!name && !(role === 'mask' && refs && !refs.maskOn) && !(role === 'main' && refs && refs.embedded)) {
+          const issue = !file ? '无对应原图' : file.issue || '超出整包保留上限';
+          const label = role === 'mask' ? '蒙版笔尖' : '主笔尖';
+          warnings.push((brush.name || '未命名') + '：' + label + '「' + current + '」' + issue +
+            '，保留原引用，请在 Krita 中补齐资源。');
+        }
+        return name || '';
+      }
+      let mainOut = '';
+      if (changed && main) {
+        const data = pngTipPng(prepareTipMask(grayTip(brush.tip)));
+        mainOut = generated;
+        while (claims.has(mainOut.toLowerCase()) || used.has(mainOut.toLowerCase())) mainOut = '_' + mainOut;
+        used.add(mainOut.toLowerCase());
+        files.push({name:'brushes/' + mainOut, data});
+        manifest.push({path:'brushes/' + mainOut, type:'brushes', md5:util.md5(data)});
+      } else mainOut = use('main', main);
+      const maskOut = use('mask', mask);
+      return patchTipNames(xml, params, main, mask, mainOut, maskOut, changed);
+    };
+  }
+
+  // Never substitute names in arbitrary XML. The main list can include
+  // both roles, whereas the masking prefix only owns the secondary list.
+  function patchTipNames(xml, params, main, mask, mainOut, maskOut, changed) {
+    if (!mainOut && !maskOut) return xml;
+    for (const prefix of ['', MASK_PREFIX]) {
+      if (prefix && !maskOut) continue;
+      const original = prefix ? mask : main;
+      const next = prefix ? maskOut : mainOut;
+      const def = prefix + 'brush_definition';
+      const single = prefix + 'requiredBrushFile';
+      if (next) {
+        if (params[def] && (next !== original || (!prefix && changed))) {
+          const raw = params[def].raw.replace(/<Brush\b[^>]*>/, tag => {
+            let updated = tag.replace(/\bfilename="[^"]*"/, () => 'filename="' + next + '"');
+            if (!prefix && changed) updated = updated.replace(/\btype="gbr_brush"/, 'type="png_brush"');
+            return updated;
+          });
+          xml = setParam(xml, def, raw);
+        }
+        if (!params[single] || params[single].text !== next) xml = setParam(xml, single, next);
+      }
+      const listKey = prefix + 'requiredBrushFilesList';
+      const old = params[listKey] && params[listKey].text;
+      if (!old && !next) continue;
+      const tokens = (old || '').split(/[,;]/).map(x => x.trim()).filter(Boolean);
+      const names = tokens.map(name => {
+        if (!prefix && mainOut && name === main) return mainOut;
+        if (maskOut && name === mask) return maskOut;
+        return name;
+      });
+      if (next && !names.includes(next)) names.unshift(next);
+      if (!prefix && maskOut && !names.includes(maskOut)) names.push(maskOut);
+      if (names.length !== tokens.length || names.some((x, i) => x !== tokens[i])) {
+        xml = setParam(xml, listKey, names.join(';'));
+      }
+    }
+    return xml;
+  }
+
   /* Krita resource bundle (.bundle) containing brush tips (GBR) + presets. */
   function writeBundle(brushList, opts) {
     opts = opts || {};
@@ -1236,6 +1674,7 @@
     const manifest = [];
     const warnings = [];
     const seen = {};
+    const writeTips = nativeTipWriter(list, files, manifest, warnings);
     let bundleIndex = 0;
     function unique(base, ext) {
       let n = base || 'brush';
@@ -1251,19 +1690,13 @@
     try { previewPng = presetPreviewPng(previewBrush && previewBrush.tip ? previewBrush.tip : null); }
     catch (e) { previewPng = png.encode(PREVIEW, PREVIEW, makePreview(null)); }
 
-    for (const brush of list) {
+    for (const item of list) {
+      const brush = opts.pressure === false && item.pressureFlow ? { ...item, pressureFlow:false } : item;
       const base = brush.name || 'brush';
       const resourceId = util.md5(util.utf8Encode(util.brushFingerprint(brush))).slice(0, 20);
       const asciiBase = 'bc_mask3_' + resourceId + '_' + (++bundleIndex);
       // 还原优先：源是 .kpp 时直接复用它的预设 XML（有图片笔尖时才写新资源并替换文件名）
       if (opts.fidelity !== false && !opts.forceRebuild && brush._rawXml) {
-        let tipName = null;
-        if (brush.tip) {
-          tipName = asciiBase + '_tip.png';
-          const tipBytes = pngTipPng(prepareTipMask(grayTip(brush.tip)));
-          files.push({ name: 'brushes/' + tipName, data: tipBytes });
-          manifest.push({ path: 'brushes/' + tipName, type: 'brushes', md5: util.md5(tipBytes) });
-        }
         const scaleOverride=Number.isFinite(opts.sizeScale) && opts.sizeScale>0 && opts.sizeScale!==1;
         let xml = rawPresetXml(brush, { skipDiameter: scaleOverride }) || brush._rawXml;
         if (brush.eraser !== undefined) xml = setParam(xml, 'EraserMode', brush.eraser ? 'true' : 'false');
@@ -1289,25 +1722,24 @@
               tag=tag.replace(/(\bscale=")([0-9.eE+-]+)(")/g,function(_,a,n,c){return a+(Number(n)*sizeFactor).toFixed(6)+c;});
             }
             if(spacingOverride){
-              tag=tag.replace(/(\bspacing=")[^"]*(")/g,function(_,a,c){return a+(opts.spacingOverride/100).toFixed(4)+c;});
-              tag=tag.replace(/\buseAutoSpacing="[^"]*"/g,'useAutoSpacing="0"');
+              tag = spacingAttr(tag, 'spacing', (opts.spacingOverride / 100).toFixed(4));
+              tag = spacingAttr(tag, 'useAutoSpacing', '0');
             }
-            if (tipName) tag=tag.replace(/\bfilename="[^"]*"/g,function(){return 'filename="'+tipName+'"';});
             return tag;
           });
           xml=setParam(xml,'brush_definition',patched);
         }
         if(opts.pressure!==undefined) {
-          xml=setParam(xml,'PressureSize',String(!!brush.pressureSize));
-          xml=setParam(xml,'SizeUseCurve',String(!!brush.pressureSize));
-          xml=setParam(xml,'PressureOpacity',String(!!brush.pressureOpacity));
-          xml=setParam(xml,'OpacityUseCurve',String(!!brush.pressureOpacity));
+          if (!(brush._rawParsedFlags && brush._rawParsedFlags.pixelSize)) {
+            xml=setParam(xml,'PressureSize',String(!!brush.pressureSize));
+            xml=setParam(xml,'SizeUseCurve',String(!!brush.pressureSize));
+          }
+          if (!(brush._rawParsedFlags && brush._rawParsedFlags.pixelOpacity)) {
+            xml=setParam(xml,'PressureOpacity',String(!!brush.pressureOpacity));
+            xml=setParam(xml,'OpacityUseCurve',String(!!brush.pressureOpacity));
+          }
         }
-        const oldName = (function () {
-          const m = /requiredBrushFile">\s*<!\[CDATA\[([^\]]*)\]\]/.exec(xml) || /requiredBrushFile">([^<]*)</.exec(xml);
-          return m ? m[1].trim() : '';
-        })();
-        if (oldName && tipName) xml = xml.split(oldName).join(tipName);
+        xml = writeTips(brush, xml, asciiBase + '_tip.png');
         const kppNameRaw = asciiBase + '.kpp';
         const kppBytesRaw = png.injectText(presetPreviewPng(brush.tip), { version: '2.2', preset: asciiEntities(xml) });
         files.push({ name: 'paintoppresets/' + kppNameRaw, data: kppBytesRaw });
@@ -1367,7 +1799,7 @@
     return { bytes: bytes, count: list.length, files: all.length, warnings: warnings };
   }
 
-  const api = { isKpp, parseKpp, writeKpp, writeBundle, sensorPointsFor, colorJitterSensors };
+  const api = { isKpp, parseKpp, brushResourcePool, writeKpp, writeBundle, sensorPointsFor, colorJitterSensors };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { krita: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

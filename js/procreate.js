@@ -104,8 +104,17 @@
         const opacity = Math.max(0.01, Math.min(1, nativeMinOpacity + (maxOp - nativeMinOpacity) * paintOp));
         minOpacity = opacity > 0.001 ? Math.max(0, Math.min(1, nativeMinOpacity / opacity)) : 0;
       }
-      return { legacyMinWidth: data.legacyMinWidth, minOpacity, flow: data.flow,
-        minFlow: data.minFlow, smallFlow: data.smallFlow, nativeMinOpacity };
+      // f25 is the maximum flow. In old exports the target slider used
+      // the template default (1) at zero, and a floor of .01 otherwise.
+      // Compare with the actual exported value before restoring the BRU
+      // original; f26 and f51 are independent lower settings.
+      const savedFlow = Number.isFinite(data.nativeFlow) && data.nativeFlow >= 0 && data.nativeFlow <= 1
+        ? data.nativeFlow : (data.flow > 0 ? Math.max(.01, data.flow) : 1);
+      const nativeFlow = Number.isFinite(params.dynamicsGlazedFlow)
+        ? Math.max(0, Math.min(1, params.dynamicsGlazedFlow)) : savedFlow;
+      const flow = changedBridgeNumber(nativeFlow, savedFlow) ? nativeFlow : data.flow;
+      return { legacyMinWidth: data.legacyMinWidth, minOpacity, flow,
+        minFlow: data.minFlow, smallFlow: data.smallFlow, nativeMinOpacity, nativeFlow };
     } catch (e) { return null; }
   }
 
@@ -132,6 +141,23 @@
   //      与画世界Pro/PS/Krita 的 scatterPct（单侧幅度 = scatterPct/100 × 直径）换算系数为 100/√2 ≈ 70.71。
   const PROCREATE_SPACING_SCALE = Math.SQRT2;
   const PLOT_JITTER_PCT_PER_UNIT = 100 / Math.SQRT2;
+  // Shared by the reader and the return bridge. The count only affects
+  // the projected BRU strength; it is not a position axis.
+  function nativePlotJitter(params) {
+    const x = Number(params.plotJitter) || 0, y = Number(params.plotJitterLongitudinal) || 0;
+    const scatterPct = Math.max(0, Math.min(1000, Math.max(x, y) * PLOT_JITTER_PCT_PER_UNIT));
+    // Native options count = trunc(float32(raw * 15)); plotting adds one stamp.
+    const shapeCountRaw = Number(params.shapeCount) || 0;
+    const scatterCount = Math.max(1, Math.min(16, Math.floor(Math.fround(Math.fround(shapeCountRaw) * 15)) + 1));
+    return { scatterPct, scatterCount, scatterOn:scatterPct > 0.01 || scatterCount > 1,
+      scatterBothAxes:x > 0.001 && y > 0.001 };
+  }
+
+
+  function plotJitterForBrush(brush, longitudinal) {
+    if (!brush.scatterOn || (longitudinal && !brush.scatterBothAxes)) return 0;
+    return Math.max(0, Math.min(10, (brush.scatterPct || 0) / PLOT_JITTER_PCT_PER_UNIT));
+  }
 
   const PROCREATE_CALIB = Object.freeze({
     MIN_UNCLAMPED_MAX_SIZE: 0.25,     // Procreate 5.4.15 小于此 maxSize 会触发内部下限钳位（64px）
@@ -228,17 +254,25 @@
     return Number.isFinite(ratio) && ratio >= 0.999;
   }
 
+  function plotSpacingForBrush(brush) {
+    return Math.max(0, Math.min(10, bruToProcreateSpacingPct(brush) / (100 * PROCREATE_SPACING_SCALE)));
+  }
+
   function sizeArchiveParams(brush) {
-    const effSpacingPct = bruToProcreateSpacingPct(brush);
-    const spacing = Math.max(0, Math.min(10, effSpacingPct / (100 * PROCREATE_SPACING_SCALE)));
+    const spacing = plotSpacingForBrush(brush);
     const limit = 1 + 15 * Math.min(1, spacing / 0.02);
     const size = typeof brush.sizePx === 'number' && isFinite(brush.sizePx) && brush.sizePx > 0 ? brush.sizePx : 100;
     const targetHigh = Math.min(limit, Math.max(0.2, size) / 256);
     const pressure = (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) && !bruFullMinSizeNoop(brush);
-    const ratio = Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.05 : brush.minSizeRatio));
+    // Pixel SizeSensor already includes its low-pressure endpoint. Applying
+    // the same floor again via minSize compresses the curve a second time.
+    const pixel = brush.source === 'krita' && brush._rawParsedFlags && brush._rawParsedFlags.pixelSize;
+    const curveFloor = pixel && brush.kritaCurves && brush.kritaCurves.Size && brush.minSizeRatio === pixel.floor;
+    const ratio = curveFloor ? 0 : Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.05 : brush.minSizeRatio));
     const minMax = PROCREATE_CALIB.MIN_UNCLAMPED_MAX_SIZE;
     // 保持 maxSize >= minMax 并按 nativeSizeDiameter 公式反解 paintSize，避免小笔径被 Procreate 下限钳位。
-    if (brush.source === 'bru' && !brush._carriedProcreateGrain && targetHigh < minMax && limit >= minMax) {
+    const carry = brush._carriedProcreateGrain;
+    if (brush.source === 'bru' && (!carry || carry.keepBruSizeFloor) && targetHigh < minMax && limit >= minMax) {
       const high = minMax;
       const low = pressure ? targetHigh * ratio : 0;
       const slider = Math.max(0, Math.min(1, (targetHigh - low) / (high - low)));
@@ -293,7 +327,7 @@
     return ({2:180,3:90,4:-90})[params.shapeOrientation] || 0;
   }
   function directionArchiveParams(brush) {
-    const before=brush._rawNormalized;
+    const before=brush._rawNormalized || brush._rawState;
     const modeEdited=before && brush.bruRotationMode!==before.bruRotationMode;
     const controlEdited=before && brush.dynamicsControlAngle!==before.dynamicsControlAngle;
     if (!modeEdited && !controlEdited && brush.source==='procreate' && brush._params) {
@@ -510,7 +544,7 @@
     return fixed;
   }
 
-  function readBrushFolder(entries, prefix, shapeResources, entryByName, folderEntries, initialPixelHashes) {
+  function readBrushFolder(entries, prefix, shapeResources, entryByName, folderEntries, initialPixelHashes, setName) {
     // Only share fingerprints while initializing this brush and its sub-brush.
     // Export must hash again to detect in-place pixel edits.
     initialPixelHashes = initialPixelHashes || new WeakMap();
@@ -584,6 +618,9 @@
     }
     const tipSource = tipFromShape ? (shapeFromLibrary ? 'library' : 'shape') : (tipFromGrain ? 'grain' : 'none');
     const sizeRange = nativeSizeRange(params);
+    // 天生会画真样有 4% 的笔压；未带来源标记的 Procreate 仍沿用原阈值。
+    const fromGoPaint = params.brushConvGoPressure === '1';
+    const pressureCutoff = fromGoPaint ? 0 : 0.05;
     const pressSize = toRatio(params.dynamicsPressureSize, 0);
     const pressOpacity = toRatio(params.dynamicsPressureOpacity, 0);
     const maxOpacity = toRatio(params.maxOpacity, 1);
@@ -595,9 +632,9 @@
     // Native scaledOpacity interpolates BOTH bounds, then clamps to 1%..100%.
     // This is the nominal alpha parameter, not the renderer's final pixel alpha.
     const opacity = Math.max(0.01, Math.min(1, minOpacity + (maxOpacity - minOpacity) * paintOpacity));
-    const minSizeRatio = pressSize > 0.05 && fullSize > 0 ? Math.max(0, Math.min(1,
+    const minSizeRatio = pressSize > pressureCutoff && fullSize > 0 ? Math.max(0, Math.min(1,
       nativeSizeDiameter(sizeRange, 1 - Math.min(1, pressSize)) / fullSize)) : 1;
-    const minOpacityRatio = pressOpacity > 0.05 ? Math.max(0, Math.min(1, minOpacity / opacity)) : 1;
+    const minOpacityRatio = pressOpacity > pressureCutoff ? Math.max(0, Math.min(1, minOpacity / opacity)) : 1;
     const nv = function (k, d) { const raw = params[k]; if (raw === null || raw === undefined || raw === '') return d === undefined ? 0 : d; const v = Number(raw); return isFinite(v) ? v : (d === undefined ? 0 : d); };
     // Procreate 的 shapeAngle 存的是弧度（真实样本 -1.5708 = -90°）
     const angleDeg = nv('shapeAngle') * 180 / Math.PI + orientationDegrees(params);
@@ -677,10 +714,7 @@
     //   Stroke Path 的 Jitter(plotJitter) = 位置散布；Shape 的 Scatter(shapeScatter) = 每颗笔尖随机旋转
     //   过去把 shapeScatter 当位置散布会写出过大的 PS 散布（包浆笔刷 2 → 200%），必须分开映射。
     let brushSubRaw = null;
-    const plotJitterRaw = Number(params.plotJitter) || 0;
-    const plotJitterLongRaw = Number(params.plotJitterLongitudinal) || 0;
     const shapeScatterRaw = Number(params.shapeScatter) || 0;
-    const shapeCountRaw = Number(params.shapeCount) || 0;
     const countJitterRaw = Number(params.shapeCountJitter) || 0;
     let dualOn = false, dualTip = null, dualSubName = '', dualBlendNum = 0, subBrush = null;
     if (subArcEntry) {
@@ -699,10 +733,8 @@
     // 第342轮真机标定：plotJitter 纯垂直笔迹方向，plotJitterLongitudinal 纯沿笔迹方向，
     // 单侧最大幅度 ≈ (√2/2) × val × 直径，故统一模型 scatterPct = val × (100/√2)；
     // shapeScatter 在 Procreate 5.4.15 UI 为线性 ×100%（0.5 → 50%，1.0 → 100%）。
-    const scatterPct = Math.max(0, Math.min(1000, Math.max(plotJitterRaw, plotJitterLongRaw) * PLOT_JITTER_PCT_PER_UNIT));
+    const plot = nativePlotJitter(params);
     const rotationScatterPct = Math.max(0, Math.min(100, shapeScatterRaw * 100));
-    // Native options count = trunc(float32(raw * 15)); plotting adds one stamp.
-    const scatterCount = Math.max(1, Math.min(16, Math.floor(Math.fround(Math.fround(shapeCountRaw) * 15)) + 1));
     /* 【第350轮】BRU 往返标记要在对象字面量之前读出来：`flowPct` 的取值依赖它，
        原先写在字面量里只能靠 `params.brushConvBruPressure` 猜「有没有标记」。 */
     const bruPressureData = readBruPressure(params);
@@ -744,9 +776,9 @@
       _rawSubArchive: brushSubRaw ? brushSubRaw.archive : undefined,
       _rawSubShape: brushSubRaw ? brushSubRaw.shape : undefined,
       _rawSubGrain: subBrush ? subBrush._rawGrain : undefined,
-      pressure: pressSize > 0.05 || pressOpacity > 0.05,
-      pressureSize: pressSize > 0.05,
-      pressureOpacity: pressOpacity > 0.05,
+      pressure: pressSize > pressureCutoff || pressOpacity > pressureCutoff,
+      pressureSize: pressSize > pressureCutoff,
+      pressureOpacity: pressOpacity > pressureCutoff,
       hasGrain: !!(grainEntry || grainFromLibrary),
       hardness: tip ? undefined : 0.8,
       hasTexture: !!(grainEntry || grainFromLibrary) && grainDepthV > 0,
@@ -836,19 +868,23 @@
       _nativeTexFromBru: params.brushConvNativeTex === '1',
       _bruTexParams: (function () { try { return params.brushConvBruTex ? JSON.parse(params.brushConvBruTex) : null; } catch (e) { return null; } })(),
       _bruExtra: (function () { try { return params.brushConvBruExtra ? JSON.parse(params.brushConvBruExtra) : null; } catch (e) { return null; } })(),
-      scatterOn: scatterPct > 0.01 || scatterCount > 1,
+      scatterOn: plot.scatterOn,
       angleJitterDeg: Math.max(0, Math.min(360, shapeScatterRaw * 180)),
       procreateRotationScatterPct: rotationScatterPct,
-      procreateJitterPct: scatterPct,
-      scatterPct: scatterPct,
-      scatterCount: scatterCount,
-      scatterBothAxes: plotJitterRaw > 0.001 && plotJitterLongRaw > 0.001,
+      procreateJitterPct: plot.scatterPct,
+      scatterPct: plot.scatterPct,
+      scatterCount: plot.scatterCount,
+      scatterBothAxes: plot.scatterBothAxes,
       countJitterPct: countJitterRaw * 100,
       source: 'procreate'
     };
     /* 【第224轮】brushset 不存 BRU 的纹理参数，导出时写在 archive 的 brushConvBruTex 里。
        读回后立刻落到公开字段上（而不是等 makeBru 再 patch）—— 否则调用方显式改过的
        textureInverted / textureDepth 会被存档里的旧值覆盖回去，f29/f123 全写错。 */
+    if (fromGoPaint && pressSize > 0 && fullSize > 0) {
+      // Stored slider bound, not the pressure-weighted nominal width at light touch.
+      brush._goPaintSizeFloor = Math.min(1, 256 * sizeRange.low / fullSize);
+    }
     if (brush._bruExtra) {
       const ex = brush._bruExtra;
       const edits = bridgeSizeEdits(ex, params, fullSize);
@@ -874,7 +910,19 @@
       if (Number.isFinite(ex.scatterPct)) brush.scatterPct = ex.scatterPct;
       if (Number.isFinite(ex.scatterCount)) brush.scatterCount = ex.scatterCount;
       if (Number.isFinite(ex.antialiasLevel)) brush.antialiasLevel = ex.antialiasLevel;
-      if (ex.wetEdgesOn) brush.wetEdgesOn = true;
+      // BRU can keep a disabled strength (and a separate depth). Compare the
+      // visible Procreate slider, not the dormant BRU value. Earlier exports
+      // wrote zero when disabled and otherwise projected the saved strength.
+      const savedWet = Number.isFinite(ex.procreateWetEdgesAmount) ? ex.procreateWetEdgesAmount :
+        (ex.wetEdgesOn ? (Number.isFinite(ex.wetEdgesAmount) ? ex.wetEdgesAmount : 0.4) : 0);
+      const wetEdit = Number.isFinite(params.wetEdgesAmount) && wetAmount >= 0 && wetAmount <= 1 &&
+        changedBridgeNumber(wetAmount, savedWet);
+      if (!wetEdit) {
+        if (typeof ex.wetEdgesOn === 'boolean') brush.wetEdgesOn = ex.wetEdgesOn;
+        if (Number.isFinite(ex.wetEdgesAmount)) brush.wetEdgesAmount = ex.wetEdgesAmount;
+      } else {
+        brush.wetEdgesOn = wetAmount > 0;
+      }
       if (Number.isFinite(ex.wetEdgesDepth)) brush.wetEdgesDepth = ex.wetEdgesDepth;
       if (typeof ex.procreateShapeInverted === 'boolean') {
         brush.bruShapeInverted = shapeInverted;
@@ -934,7 +982,7 @@
       if (typeof ex.oldTexId === 'string') brush.oldTexId = ex.oldTexId;
       if (typeof ex.tipFromBuiltin === 'string') brush._tipFromBuiltin = ex.tipFromBuiltin;
       if (Number.isFinite(ex.renderCount)) brush.renderCount = ex.renderCount;
-      if (typeof ex.colorDynamicsOn === 'boolean') brush.colorDynamicsOn = ex.colorDynamicsOn;   // 只补被归档清零的那一侧
+      if (typeof ex.colorDynamicsOn === 'boolean') brush.colorDynamicsOn = ex.colorDynamicsOn || hasPerTipColor || hasStrokeColor;
       if (Number.isFinite(ex.angle)) brush.angle = ex.angle;
       if (typeof ex.taperFields === 'boolean') brush._bruTaperFields = ex.taperFields;
       /* 【第297轮（作者：Lead）】第297轮补的四项回读。
@@ -960,7 +1008,6 @@
       if (typeof ex.tipShapeHash === 'string' && ex.tipShapeHash) brush._bruTipShapeHash = ex.tipShapeHash;
       if (Number.isFinite(ex._bruHollowAlpha)) brush._bruHollowAlpha = ex._bruHollowAlpha;
       if (ex.wetStrengthField) brush._bruWetStrengthField = true;
-      if (Number.isFinite(ex.wetEdgesAmount)) brush.wetEdgesAmount = ex.wetEdgesAmount;
       if (Number.isFinite(ex.f135)) brush._bruF135 = ex.f135;
       if (Number.isFinite(ex.f136)) brush._bruF136 = ex.f136;
       if (Number.isFinite(ex.subF135)) brush._bruSubF135 = ex.subF135;
@@ -975,7 +1022,18 @@
       const savedScale = Number.isFinite(tp.procreateScale) ? tp.procreateScale : boundGrainScale(tp.scale);
       if (Number.isFinite(tp.scale) && !changedBridgeNumber(params.textureScale, savedScale)) brush.textureScale = tp.scale;
       if (Number.isFinite(tp.bright)) brush.textureBrightness = tp.bright;
-      if (Number.isFinite(tp.contrast)) brush.textureContrast = tp.contrast;
+      // 新档有独立颗粒的可见值快照。未编辑仍用源整数（可超出目标量程）；
+      // 旧档的负数曾加 100，不能拿新公式倒推编辑。
+      const contrastEdited = changedBridgeNumber(params.textureContrast, tp.procreateContrast);
+      if (contrastEdited) brush._bruPcContrastEdited = true;
+      else if (Number.isFinite(tp.contrast)) brush.textureContrast = tp.contrast;
+      if (Number.isFinite(tp.procreateContrast)) {
+        if (tp.contrastAbsent === true && !contrastEdited) {
+          brush._bruAbsentFields = [...(brush._bruAbsentFields || []), 33];
+        } else if (brush._bruFieldSet && !brush._bruFieldSet.includes(33)) {
+          brush._bruFieldSet.push(33);
+        }
+      }
       const savedInverted = typeof tp.procreateInverted === 'boolean' ? tp.procreateInverted : tp.inverted;
       if (typeof tp.inverted === 'boolean') {
         if (typeof params.textureInverted !== 'boolean' || params.textureInverted === savedInverted) brush.textureInverted = tp.inverted;
@@ -1002,6 +1060,12 @@
     // colours. Its native layers still use the ordinary Procreate converter.
     if (Number.isInteger(params.brushConvBruColor)) brush.bruColor = params.brushConvBruColor;
     if (Number.isInteger(params.brushConvBruHollowColor)) brush.hollowColor = params.brushConvBruHollowColor;
+    // The set is one named group. Attach it before fingerprinting the
+    // primary; UUIDs, Sub01 and Reset are not user-visible groups.
+    if (setName) {
+      brush.group = setName;
+      brush.groupPath = [setName];
+    }
     brush._rawNormalized = {};
     Object.keys(brush).forEach(function(key){const v=brush[key];if(key[0]!=='_' && (v===null || ['number','boolean','string'].indexOf(typeof v)>=0))brush._rawNormalized[key]=v;});
     brush._rawTipState=util.brushFingerprint({tip:brush.tip}, initialPixelHashes);
@@ -1066,6 +1130,63 @@
     return util.utf8Encode(xml);
   }
 
+  // A creator-distributed 5.4 layout: one set folder, then complete
+  // .brush ZIPs. No assumptions about app-exported metadata or order.
+  // Ambiguous, mixed or larger ZIPs retain the existing expansion path.
+  function folderLibraryMembers(entries) {
+    if (!entries.length || entries.length > 128) return null;
+    const members = [], seen = new Set(), groups = new Map();
+    // detect() runs on the UI thread. Never read a member's data here.
+    let total = 0;
+    for (const entry of entries) {
+      total += entry.size;
+      const match = /^([^/]+)\/([^/]+)\.brush$/i.exec(entry.name);
+      if (!match || entry.dir || entry.method !== 0 || entry.compSize !== entry.size ||
+          entry.size < 128 || total > 64 * 1024 * 1024) return null;
+      const [, group, stem] = match;
+      if ([group, stem].some(s => !s.trim() || s.trim() !== s || s.startsWith('.') ||
+          /[\\:\x00-\x1f\x7f]/.test(s) || /^__MACOSX$/i.test(s))) return null;
+      const key = group.normalize('NFC').toLowerCase(), file = entry.name.normalize('NFC').toLowerCase();
+      if ((groups.has(key) && groups.get(key) !== group) || seen.has(file)) return null;
+      groups.set(key, group);
+      seen.add(file);
+      members.push({ group, stem, entry });
+    }
+    return members;
+  }
+
+  // Only parseSteps may adopt a brush. Validate each nested ZIP, its
+  // images and native archive there, yielding between members.
+  function readFolderLibraryMember(entry, budget) {
+    const raw = entry.data();
+    if (!zip.isZip(raw)) return null;
+    const files = zip.read(raw);
+    if (files.length > 128) return null;
+    const paths = new Set();
+    for (const item of files) {
+      budget.inflated += item.size;
+      const id = item.name.normalize('NFC').toLowerCase();
+      if (budget.inflated > 128 * 1024 * 1024 || paths.has(id) || /[\\:\x00-\x1f\x7f]|(^|\/)\.{1,2}(\/|$)|^\/|\/\//.test(id)) return null;
+      paths.add(id);
+      if (item.dir) continue;
+      if (/\.(brush|brushset|brushlibrary|brushcategory|nib)$/i.test(id)) return null;
+      if (/\.png$/i.test(id)) {
+        const bytes = item.data(), header = readPngHeader(bytes);
+        if (!header || !header.width || !header.height || util.ascii(bytes, bytes.length - 8, 4) !== 'IEND') return null;
+        budget.pixels += header.width * header.height;
+        if (budget.pixels > 32 * 1024 * 1024) return null;
+        item.data = () => bytes;
+      }
+    }
+    const archive = files.find(e => e.name === 'Brush.archive');
+    if (!files.some(e => e.name === 'Shape.png')) return null;
+    if (!archive || archive.size > 1024 * 1024) return null;
+    const params = archive.data();
+    if (validatedNativeParams(params)?.__class !== 'SilicaBrush') return null;
+    archive.data = () => params;
+    return files;
+  }
+
   function* parseSteps(bytes, fileName, opts) {
     opts = opts || {};
     yield 0;
@@ -1088,6 +1209,26 @@
     for (const e of entries) {
       // 与 Array.find 一样保留首个同名条目，避免重名 ZIP 的行为变化。
       if (!entryByName.has(e.name)) entryByName.set(e.name, e);
+    }
+
+    if (/\.brushlibrary$/i.test(fileName) && entries.some(e => !e.dir && /\.brush$/i.test(e.name))) {
+      const members = folderLibraryMembers(entries);
+      if (!members) throw new Error('没有识别到完整的 Procreate 笔刷组，请按组分享 .brushset 后导入。');
+      const budget = { inflated:0, pixels:0 };
+      for (const { group, stem, entry } of members) {
+        const name = entry.name, files = readFolderLibraryMember(entry, budget);
+        if (!files) throw new Error('笔刷文件不完整或不符合已支持的库结构：' + name + '。请按组分享 .brushset 后导入。');
+        const b = readBrushFolder(files, '', opts.shapeResources, null, files, undefined, group);
+        if (!b || !b.tip) throw new Error('无法完整读取这支笔刷的形状：' + name);
+        if (!b.name) b.name = stem;
+        b._brushsetFolder = name;
+        b._brushsetName = group;
+        brushes.push(b);
+        if (opts.onBrush) opts.onBrush(b, brushes.length, members.length);
+        if (brushes.length < members.length) yield brushes.length / members.length;
+      }
+      warnings.push('已按文件夹读取笔刷组，按文件顺序排列；未验证 iPad 内的显示顺序。');
+      return { brushes, warnings, kind:'brushlibrary', name:fileName.split(/[\\/]/).pop().replace(/\.brushlibrary$/i, '') };
     }
 
     // single .brush: Brush.archive at root
@@ -1130,7 +1271,7 @@
         seenFolders.add(f);
       }
     }
-    const setName = (plistInfo && plistInfo.name) ? plistInfo.name : baseName;
+    const setName = (plistInfo && plistInfo.name) ? plistInfo.name : baseName.split(/[\\/]/).pop();
     let autoIndex = 0;
     for (const folder of orderedFolders) {
       autoIndex++;
@@ -1140,7 +1281,7 @@
         // 只在同一文件重新挂载图库时复用不依赖图库的目录，按原始目录而非显示名区分重名笔刷。
         const previousBrush = opts.reuseFolders && opts.reuseFolders.get(folder);
         const b = previousBrush ? Object.assign({}, previousBrush)
-          : readBrushFolder(entries, prefix, opts.shapeResources, entryByName, entriesByFolder.get(folder));
+          : readBrushFolder(entries, prefix, opts.shapeResources, entryByName, entriesByFolder.get(folder), undefined, setName);
         if (b) {
           if (!b.name) b.name = /^[0-9A-Fa-f-]{20,}$/.test(folder) ? (setName + ' ' + autoIndex) : folder;
           // 整包组名：导出 .brushset 时写回 brushset.plist（否则会退回第一支笔刷名）
@@ -1591,9 +1732,53 @@
     return Math.max(0, Math.min(1, val === undefined ? (brush.taperOn ? dflt : 0) : (keep ? val : 0)));
   }
 
+  const NATIVE_COLOR_DYNAMICS = [
+    'dynamicsJitterHue', 'dynamicsJitterSaturation', 'dynamicsJitterLightness', 'dynamicsJitterDarkness',
+    'dynamicsJitterStrokeHue', 'dynamicsJitterStrokeSaturation', 'dynamicsJitterStrokeLightness', 'dynamicsJitterStrokeDarkness',
+    'dynamicsPressureHue', 'dynamicsPressureSaturation', 'dynamicsPressureBrightness', 'dynamicsPressureLightness', 'dynamicsPressureDarkness',
+    'dynamicsPressureSecondaryColor', 'dynamicsTiltSecondaryColor', 'dynamicsRollSecondaryColor',
+    'jitterSecondary', 'jitterStrokeSecondary'
+  ];
+
+  // The native Pencil controls are independent of the normalized Size/
+  // Opacity switches. A weak nonzero value may already look “off” there.
+  // Keep Touch, tilt, random, curves, response speeds and unknown keys intact.
+  const NATIVE_PENCIL_OFF = {
+    dynamicsPressureSize:0, dynamicsPressureOpacity:0, dynamicsPressureOpacityTransfer:0,
+    dynamicsPressureMix:0, dynamicsPressureBleed:0, dynamicsPressureResponse:0, dynamicsPressureSmoothing:0,
+    dynamicsPressureHue:0, dynamicsPressureSaturation:0, dynamicsPressureBrightness:0,
+    dynamicsPressureSecondaryColor:0, pencilTaperStartLength:0, pencilTaperEndLength:0,
+    pencilTaperSize:0, pencilTaperOpacity:0, pencilTaperShape:0, taperPressure:0,
+    pencilTipAnimation:false, pencilTaperSizeLinked:false
+  };
+  function nativePencilOff(source, target) {
+    for (const [key, neutral] of Object.entries(NATIVE_PENCIL_OFF)) {
+      const value = target && key in target ? target[key] : source[key];
+      if (typeof value !== typeof neutral || value === neutral) continue;
+      if (!target) return true;
+      target[key] = neutral;
+    }
+    return false;
+  }
+
   function archiveParams(brush, opts) {
     const D = defaultsApi.defaults();
-    const sizeParams = sizeArchiveParams(brush);
+    const fromGoPaint = brush.source === 'gopaint' && brush.gopaintProps;
+    const goReturn = brush.source === 'procreate' && brush._params && brush._params.brushConvGoPressure === '1';
+    const useStoredFloor = goReturn && Number.isFinite(brush._goPaintSizeFloor) && brush._rawNormalized &&
+      brush.minSizeRatio === brush._rawNormalized.minSizeRatio;
+    // Restore the raw floor only for geometry. Keep the effective BRU
+    // minimum on the source brush so a later return still sees its ratio.
+    const scaled = brush.source === 'bru' && brush.pressureSize && opts.pressure === undefined &&
+      brush._pcScaledPencilSize?.diameter === brush.sizePx ? brush._pcScaledPencilSize : null;
+    const floor = scaled ? scaled.floor : useStoredFloor ? brush._goPaintSizeFloor : undefined;
+    const sizeParams = sizeArchiveParams(floor === undefined ? brush : {...brush, minSizeRatio:floor});
+    // 对应百分比滑块近似换算，不推断笔压曲线、负向含义或流量控制。
+    function strength(active, goKey, pcKey) {
+      if (!active) return 0;
+      const n = fromGoPaint ? fromGoPaint[goKey] / 100 : goReturn && brush._params[pcKey];
+      return n > 0 && n <= 1 ? n : 1;
+    }
     const directionParams = directionArchiveParams(brush);
     /* 【第216轮】副色动态（双色）。opts.fgBgDyn 是「用户明确要求开副色动态」的意图，
        必须压过 nativeFields 对源档案旧值的保留：Procreate 原生笔刷在 procreate.js:412
@@ -1604,6 +1789,10 @@
       ? Math.max(0, Math.min(1, Number(opts.fgBgDyn))) : 0;
     const colorDynOff = brush.colorDynamicsOn === false && fgBgDynOverride <= 0;
     const fgBgDynValue = colorDynOff ? 0 : (fgBgDynOverride > 0 ? fgBgDynOverride : Math.max(0, Math.min(1, brush.colorJitterFgBg || 0)));
+    const kritaClocks = brush.source === 'krita' && brush._kritaColorClocks;
+    const onTip = field => kritaClocks && brush.colorPerTip === kritaClocks.perTip &&
+      !(field === 'colorJitterFgBg' && fgBgDynOverride > 0) && typeof kritaClocks.fields[field] === 'boolean'
+      ? kritaClocks.fields[field] : brush.colorPerTip !== false;
     const taperTurnedOff = brush.taperOn === false && !!(brush._rawNormalized && brush._rawNormalized.taperOn);
     const keepTaperParams = !taperTurnedOff && !!(brush.taperOn || brush.source === 'procreate');
     // 第345轮真机实测（楠.bru）：画世界 f13 是线性可叠加不透明度，而 Procreate 默认浅釉
@@ -1614,6 +1803,10 @@
     const rawOpacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
     const bruLowOp = brush.source === 'bru' && rawOpacity > 0 && rawOpacity < 1;
     const outMaxOpacity = bruLowOp ? Math.pow(rawOpacity, 1 / 2.5) : rawOpacity;
+    // A Pixel opacity curve already carries its own low-pressure endpoint.
+    const pixelOpacity = brush.source === 'krita' && brush._rawParsedFlags && brush._rawParsedFlags.pixelOpacity;
+    const opacityCurveFloor = pixelOpacity && brush.kritaCurves && brush.kritaCurves.Opacity &&
+      brush.minOpacityRatio === pixelOpacity.floor;
     const modeledParams = {
       version: 2,
       plotSpacingVersion: 1,
@@ -1628,7 +1821,7 @@
       // Procreate 间距允许 >100%（印章笔样本 121%），不要钳到 100；
       // 第342轮实测点距 = √2 × D × plotSpacing，故写回时除以 √2 与跨格式 1.0×D 对齐；
       // 画世界链条/花边等大片透明留白笔尖按有效内容包围盒占比折算，避免 Procreate 拉稀断开。
-      plotSpacing: Math.max(0, Math.min(10, bruToProcreateSpacingPct(brush) / (100 * PROCREATE_SPACING_SCALE))),
+      plotSpacing: plotSpacingForBrush(brush),
       // PS 圆度 0% 是合法值（扁线），不要抬到 5%
       shapeRoundness: roundnessArchiveParam(brush, {low:sizeParams.minSize, high:sizeParams.maxSize, slider:sizeParams.paintSize}),
       shapeAngle: ((brush.angle || 0) * Math.PI / 180),
@@ -1653,7 +1846,7 @@
             brush.scatterPct === brush._rawNormalized.scatterPct) {
           return Math.max(0, Math.min(10, Number(brush._params.plotJitter) || 0));
         }
-        return Math.max(0, Math.min(10, (brush.scatterOn ? (brush.scatterPct || 0) : 0) / PLOT_JITTER_PCT_PER_UNIT));
+        return plotJitterForBrush(brush);
       })(),
       plotJitterLongitudinal: (function () {
         if (brush.source === 'procreate' && brush._params && brush._rawNormalized &&
@@ -1662,8 +1855,7 @@
             brush.scatterBothAxes === brush._rawNormalized.scatterBothAxes) {
           return Math.max(0, Math.min(10, Number(brush._params.plotJitterLongitudinal) || 0));
         }
-        return (brush.scatterOn && brush.scatterBothAxes)
-          ? Math.max(0, Math.min(10, (brush.scatterPct || 0) / PLOT_JITTER_PCT_PER_UNIT)) : 0;
+        return plotJitterForBrush(brush, true);
       })(),
       /* 【第251轮】与读回侧同步放宽到 2：BRU f18 允许 >100%，以前写进 archive 就被钳到 1。 */
       plotSpacingJitter: Math.max(0, Math.min(2, (brush.spacingJitterPct || 0) / 100)),
@@ -1689,6 +1881,8 @@
       })(),
       textureContrast: (function () {
         if (brush.textureContrast === undefined) return D.textureContrast;
+        if (brush.hasTexture && !opts.noTextureBake && typeof brush._bruContrastAbsent === 'boolean')
+          return brush._bruContrastAbsent ? 0 : Math.max(-1, Math.min(1, brush.textureContrast / 100));
         const raw = (brush.source === 'bru' && brush.textureContrast < 0) ? 100 + brush.textureContrast : brush.textureContrast;
         const v = raw / 100;
         return (brush.source === 'procreate' || brush.source === 'abr' || brush.source === 'gopaint') ? Math.max(-1, Math.min(1, v)) : Math.max(0, Math.min(1, v));
@@ -1700,8 +1894,9 @@
         !brush.bruProceduralTip && !brush._bruSyntheticShape && !brush._bruGrainInTip && !brush._carriedProcreateGrain,
       shapeOrientation: 1,
       previewSize: 0.08,
-      dynamicsPressureSize: ((brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) && !bruFullMinSizeNoop(brush)) ? 1 : 0,
-      dynamicsPressureOpacity: brush.pressureOpacity ? 1 : 0,
+      dynamicsPressureSize: strength((brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) &&
+        !bruFullMinSizeNoop(brush), 'pencilPressureSize', 'dynamicsPressureSize'),
+      dynamicsPressureOpacity: strength(brush.pressureOpacity, 'pencilPressureAlpha', 'dynamicsPressureOpacity'),
       dynamicsJitterSize: Math.max(0, Math.min(1, (brush.sizeJitterPct || 0) / 100)),
       dynamicsJitterOpacity: Math.max(0, Math.min(1, (brush.opacityJitterPct || 0) / 100)),
       jitterShapeRoundness: (function () {
@@ -1719,7 +1914,7 @@
       dynamicsTiltShapeRoundness: 1 - Math.max(0, Math.min(1, Math.max(brush.tiltRoundnessDyn || 0, brush.dynamicsControlRoundness === 3 ? (brush.roundnessJitterPct || 0) / 100 : 0))),
       dynamicsSpeedSize: Math.max(0, Math.min(1, brush.speedSizeDyn || 0)),
       dynamicsSpeedOpacity: Math.max(0, Math.min(1, brush.speedOpacityDyn || 0)),
-      minOpacity: brush.pressureOpacity ? outMaxOpacity * (brush.minOpacityRatio === undefined ? 0 : Math.max(0, Math.min(1, brush.minOpacityRatio))) : 0,
+      minOpacity: brush.pressureOpacity && !opacityCurveFloor ? outMaxOpacity * (brush.minOpacityRatio === undefined ? 0 : Math.max(0, Math.min(1, brush.minOpacityRatio))) : 0,
       grainDepth: brush.hasTexture ? Math.max(0, Math.min(1, brush.textureDepth === undefined ? (brush.grainStrength === undefined ? 0.6 : brush.grainStrength) : brush.textureDepth)) : 0,
       /* 【第198轮】画世界纹理层与 PS 纹理都按画布坐标采样，对应 Procreate 的「纹理化」颗粒
          （textureApplication=1；鱼鱼鱼/吹石样本里背景质感、杂色纹理、质感叠加这类全是 1）。
@@ -1734,7 +1929,10 @@
         return 1;
       })(),
       textureInverted: !!brush.textureInverted,
-      dynamicsGlazedFlow: (brush.dynamicsGlazedFlow === undefined && typeof brush.flowPct === 'number' && isFinite(brush.flowPct) && brush.flowPct > 0 && brush.flowPct < 1)
+      // Use the existing cross-engine 1% floor for explicit BRU zero as
+      // well. Only an absent value should fall through to the 100% default.
+      dynamicsGlazedFlow: (brush.dynamicsGlazedFlow === undefined && Number.isFinite(brush.flowPct) && brush.flowPct < 1 &&
+          (brush.flowPct > 0 || (brush.source === 'bru' && brush.flowPct === 0)))
         ? Math.max(0.01, Math.min(1, brush.flowPct)) : D.dynamicsGlazedFlow,
       /* 【第331轮】锥度四参数改为「源里有值就用源值」，只在源缺失时才看 taperOn 决定默认值。
          旧写法以 taperOn 为前提，开关关着但参数有值的笔刷（实测「石英线」taperEndLength 0.103、
@@ -1756,15 +1954,15 @@
       dynamicsLoad: brush.dynamicsLoad !== undefined ? Math.max(0, Math.min(1, Number(brush.dynamicsLoad) || 0)) : (brush.source === 'bru' && Number.isFinite(brush.bruMixLen) ? Math.max(0, Math.min(1, brush.bruMixLen)) : D.dynamicsLoad),
       dynamicsMixSoftening: brush.dynamicsMixSoftening !== undefined ? Math.max(0, Math.min(1, Number(brush.dynamicsMixSoftening) || 0)) : (brush.source === 'bru' && Number.isFinite(brush.bruMixWater) ? Math.max(0, Math.min(1, brush.bruMixWater)) : D.dynamicsMixSoftening),
       dynamicsWetAccumulation: brush.wetEdgesAccumulation !== undefined ? Math.max(0, Math.min(1, Number(brush.wetEdgesAccumulation) || 0)) : (brush.smudgeOn && brush.source !== 'procreate' ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : D.dynamicsWetAccumulation),
-      dynamicsJitterHue: (colorDynOff || brush.colorPerTip === false) ? 0 : Math.max(0, Math.min(1, brush.colorJitterHue || 0)),
-      dynamicsJitterSaturation: (colorDynOff || brush.colorPerTip === false) ? 0 : Math.max(0, Math.min(1, brush.colorJitterSat || 0)),
-      dynamicsJitterLightness: (colorDynOff || brush.colorPerTip === false) ? 0 : Math.max(0, Math.min(1, brush.colorJitterVal || 0)),
-      dynamicsJitterStrokeHue: colorDynOff ? 0 : (brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterHue || 0)) : D.dynamicsJitterStrokeHue),
-      dynamicsJitterStrokeSaturation: colorDynOff ? 0 : (brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterSat || 0)) : D.dynamicsJitterStrokeSaturation),
-      dynamicsJitterStrokeLightness: colorDynOff ? 0 : (brush.colorPerTip === false ? Math.max(0, Math.min(1, brush.colorJitterVal || 0)) : D.dynamicsJitterStrokeLightness),
-      jitterSecondary: colorDynOff ? 0 : (brush.colorPerTip === false ? D.jitterSecondary : fgBgDynValue),
+      dynamicsJitterHue: (colorDynOff || !onTip('colorJitterHue')) ? 0 : Math.max(0, Math.min(1, brush.colorJitterHue || 0)),
+      dynamicsJitterSaturation: (colorDynOff || !onTip('colorJitterSat')) ? 0 : Math.max(0, Math.min(1, brush.colorJitterSat || 0)),
+      dynamicsJitterLightness: (colorDynOff || !onTip('colorJitterVal')) ? 0 : Math.max(0, Math.min(1, brush.colorJitterVal || 0)),
+      dynamicsJitterStrokeHue: colorDynOff ? 0 : (!onTip('colorJitterHue') ? Math.max(0, Math.min(1, brush.colorJitterHue || 0)) : D.dynamicsJitterStrokeHue),
+      dynamicsJitterStrokeSaturation: colorDynOff ? 0 : (!onTip('colorJitterSat') ? Math.max(0, Math.min(1, brush.colorJitterSat || 0)) : D.dynamicsJitterStrokeSaturation),
+      dynamicsJitterStrokeLightness: colorDynOff ? 0 : (!onTip('colorJitterVal') ? Math.max(0, Math.min(1, brush.colorJitterVal || 0)) : D.dynamicsJitterStrokeLightness),
+      jitterSecondary: colorDynOff ? 0 : (!onTip('colorJitterFgBg') ? D.jitterSecondary : fgBgDynValue),
       // Procreate 5.4.15 stores this stroke slider on a power-2.2 scale.
-      jitterStrokeSecondary: colorDynOff ? 0 : (brush.colorPerTip === false ? Math.pow(fgBgDynValue, 2.2) : D.jitterStrokeSecondary),
+      jitterStrokeSecondary: colorDynOff ? 0 : (!onTip('colorJitterFgBg') ? Math.pow(fgBgDynValue, 2.2) : D.jitterStrokeSecondary),
       blendMode: (typeof brush.blendMode === 'number' && isFinite(brush.blendMode) && brush.blendMode >= 0 && brush.blendMode <= 30) ? Math.round(brush.blendMode) : 0,
       dualBlendMode: (function () {
         if (typeof brush.dualBlendMode === 'number' && isFinite(brush.dualBlendMode) && brush.dualBlendMode >= 0 && brush.dualBlendMode <= 30) return Math.round(brush.dualBlendMode);
@@ -1773,9 +1971,17 @@
       importedFromABR: brush.source === 'abr',
       name: brush.name || 'brush'
     };
-    if (brush.source === 'bru' && brush.colorPressureSecondary > 0 && opts.pressure !== false) {
-      modeledParams.dynamicsPressureSecondaryColor = brush.colorPressureSecondary;
+    // Pressure colour is independent of random colour, including on a BRU
+    // where f61 is off. Do not fold these into the tip/stroke jitter clocks.
+    if (brush.source === 'bru' && opts.pressure !== false) {
+      for (const axis of ['Hue', 'Saturation', 'Brightness', 'Secondary']) {
+        const amount = brush['colorPressure' + axis];
+        if (Number.isFinite(amount) && amount > 0) {
+          modeledParams['dynamicsPressure' + (axis === 'Secondary' ? 'SecondaryColor' : axis)] = Math.min(1, amount);
+        }
+      }
     }
+    if (fromGoPaint || goReturn) modeledParams.brushConvGoPressure = '1';
     const params = Object.assign(D, modeledParams);
     // Preserve already parsed native fields without inventing cross-engine
     // mappings. Leave template defaults intact when the source lacks a field.
@@ -1844,15 +2050,45 @@
         for (const key of twin.legacy.concat(twin.ext)) params[key] = restore[key] === undefined ? value : restore[key];
       }
       Object.assign(params, restore);
+      if (scaled) {
+        params.dynamicsPressureSize = scaled.strength;
+        params.dynamicsPressureSizeSpeed = scaled.speed;
+      }
+    }
+    if (opts.pressure === false && brush.source === 'procreate') {
+      nativePencilOff(params, params);
+      // Normalized HSV includes pressure. Rebuilding must not convert that
+      // contribution into random stamp colour, or erase a real smaller jitter.
+      const raw = brush._params, before = brush._rawNormalized;
+      if (colorDynOff && before?.colorDynamicsOn === true) {
+        // honour an explicit simultaneous colour switch after scalar carry
+        for (const key of NATIVE_COLOR_DYNAMICS) if (Number.isFinite(params[key])) params[key] = 0;
+      } else if (raw && before && brush.colorDynamicsOn !== false && brush.colorPerTip === before.colorPerTip) {
+        for (const [axis, key, channel] of [['Hue','colorJitterHue','Hue'],
+          ['Saturation','colorJitterSat','Saturation'], ['Brightness','colorJitterVal','Lightness']]) {
+          if (!(raw['dynamicsPressure' + axis] > 0) || brush[key] !== before[key]) continue;
+          const jitter = 'dynamicsJitter' + channel;
+          params[jitter] = Number.isFinite(raw[jitter]) ? raw[jitter] : 0;
+        }
+      }
     }
     return params;
   }
   function buildArchive(brush, opts, shapeBytes) {
+    // A parsed BRU keeps dynamicsMix as an alias of its active strength.
+    // After an explicit switch/amount edit that alias may still be stale.
+    const base = brush.source === 'bru' && brush._rawState;
+    if (base && (brush.smudgeOn !== base.smudgeOn || brush.smudgeAmount !== base.smudgeAmount)) {
+      brush = {...brush, dynamicsMix:brush.smudgeOn ? brush.smudgeAmount : 0};
+    } else if (base && brush.smudgeOn && changedBridgeNumber(brush.dynamicsMix, base.dynamicsMix) &&
+               brush.dynamicsMix >= 0 && brush.dynamicsMix <= 1) {
+      brush = {...brush, smudgeAmount:brush.dynamicsMix, smudgeOn:brush.dynamicsMix > 0};
+    }
     const params = archiveParams(brush, opts);
     if (brush.source === 'bru' && Number.isFinite(brush.minOpacityRatio) && Number.isFinite(brush.flowPct) && Number.isFinite(brush.minFlowRatio)) {
       params.brushConvBruPressure = JSON.stringify({ legacyMinWidth: !!brush.bruLegacyMinWidth && !!brush.pressureSize,
         minOpacity: brush.minOpacityRatio, flow: brush.flowPct, minFlow: brush.minFlowRatio,
-        smallFlow: brush.bruSmallFlow, nativeMinOpacity: params.minOpacity });
+        smallFlow: brush.bruSmallFlow, nativeMinOpacity: params.minOpacity, nativeFlow: params.dynamicsGlazedFlow });
     } else if (brush._bruPressure) {
       params.brushConvBruPressure = JSON.stringify(brush._bruPressure);
     }
@@ -1887,6 +2123,7 @@
         scatterPct: brush.scatterPct, scatterCount: brush.scatterCount,
         antialiasLevel: brush.antialiasLevel,
         wetEdgesOn: !!brush.wetEdgesOn,
+        procreateWetEdgesAmount: params.wetEdgesAmount,
         wetEdgesDepth: brush.wetEdgesDepth,
         shapeInverted: !!brush.bruShapeInverted || !!brush.shapeInverted,
         procreateShapeInverted: !brush.bruProceduralTip && !brush._bruSyntheticShape &&
@@ -1945,6 +2182,10 @@
         smudgeAmountField: !!brush._bruSmudgeAmountField,
         wetDepthField: !!brush._bruWetDepthField,
         taperOpacity: brush.taperOpacity,
+        // f103 is independent of f104; a real BRU can have the switch on
+        // with zero (or missing) strength. This is not Procreate's Smudge tool.
+        smudgeOn: typeof brush.smudgeOn === 'boolean' ? brush.smudgeOn : undefined,
+        procreateMix: params.dynamicsMix,
         smudgeAmount: brush.smudgeAmount,
         mixLen: brush.bruMixLen,
         mixWater: brush.bruMixWater,
@@ -2020,6 +2261,9 @@
         renderCount: brush.renderCount,
         /* 【第251轮】颜色动态开关：源里 colorDyn=true 但 hue/sat/val 全 0 的笔刷（「金属亮片04」）
            在回程会被 `hueDyn > 0.001 || …` 反推成 false，必须把开关本身带过去。 */
+        // Earlier archives stored active HSV only as raw BRU bytes. Their
+        // native zeroes cannot distinguish a deliberate clear from omission.
+        mappedPressureHSV: true,
         colorDynamicsOn: brush.colorDynamicsOn
       });
     }
@@ -2034,9 +2278,12 @@
          · texRaw 带回源纹理原始字节（base64）：f6=UUID 时像素 md5 必须与 UUID 自洽
            （bru.js parse 与 App 端都按这个口径），重编码的 Grain PNG 对不上。 */
       const texOrig = brush._bruTexOrig || null;
+      const signedContrast = brush.hasTexture && !opts.noTextureBake && typeof brush._bruContrastAbsent === 'boolean';
       params.brushConvBruTex = JSON.stringify({
         scale: brush.textureScale, bright: brush.textureBrightness, contrast: brush.textureContrast,
         procreateScale: params.textureScale, procreateDepth: params.grainDepth,
+        procreateContrast: signedContrast ? params.textureContrast : undefined,
+        contrastAbsent: signedContrast && brush._bruContrastAbsent ? true : undefined,
         inverted: !!brush.textureInverted,
         procreateInverted: params.textureInverted,
         depth: (texOrig && Number.isFinite(texOrig.textureDepth)) ? texOrig.textureDepth : brush.textureDepth,
@@ -2068,24 +2315,30 @@
     return bplist.writeKeyedArchive(params, 'SilicaBrush', ['SilicaBrush', 'ValkyrieBrush', 'NSObject']);
   }
 
-  function isValidNativeArchive(rawBytes) {
-    if (!rawBytes || rawBytes.length < 40) return false;
+  function validatedNativeParams(rawBytes) {
+    if (!rawBytes || rawBytes.length < 40) return null;
     try {
       const p = plist.unarchive(rawBytes);
-      if (!p || typeof p !== 'object') return false;
-      if (p.__class && p.__class !== 'SilicaBrush') return false;
-      if (typeof p.maxSize !== 'number' || typeof p.paintSize !== 'number') return false;
-      if (!p.dynamicsPressureOpacityCurve || typeof p.dynamicsPressureOpacityCurve !== 'object') return false;
-      return true;
+      if (!p || typeof p !== 'object') return null;
+      if (p.__class && p.__class !== 'SilicaBrush') return null;
+      if (typeof p.maxSize !== 'number' || typeof p.paintSize !== 'number') return null;
+      if (!p.dynamicsPressureOpacityCurve || typeof p.dynamicsPressureOpacityCurve !== 'object') return null;
+      return p;
     } catch (e) {
-      return false;
+      return null;
     }
+  }
+
+  function isValidNativeArchive(rawBytes) {
+    return !!validatedNativeParams(rawBytes);
   }
 
   function unchanged(brush,opts) {
     opts=opts||{};
     function imageKept(bytes) { return !bytes || nativeGrayPng(readPngHeader(bytes)); }
-    return opts.fidelity!==false && !opts.forceRebuild && isValidNativeArchive(brush._rawArchive) &&
+    if (opts.fidelity === false || opts.forceRebuild) return false;
+    const raw = validatedNativeParams(brush._rawArchive);
+    return !!raw && !(opts.pressure === false && brush.source === 'procreate' && nativePencilOff(raw)) &&
       !brush.resolvedShapePath && !brush.shapeFromLibrary && !brush.grainFromLibrary &&
       imageKept(brush._rawShape) && imageKept(brush._rawGrain) &&
       (!brush.dualSubBrush || unchanged(brush.dualSubBrush, opts)) &&
@@ -2142,13 +2395,7 @@
       changes.plotFFTSmoothingAmount = 0;
     }
     if (brush.colorDynamicsOn !== before.colorDynamicsOn && brush.colorDynamicsOn === false) {
-      [
-        'dynamicsJitterHue', 'dynamicsJitterSaturation', 'dynamicsJitterLightness', 'dynamicsJitterDarkness',
-        'dynamicsJitterStrokeHue', 'dynamicsJitterStrokeSaturation', 'dynamicsJitterStrokeLightness', 'dynamicsJitterStrokeDarkness',
-        'dynamicsPressureHue', 'dynamicsPressureSaturation', 'dynamicsPressureLightness', 'dynamicsPressureDarkness',
-        'dynamicsPressureSecondaryColor', 'dynamicsTiltSecondaryColor', 'dynamicsRollSecondaryColor',
-        'jitterSecondary', 'jitterStrokeSecondary'
-      ].forEach(k => { changes[k] = 0; });
+      NATIVE_COLOR_DYNAMICS.forEach(k => { changes[k] = 0; });
     }
     if(changes.shapeAngle!==undefined)changes.shapeAngle-=orientationDegrees(plist.unarchive(brush._rawArchive))*Math.PI/180;
     // Native slider and bounds are coupled. Never patch normalized slider units
@@ -2194,6 +2441,9 @@
       Object.assign(changes,{paintOpacity:params.paintOpacity,maxOpacity:params.maxOpacity,minOpacity:params.minOpacity});
     }
     if(extraChanges)Object.assign(changes,extraChanges);
+    if (opts.pressure === false && brush.source === 'procreate') {
+      nativePencilOff(plist.unarchive(brush._rawArchive), changes);
+    }
     /* 【第302轮（作者：Claude）R302-01】改了旧混合字段就同步新字段；源档案没有的新字段（version 2）不凭空加。 */
     const twinChanged=BLEND_TWINS.filter(t=>changes[t.legacy[0]]!==undefined);
     if(twinChanged.length){
@@ -2249,7 +2499,25 @@
     });
   }
 
-  function writeBrush(brush, opts) {
+  function writeBrush(brush, opts, secondary = false) {
+    return zip.write(brushEntries(brush, opts, secondary));
+  }
+
+  // Do not zip, unzip and zip again just to put a .brush inside a set or
+  // Sub01. Snapshot these small, known member lists before yielding: raw
+  // archives can alias editable input. Keep the checked ZIP round-trip for
+  // unusual/native extras, large entries and nonstandard byte containers.
+  function snapshotBrushEntries(brush, opts, secondary) {
+    const entries = brushEntries(brush, opts, secondary);
+    if (entries.length > 10 || entries.some(e =>
+        !(e.data instanceof Uint8Array) || e.data.length > 64 * 1024 * 1024 ||
+        !/^(?:Sub01\/)?(?:Brush\.archive|Shape\.png|Grain\.png|QuickLook\/Thumbnail\.png|\.empty)$/.test(e.name))) {
+      return zip.read(zip.write(entries)).map(e => ({ name:e.name, data:e.data() }));
+    }
+    return entries.map(e => ({ name:e.name, data:new Uint8Array(e.data) }));
+  }
+
+  function brushEntries(brush, opts, secondary = false) {
     opts = opts || {};
     // Fresh/rebuilt archives must agree with the resources actually included.
     // Native raw archives retain their existing resource/parameter semantics,
@@ -2259,6 +2527,10 @@
        Procreate 侧 archive 的纹理开关是关的不会重复施加，但 brushset 里必须留有纹理像素，
        BRU 往返才能还原独立纹理层（否则 楠.bru 26 支程序化笔尖的纹理在 brushset 里彻底丢失）。 */
     const grain = !rawPath && (brush.hasTexture || brush._bruGrainInTip || brush._carriedProcreateGrain) && !opts.noTextureBake ? grainPng(brush) : null;
+    // Report the layer actually serialized, before a missing image turns off
+    // its depth. Rechecking the source later misses Sub01 and raw PNGs.
+    if (!rawPath && !opts.noTextureBake && brush.hasTexture && typeof opts._onGrainWrite === 'function')
+      opts._onGrainWrite(brush, !!grain, secondary);
     if (!rawPath && brush.hasTexture && !grain) brush = Object.assign({}, brush, {hasTexture:false, textureDepth:0});
     function subBrush(){const b=secondaryBrush(brush);
       const nativeSub=brush.dualSubBrush, info=brush.dualBrush || {};
@@ -2311,7 +2583,10 @@
         entries.push({name:'Grain.png',data:grainBytes});
       }
       else if(brush.hasTexture && !preserveLibraryGrain){const g=grainPng(brush);if(g)entries.push({name:'Grain.png',data:g});}
-      if(brush.dualOn && brush.dualTip)zip.read(writeBrush(subBrush(),opts)).forEach(e=>entries.push({name:'Sub01/'+e.name,data:e.data()}));
+      if (brush.hasTexture && !opts.noTextureBake && typeof opts._onGrainWrite === 'function' &&
+          brush._bruUnmappedOffsets && entries.some(e => e.name === 'Grain.png'))
+        opts._onGrainWrite(brush, true, secondary);
+      if (brush.dualOn && brush.dualTip) snapshotBrushEntries(subBrush(), opts, true).forEach(e => entries.push({name:'Sub01/'+e.name, data:e.data}));
       /* 【第188轮】缩略图优先复用源包的，不再因为有笔尖就重画。
          实测源包主笔 Thumbnail 是 327×100 灰度+alpha(ct4)、副笔 1060×324 RGBA(ct6)；
          我们重画成 256×128 RGBA(ct6)，是整包与原生唯一的实质差异。
@@ -2323,7 +2598,7 @@
         if (!tipRaw) tipRaw = roundTip(brush.sizePx || 128);
         entries.push({ name: 'QuickLook/Thumbnail.png', data: thumbPng(tipRaw, { spacingPct: brush.spacingPct, opacity: brush.opacity }) });
       }
-      return zip.write(entries);
+      return entries;
     }
     const tip = tipRGBA(brush, opts);
     if (!tip) throw new Error('该笔刷没有笔尖图像，无法写入 Procreate 格式');
@@ -2340,35 +2615,101 @@
     if (!omitCarriedShape) entries.splice(1, 0, { name: 'Shape.png', data: shape.png });
     if (grain) entries.push({ name: 'Grain.png', data: grain });
     if (brush.dualOn && brush.dualTip) {
-      zip.read(writeBrush(subBrush(), opts)).forEach(function (e) {
-        entries.push({ name: 'Sub01/' + e.name, data: e.data() });
+      snapshotBrushEntries(subBrush(), opts, true).forEach(function (e) {
+        entries.push({ name: 'Sub01/' + e.name, data: e.data });
       });
     }
-    return zip.write(entries);
+    return entries;
+  }
+
+  // The BRU pack needs two physical records for a split dual brush. If both
+  // records are selected and the linked Sub01 really restores the same
+  // Procreate archive and assets, don't also list the helper as a top-level brush.
+  function nativePairCandidates(brushList) {
+    const packages = new Map();
+    brushList.forEach(function (brush, index) {
+      if (brush.source !== 'bru' || !brush.pkgId) return;
+      if (!packages.has(brush.pkgId)) packages.set(brush.pkgId, []);
+      packages.get(brush.pkgId).push(index);
+    });
+    const matches = [];
+    for (const [id, pair] of packages) {
+      if (pair.length !== 2) continue;
+      const i = pair.find(index => {
+        const b = brushList[index], link = b.bruLinkInfo, child = b.dualSubBrush;
+        return b.bruUuid && b.dualOn && b.bruDualRefUuid === id && link && link.enabled &&
+          link.primary === b.bruUuid && link.packageId === id && b._nativeArchiveBackup && child;
+      });
+      if (i === undefined) continue;
+      const j = pair[0] === i ? pair[1] : pair[0];
+      const main = brushList[i], helper = brushList[j];
+      if (!helper.bruUuid || helper.bruUuid === main.bruUuid || helper.dualOn || helper.bruDualRefUuid ||
+          !helper._rawState || helper.name !== helper._rawState.name || main.bruLinkInfo.name !== helper.name ||
+          !helper._nativeArchiveBackup) continue;
+      matches.push([i, j]);
+    }
+    return matches;
+  }
+
+  function nativePairHelpers(brushList, slots) {
+    const omitted = new Set();
+    const equalBytes = (a, b) => a === b || (!!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]));
+    for (const [i, j] of nativePairCandidates(brushList)) {
+      const main = brushList[i], helper = brushList[j];
+      if (!main._nativeArchiveRestore || !main.dualSubBrush._nativeArchiveRestore || !helper._nativeArchiveRestore) continue;
+      const left = new Map(slots[i].entries.filter(e => e.name.startsWith('Sub01/'))
+        .map(e => [e.name.slice(6), e.data]));
+      const right = new Map(slots[j].entries.map(e => [e.name, e.data]));
+      // A regenerated preview is not part of brush behaviour. Every other member,
+      // including archive, images and optional resources, must match byte-for-byte.
+      left.delete('QuickLook/Thumbnail.png');
+      right.delete('QuickLook/Thumbnail.png');
+      if (left.has('Brush.archive') && left.size === right.size &&
+          [...left].every(([k, v]) => right.has(k) && equalBytes(v, right.get(k)))) omitted.add(j);
+    }
+    return omitted;
+  }
+
+  function collectBrushset(brushList, slots, opts) {
+    const omitted = nativePairHelpers(brushList, slots);
+    if (omitted.size && typeof opts._onNativePairHelpers === 'function') opts._onNativePairHelpers(omitted.size);
+    const files = [], uuids = [];
+    slots.forEach(function (slot, i) {
+      if (omitted.has(i)) return;
+      if (slot.grains) for (const grain of slot.grains) opts._onGrainWrite(...grain);
+      uuids.push(slot.uuid);
+      for (const entry of slot.entries) files.push({name:slot.uuid + '/' + entry.name, data:entry.data});
+    });
+    if (!files.length) throw new Error('没有可写入 Procreate 的笔刷（都缺少笔尖图像）');
+    const first = brushList.find((_, i) => !omitted.has(i));
+    // A .brushset stores one name, not a nested library. Only inherit
+    // the leaf when the exported brushes share their entire group path.
+    const groupOf = b => Array.isArray(b.groupPath) && b.groupPath.length ? b.groupPath : [b.group];
+    const path = groupOf(first), leaf = path[path.length - 1];
+    const common = typeof leaf === 'string' && leaf.trim() && brushList.every((b, i) => {
+      if (omitted.has(i)) return true;
+      const other = groupOf(b);
+      return other.length === path.length && path.every((part, j) => part === other[j]);
+    });
+    const setName = opts.setName || opts.name || (common && leaf) || first._brushsetName || first.name || 'Procreate Brushes';
+    // Native archive layout has brushset.plist last.
+    files.push({name:'brushset.plist',data:buildBrushsetPlist(setName, uuids)});
+    return files;
+  }
+
+  function brushsetSlot(brush, opts) {
+    // Defer reports until duplicate native helpers have been folded into Sub01.
+    const grains = typeof opts._onGrainWrite === 'function' ? [] : null;
+    const settings = grains ? {...opts, _onGrainWrite:(...args) => grains.push(args)} : opts;
+    return {uuid:proUuid(),grains,entries:snapshotBrushEntries(brush, settings)};
   }
 
   function writeBrushset(brushList, opts) {
     opts = opts || {};
-    const files = [];
-    const uuids = [];
-    brushList.forEach(function (brush) {
-      const uuid = proUuid();
-      uuids.push(uuid);
-      const folder = uuid + '/';
-      zip.read(writeBrush(brush, opts)).forEach(function (e) {
-        files.push({ name: folder + e.name, data: e.data() });
-      });
-    });
-    if (!files.length) throw new Error('没有可写入 Procreate 的笔刷（都缺少笔尖图像）');
-    const setName = opts.setName || opts.name || (brushList[0] && brushList[0]._brushsetName) || (brushList[0] && brushList[0].name) || 'Procreate Brushes';
-    /* 与原生样本一致：brushset.plist 放在包**末尾**（实测源包位置 496/630，
-       原来 unshift 到首位是唯一与原生不同的结构差异）。 */
-    files.push({ name: 'brushset.plist', data: buildBrushsetPlist(setName, uuids) });
-    return zip.write(files);
+    return zip.write(collectBrushset(brushList, brushList.map(b => brushsetSlot(b, opts)), opts));
   }
 
-  /* 【第304轮】可取消的异步 brushset 容器写出：每支笔刷 writeBrush 之间让出主线程并检查
-     shouldAbort，最后走 zip.writeAsync；与 writeBrushset 逐字节一致。 */
+  /* 逐支写出时保留取消能力；同步与异步共用去重与归档目录逻辑。 */
   async function writeBrushsetAsync(brushList, opts, hooks) {
     opts = opts || {};
     hooks = hooks || {};
@@ -2380,25 +2721,58 @@
         throw err;
       }
     };
-    const files = [];
-    const uuids = [];
+    const slots = [];
     for (let i = 0; i < brushList.length; i++) {
       checkAbort();
       await tick();
       checkAbort();
-      const brush = brushList[i];
-      const uuid = proUuid();
-      uuids.push(uuid);
-      const folder = uuid + '/';
-      zip.read(writeBrush(brush, opts)).forEach(function (e) {
-        files.push({ name: folder + e.name, data: e.data() });
+      slots.push(brushsetSlot(brushList[i], opts));
+    }
+    checkAbort();
+    return await zip.writeAsync(collectBrushset(brushList, slots, opts), hooks);
+  }
+
+  // Creator-distributed 5.4 directory layout only. Keep the accepted input
+  // envelope symmetric: bounded, complete .brush ZIPs and one set per folder.
+  // No guessed metadata, empty directory placeholders or flattened paths.
+  async function writeFolderLibraryAsync(sets, opts, hooks) {
+    const members = [], names = util.createExportNamer(60);
+    const budget = { inflated:0, pixels:0 };
+    let bytes = 0, skipped = 0;
+    const warnings = new Set();
+    const pause = async function () {
+      await hooks.yieldTick();
+      if (hooks.shouldAbort && hooks.shouldAbort()) throw Object.assign(new Error('已取消'), { code:'ABORTED' });
+    };
+    for (const set of sets) {
+      const slots = [];
+      for (const brush of set.list) {
+        await pause();
+        const slot = brushsetSlot(brush, opts);
+        // Validate before accumulating the rest of a potentially large set.
+        const data = zip.write(slot.entries);
+        bytes += data.length;
+        if (bytes > 64 * 1024 * 1024) return { fallback:'单库超过 64 MB' };
+        if (!readFolderLibraryMember({ data:() => data }, budget))
+          return { fallback:'笔尖、参数或图像总量不符合实验库限制' };
+        slots.push({ ...slot, data });
+      }
+      // A genuine linked helper may be omitted only within its own set.
+      const omitted = nativePairHelpers(set.list, slots);
+      skipped += omitted.size;
+      slots.forEach(function (slot, i) {
+        if (omitted.has(i)) return;
+        if (slot.grains) for (const grain of slot.grains) opts._onGrainWrite(...grain);
+        const stem = set.list[i].name;
+        const safe = stem.startsWith('.') || /^__MACOSX$/i.test(stem) ? '_' + stem : stem;
+        const name = names(set.name + '/' + safe, '.brush');
+        if (name !== set.name + '/' + stem + '.brush') warnings.add('已处理隐藏或重名的笔刷文件名。');
+        members.push({ name, data:slot.data });
       });
     }
-    if (!files.length) throw new Error('没有可写入 Procreate 的笔刷（都缺少笔尖图像）');
-    checkAbort();
-    const setName = opts.setName || opts.name || (brushList[0] && brushList[0]._brushsetName) || (brushList[0] && brushList[0].name) || 'Procreate Brushes';
-    files.push({ name: 'brushset.plist', data: buildBrushsetPlist(setName, uuids) });
-    return await zip.writeAsync(files, hooks);
+    const data = await zip.writeAsync(members, hooks);
+    if (!folderLibraryMembers(zip.read(data))) return { fallback:'目录结构不符合实验库读取条件' };
+    return { bytes:data, skipped, warnings:[...warnings] };
   }
 
   function proUuid() {
@@ -2420,8 +2794,9 @@
     return s;
   }
 
-  const api = { isProcreate, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
-    unchanged, isValidNativeArchive, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, dualBlendCodes,
+  const api = { isProcreate, folderLibraryMembers, writeFolderLibraryAsync, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
+    nativePairCandidates, plotSpacingForBrush, nativePlotJitter, plotJitterForBrush,
+    unchanged, isValidNativeArchive, validatedNativeParams, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, dualBlendCodes,
     orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, isShadedRgbaBruTip, bruCoverage, bruMaskTip, opaqueLightShape, PROCREATE_CALIB };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { procreate: api });

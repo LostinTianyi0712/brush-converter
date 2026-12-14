@@ -384,6 +384,9 @@
         Number(brush.procreateDualBlendMode) === 0 && Number(brush.grainBlendMode) === 8 &&
         Number(sub.grainBlendMode) === 8 && uiDepth >= 0.9 && Number(sub.textureDepth) >= 0.9 &&
         !(match.uiDepthOverride > 0)) return Math.min(0.25, Number(sub.textureDepth) * 0.25);
+    // 主笔深度只参与上面的双深纹标定。独立层来自副笔时，按副笔自身的
+    // 深度应用原有纸纹补偿，不能重复使用主笔烘焙深度或其截断值。
+    if (sub && Number.isFinite(sub.textureDepth)) uiDepth = Math.max(0, Math.min(1, sub.textureDepth));
     if (match && match.grainLayer && !match.fromSubGrain && m.isProcreateHardMixGrain(brush)) return uiDepth;
     if (match && match.grainLayer) {
       if (match.uiDepthOverride > 0) {

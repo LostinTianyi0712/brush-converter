@@ -330,8 +330,8 @@
       parts.push(u8arr(fVarint(100, 1)));
       const strength = Math.max(0, Math.min(1, 1 - (b.wetEdgesAmount === undefined ? 0.4 : b.wetEdgesAmount)));
       const depth = Math.max(0, Math.min(1, 1 - (b.wetEdgesDepth === undefined ? 0.4 : b.wetEdgesDepth)));
-      if (!omitted.has(101) || strength !== 1) parts.push(u8arr(fF32(101, strength)));
-      if (!omitted.has(129) || depth !== 1) parts.push(u8arr(fF32(129, depth)));
+      if (strength !== 1 || (!omitted.has(101) && !absent.has(101))) parts.push(u8arr(fF32(101, strength)));
+      if (depth !== 1 || (!omitted.has(129) && !absent.has(129))) parts.push(u8arr(fF32(129, depth)));
     } else {
       if (b._bruWetStrengthField) {
         parts.push(u8arr(fF32(101, Math.max(0, Math.min(1, 1 - (b.wetEdgesAmount === undefined ? 0.4 : b.wetEdgesAmount))))));
@@ -347,7 +347,8 @@
     const smudgeAmt = b.smudgeAmount !== undefined ? b.smudgeAmount : (b.dynamicsMix !== undefined ? b.dynamicsMix : 0.3);
     if (smudgeActive) {
       parts.push(u8arr(fVarint(103, 1)));
-      parts.push(u8arr(fF32(104, Math.max(0, Math.min(1, 1 - smudgeAmt)))));
+      const strength = Math.max(0, Math.min(1, 1 - smudgeAmt));
+      if (strength !== 1 || !absent.has(104)) parts.push(u8arr(fF32(104, strength)));
     } else if (b._bruSmudgeAmountField) {
       /* 【第232轮·field-matrix】源里 f103 关着但单写了 f104：原样写回强度，不写开关。 */
       parts.push(u8arr(fF32(104, Math.max(0, Math.min(1, 1 - smudgeAmt)))));
@@ -408,12 +409,11 @@
             if (eb[i] === 0x89 && eb[i + 1] === 0x50 && eb[i + 2] === 0x4e && eb[i + 3] === 0x47) { st = i; break; }
           }
           if (st >= 0) {
-            let en = -1;
-            for (let i = st; i + 12 <= eb.length; i++) {
-              if (eb[i] === 0x49 && eb[i + 1] === 0x45 && eb[i + 2] === 0x4e && eb[i + 3] === 0x44) { en = i + 8; break; }
-            }
-            if (en <= st) en = eb.length;
-            const pngMd5 = util.md5(eb.subarray(st, en)).toUpperCase();
+            // bcPA can contain a thumbnail with its own IEND. Use the same
+            // outer PNG chunk boundaries as the physical record descriptor.
+            const image = eb.subarray(st);
+            const length = splitEmbeddedSub(image, null, null).shapeLen;
+            const pngMd5 = util.md5(image.subarray(0, length)).toUpperCase();
             if (!subTexId || /^[0-9a-f]{32}$/i.test(subTexId)) subTexId = pngMd5;
           }
         }
@@ -607,9 +607,71 @@
     return { builtinTip: false, builtinTex: subBuiltinTex && len === 0, shapeLen: len, grainLen: 0 };
   }
 
+  // 画世界 Pro 3.5.0 (329), native flat / grouped / renamed exports.
+  // HSJGRP01 lives in the reserved header; the final record end includes
+  // the UTF-8 JSON trailer. Indices are zero-based physical brush records.
+  const GROUP_MARK = 'HSJGRP01';
+  const GROUP_FORMAT = 'huashijiepro.brush-groups';
+  const GROUP_LIMIT = 1024 * 1024;
+
+  function checkedGroups(groups, count, writing) {
+    if (!Array.isArray(groups) || !groups.length || groups.length > 3000 || !count || count > 3000) return null;
+    const seen = new Set(), out = [];
+    let total = 0;
+    const valid = name => typeof name === 'string' && name.length <= 256 && !!name.trim() &&
+      !/[\x00-\x1f\x7f]/.test(name);
+    for (const g of groups) {
+      if (!g || !valid(g.name) || !Array.isArray(g.sections) ||
+          !g.sections.length || g.sections.length > 3000) return null;
+      const sections = [];
+      let root = null;
+      for (const s of g.sections) {
+        if (!s || (s.name !== null && !valid(s.name)) || !Array.isArray(s.brushes)) return null;
+        const brushes = [];
+        for (const i of s.brushes) {
+          if (!Number.isInteger(i) || i < 0 || i >= count || seen.has(i)) return null;
+          seen.add(i);
+          brushes.push(i);
+        }
+        if (s.name === null) {
+          if (root) return null;
+          root = { name:null, brushes };
+        } else {
+          if (root && !writing) return null;
+          sections.push({ name:s.name, brushes });
+        }
+      }
+      // The importer rejects a missing last section. All four native
+      // exports have it, even when every brush is assigned to a subgroup.
+      if (!root && !writing) return null;
+      sections.push(root || { name:null, brushes:[] });
+      total += sections.length;
+      if (total > 6000) return null;
+      out.push({ name:g.name, sections });
+    }
+    return seen.size === count ? out : null;
+  }
+
+  function groupBytes(layout, count) {
+    if (!layout) return null;
+    const groups = checkedGroups(layout, count, true);
+    if (!groups) throw new Error('画世界分组无效或未完整对应导出的笔刷');
+    const data = util.utf8Encode(JSON.stringify({ format:GROUP_FORMAT, version:1, groups }));
+    if (data.length > GROUP_LIMIT) throw new Error('画世界分组信息过大，请分批导出');
+    return data;
+  }
+
+  function appendGroups(out, dv, offset, data) {
+    out.set(util.utf8Encode(GROUP_MARK), 22);
+    dv.setUint32(30, offset, false);
+    dv.setUint32(34, data.length, false);
+    out.set(data, offset);
+  }
+
   /* Build a single-brush .bru file */
   function writeBrush(brush, opts) {
     opts = opts || {};
+    const groups = groupBytes(opts.bruGroups, 1);
     const noImage = !!(brush.noShape || brush.bruBuiltinTipRef);
     const img = noImage ? new Uint8Array(0) : brush.png;
     if (!noImage && (!img || !img.length)) throw new Error('缺少笔尖图像数据');
@@ -622,7 +684,7 @@
        把这条布局整个堵死，眼睛类笔刷往返保真无从表达。 */
     const texture = brush.bruTextureBytes;
     const texLength = texture ? texture.length : 0;
-    const total = BODY_START + meta.length + img.length + texLength + (embedded ? embedded.length : 0);
+    const total = BODY_START + meta.length + img.length + texLength + (embedded ? embedded.length : 0) + (groups ? groups.length : 0);
     if (total > 0xffffffff) throw new Error('单支 BRU 超过 4GB，无法写出');
     const out = new Uint8Array(total);
     const dv = new DataView(out.buffer);
@@ -663,6 +725,7 @@
         out.set(embedded, BODY_START + meta.length + img.length + texLength);
       }
     }
+    if (groups) appendGroups(out, dv, total - groups.length, groups);
     return out;
   }
 
@@ -677,6 +740,7 @@
        而多支布局写的是 version 7 / flag 0。界面默认按"整包"分支导出，单支笔刷
        以前也被包进 v7，结果与 App 原生导出不一致（第179轮实测差异）。 */
     if (brushes.length === 1) return writeBrush(brushes[0], opts);
+    const groups = groupBytes(opts.bruGroups, brushes.length);
     const items = brushes.map(function (b) {
       // Native mixed packs such as 楠.bru use a zero main-image length for
       // procedural records, including records with their own texture block.
@@ -691,7 +755,7 @@
       const builtinTexture = b.hasTexture && b.texAssetId && !texture.length;
       return { meta, img: pngBytes, texture, embedded, sub, hasSecondary, builtinTip: b.bruBuiltinTipRef, builtinTexture };
     });
-    let total = BODY_START;
+    let total = BODY_START + (groups ? groups.length : 0);
     for (let i = 0; i < items.length; i++) {
       total += items[i].meta.length + items[i].img.length + items[i].texture.length + items[i].embedded.length;
       if (i > 0) total += 50;
@@ -700,7 +764,7 @@
     const out = new Uint8Array(total);
     const dv = new DataView(out.buffer);
     out.set(util.utf8Encode(MAGIC), 0);
-    const hasTextureBlocks = items.some(it => it.texture.length);
+    const hasTextureBlocks = !!groups || items.some(it => it.texture.length);
     dv.setUint32(6, hasTextureBlocks ? 8 : 7, false);
     dv.setUint32(10, total, false);     // total size
     dv.setUint32(14, items.length, false);
@@ -737,7 +801,7 @@
       dv.setUint32(blockPos + 0x08, metaLen, false);
       dv.setUint32(blockPos + 0x10, imgLen, false);
       dv.setUint32(blockPos + 0x14, items[i].texture.length, false);
-      dv.setUint32(blockPos + 0x18, endOff, false);
+      dv.setUint32(blockPos + 0x18, groups && i === items.length - 1 ? total : endOff, false);
       if (items[i].hasSecondary) {
         out[blockPos + 0x1c] = 1;
         const si = splitEmbeddedSub(items[i].embedded, items[i].sub, items[i].meta);
@@ -752,11 +816,68 @@
       out.set(items[i].texture, pos); pos += items[i].texture.length;
       out.set(items[i].embedded, pos); pos += items[i].embedded.length;
     }
+    if (groups) {
+      appendGroups(out, dv, pos, groups);
+      pos += groups.length;
+    }
     if (pos !== total) throw new Error('内部长度不一致 (' + pos + '/' + total + ')');
     return out;
   }
 
   /* ---------- reader ---------- */
+  function readGroups(bytes, brushes, warnings) {
+    if (bytes.length < 38 || util.ascii(bytes, 22, 8) !== GROUP_MARK) return null;
+    const count = util.u32(bytes, 14), start = util.u32(bytes, 30), length = util.u32(bytes, 34);
+    // An inconsistent index must not assign a brush to the wrong section.
+    function unsupported() {
+      warnings.push('画世界分组信息不完整或版本不受支持，已按原顺序读取笔刷，未套用分组。');
+      return null;
+    }
+    if (util.u32(bytes, 6) !== 8 || util.u32(bytes, 18) !== 1 || util.u32(bytes, 10) !== bytes.length ||
+        count !== brushes.length || !count || length > GROUP_LIMIT || start + length !== bytes.length) return unsupported();
+    let pos = 100;
+    for (let i = 0; i < count; i++) {
+      if (pos + 50 > start) return unsupported();
+      const end = util.u32(bytes, pos + 24);
+      const size = off => util.u32(bytes, pos + off) === 0xffffffff ? 0 : util.u32(bytes, pos + off);
+      const required = pos + 50 + size(8) + size(16) + size(20) +
+        (bytes[pos + 28] === 1 ? size(37) + size(41) : 0);
+      if (required > Math.min(end, start) || (i === count - 1 && end !== bytes.length)) return unsupported();
+      pos = end;
+    }
+    let meta;
+    try {
+      const text = util.utf8Decode(bytes, start);
+      const encoded = util.utf8Encode(text);
+      if (encoded.length !== length || encoded.some((v, i) => bytes[start + i] !== v)) return unsupported();
+      meta = JSON.parse(text);
+    } catch (_) { return unsupported(); }
+    const groups = meta && meta.version === 1 && meta.format === GROUP_FORMAT && checkedGroups(meta.groups, count);
+    if (!groups) return unsupported();
+    // Native import displays section member order, not physical record order.
+    // Resolve linked tips first; then remap to the final list exactly once.
+    const snapshot = { groups, count }, ordered = [];
+    for (const parent of groups) {
+      for (const section of parent.sections) {
+        section.brushes = section.brushes.map(i => {
+          const b = brushes[i];
+          b.groupPath = section.name === null ? [parent.name] : [parent.name, section.name];
+          b.group = b.groupPath[b.groupPath.length - 1];
+          b._bruLayout = snapshot;
+          b._bruPhysicalIndex = i;
+          b._bruLayoutIndex = ordered.length;
+          b._bruOriginalGroup = b.group;
+          ordered.push(b);
+          return b._bruLayoutIndex;
+        });
+      }
+    }
+    ordered.forEach((b, i) => { brushes[i] = b; });
+    snapshot.signature = JSON.stringify(groups);
+    snapshot.bytes = new Uint8Array(bytes);
+    return groups;
+  }
+
   function isBru(bytes) {
     return bytes.length > 8 && util.ascii(bytes, 0, 6) === MAGIC;
   }
@@ -951,7 +1072,11 @@
          真机标定见 buildMetadata 里 f109 的注释。只在颜色动态打开时才算数：f109 单独存在
          时 App 不生效，所以关掉 f61 就当 0，避免把惰性字段当成真的副色动态。 */
       const colorFgBg = colorDynOn ? Math.max(0, Math.min(1, num(o[109], 0))) : 0;
-      const colorPressureSecondary = (o[110] || o[124]) ? Math.max(0, Math.min(1, num(o[114], 0))) : 0;
+      // The native colour-pressure switch (f110) is independent of random
+      // colour (f61). f124 alone enables secondary colour, never dormant HSV.
+      // Keep all raw fields for disabled controls and lossless native edits.
+      const pressureColor = f => (o[110] || (f === 114 && o[124]))
+        ? Math.max(0, Math.min(1, num(o[f], 0))) || undefined : undefined;
       const smoothingStrength = num(o[80], 0.2);                      // 平滑强度（f80）
       // 画世界Pro 3.0：f120=本笔刷uuid；f121 field2=包ID，field3及后续字段为副笔参数。
       let bruUuid = null, bruDualRef = null, bruLinkInfo = null, bruLinkTemplate = null;
@@ -1077,9 +1202,10 @@
         hollowColor: typeof o[82] === 'number' ? o[82] : undefined,
         bruLegacyDirection: o[19] === undefined ? undefined : !!o[19],
         angleJitterDeg: angleJitterDeg,
-        bruRotationMode: Math.max(0, Math.min(4, Math.round(num(o[115], o[19] ? 1 : 0)))),
-        // Native v8/proto31 off omits f115 while leaving f19 stale. Keep the
-        // raw-mode interpretation for BRU round trips, not for PC rendering.
+        // Native v8/proto31 off omits f115 while leaving f19 stale. Normalize
+        // bruRotationMode to 0 so in-memory edits to 1 are detected cleanly;
+        // _bruModernRotationOff still preserves omission of f115 when untouched.
+        bruRotationMode: (version === 8 && o[37] === 31 && o[115] === undefined) ? 0 : Math.max(0, Math.min(4, Math.round(num(o[115], o[19] ? 1 : 0)))),
         _bruModernRotationOff: version === 8 && o[37] === 31 && o[115] === undefined,
         roundness: roundnessPct,
         roundnessJitterPct: o[130] === undefined ? 0 : Math.max(0, Math.min(100, num(o[130], 0) * 100)),
@@ -1167,7 +1293,10 @@
         /* 【第216轮】辅助颜色 → Procreate 的 Secondary Color（procreate.js 的 jitterSecondary）。
            只有 >0 时才回填，值为 0 的笔刷字段保持 undefined，避免影响既有逐字节输出。 */
         colorJitterFgBg: colorFgBg > 0 ? colorFgBg : undefined,
-        colorPressureSecondary: colorPressureSecondary || undefined,
+        colorPressureHue: pressureColor(111),
+        colorPressureSaturation: pressureColor(112),
+        colorPressureBrightness: pressureColor(113),
+        colorPressureSecondary: pressureColor(114),
         _rawMeta: rawMeta,
         _rawMaxWidth:num(o[12],500),
         /* 【第195轮】f12 同时回填公开字段，否则绕过 convert.makeBru（它用 _rawMaxWidth 兜底）
@@ -1374,10 +1503,13 @@
       });
       if (primary.dualOn && !sub.tip && !sub.bruProceduralTip) warnings.push(primary.name + ': 双笔刷副笔参数已读取，但包内缺少对应笔尖图像');
     });
-    return { version, totalSize, count: count || brushes.length, brushes, warnings };
+    const result = { version, totalSize, count: count || brushes.length, brushes, warnings };
+    const groups = readGroups(bytes, brushes, warnings);
+    if (groups) result.bruGroups = groups;
+    return result;
   }
 
-  const api = { isBru, writeBrush, writePack, parseBru, parseBruSteps, buildMetadata, MAGIC, dualBlendValue, dualBlendUnmappedName };
+  const api = { isBru, checkedGroups, writeBrush, writePack, parseBru, parseBruSteps, buildMetadata, MAGIC, dualBlendValue, dualBlendUnmappedName };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { bru: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

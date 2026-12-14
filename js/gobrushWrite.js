@@ -260,7 +260,7 @@
     colorDynamicsStrokeLightness: ['colorDynamicsOn', 'colorPerTip', 'colorJitterVal'],
     colorDynamicsStrokeSecondaryColor: ['colorDynamicsOn', 'colorPerTip', 'colorJitterFgBg'],
     /* ── 第2步：三段「恒写常量」改成有源就用源值 ─────────────────────────── */
-    pencilPressureSize: ['pressureSize'],
+    pencilPressureSize: ['pressureSize', 'pressure'],
     pencilPressureAlpha: ['pressureOpacity'],
     pencilPressureFlow: ['dynamicsControlFlow'],
     taperPressureHead: TAPER_DEPS,
@@ -520,7 +520,7 @@
           if (q + 6 + l2 > payload.length) return null;
           let sp = payload.subarray(q + 6, q + 6 + l2);
           if (t2 === 1 && uuid) sp = util.utf8Encode(uuid);
-          else if (t2 === 2) sp = util.utf8Encode(name);
+          else if (t2 === 2 && name !== null) sp = util.utf8Encode(name);
           else if ((t2 === 5 || t2 === 6 || t2 === 7) && extra && extra.sizeTouched) sp = s32(size);
           else if (t2 === 8 && extra && extra.opacityTouched) sp = s32(opacity);
           subParts.push(recordBytes(rec(t2, f2, sp)));
@@ -585,10 +585,30 @@
     }
     if (primaryIdx < 0) primaryIdx = infoIdxList[0];
     const targetUuid = wantUuid || entries[primaryIdx].name.replace(/^brush_/i, '').replace(/\.info$/i, '');
-    const patchedInfo = patchInfoInPlace(entries[primaryIdx].data(), targetUuid, name, size, opacity, extra);
+    // 解析名会 trim，写回未改名的笔刷不能顺带裁掉 B002 原始字节。
+    const keepName = brush.gopaintPropBase && brush.gopaintPropBase.name === brush.name;
+    const patchedInfo = patchInfoInPlace(entries[primaryIdx].data(), targetUuid, keepName ? null : name, size, opacity, extra);
     if (!patchedInfo) return null;
     const outFiles = entries.map(function (e, i) {
-      const data = i === primaryIdx ? patchedInfo : e.data();
+      let data = i === primaryIdx ? patchedInfo : e.data();
+      // 只修改当前双笔中由解析器确认的另一条 info。关闭时含负向压感在内三轴全清；
+      // 自动模式只动显式改过的轴，不能把 92 写成 100、把 -41 当成 0。
+      const sub = brush.dualOn && brush.dualSubBrush;
+      if (sub && sub._gopaintSubUuid && sub.gopaintProps && infoIdxList.length === 2 &&
+          i !== primaryIdx && e.name.toLowerCase() === ('brush_' + sub._gopaintSubUuid + '.info').toLowerCase()) {
+        const plan = {};
+        function update(key, active, force) {
+          if (force !== undefined) plan[key] = force ? 100 : 0;
+          else if (active !== undefined && active !== (sub.gopaintProps[key] > 0)) plan[key] = active ? 100 : 0;
+        }
+        const off = extra.pressure === false ? false : undefined;
+        update('pencilPressureSize', sub.pressureSize, extra.pressure);
+        update('pencilPressureAlpha', sub.pressureOpacity, off);
+        update('pencilPressureFlow', sub.dynamicsControlFlow === 2, off);
+        if (Object.keys(plan).length) {
+          data = patchInfoInPlace(data, null, null, null, null, {propPlan:plan}) || data;
+        }
+      }
       const old = brush && brush.gopaintPropBase && brush.gopaintPropBase.opacity;
       // 仅调整主笔透明底预览。保留原笔迹、颜色、副笔及其他原生资源。
       const previewFile = /^snapshot_(light_)?(.+)\.png$/i.exec(e.name);
@@ -692,8 +712,20 @@
     const c2 = hasColorDyn ? pctOf(brush.colorJitterFgBg, 0) : 0;
     // 源没有该控制时须显式关闭，不能继承模板的尺寸 55、流量 100。
     // 原生未改的轴由 buildPropPlan 保留 C018 原值，而不是回写 0/100。
+    const nativeBase = nativePropSource(brush) ? brush.gopaintPropBase : null;
+    const pressureAliasEdited = !!(nativeBase &&
+      samePropValue(nativeBase.pressureSize, brush.pressureSize) &&
+      !samePropValue(nativeBase.pressure, brush.pressure));
     const pressureSize = USER.pressure === undefined
-      ? (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) : USER.pressure;
+      ? (pressureAliasEdited ? brush.pressure : (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize))
+      : USER.pressure;
+    // 标记只辨识本转换器生成的来源，不存强度；以 Procreate 当前滑块为准。
+    const returned = brush.source === 'procreate' && brush._params && brush._params.brushConvGoPressure === '1';
+    function strength(active, key) {
+      if (!active) return 0;
+      const n = returned && brush._params[key];
+      return n > 0 && n <= 1 ? Math.max(1, Math.round(100 * n)) : 100;
+    }
     const explicitProps = {
       strokeSpacing: spacing,
       propertiesMaxSize: EXTRA.maxSizePct,
@@ -725,8 +757,8 @@
       colorDynamicsStrokeSecondaryColor: colorKnown ? (colorPerTipOn ? 0 : c2) : undefined,
       strokeJitter: Math.max(0, Math.min(200, Math.round(EXTRA.jitterPct || 0))),
       strokeFallOff: Math.max(0, Math.min(100, Math.round(EXTRA.falloffPct || 0))),
-      pencilPressureSize: pressureSize ? 100 : 0,
-      pencilPressureAlpha: USER.pressure !== false && brush.pressureOpacity ? 100 : 0,
+      pencilPressureSize: strength(pressureSize, 'dynamicsPressureSize'),
+      pencilPressureAlpha: strength(USER.pressure !== false && brush.pressureOpacity, 'dynamicsPressureOpacity'),
       pencilPressureFlow: USER.pressure !== false && brush.dynamicsControlFlow === 2 ? 100 : 0,
       taperPressureHead: taperAny ? (taperOn ? pctOf(taperHead, 1) : 0) : undefined,
       taperPressureTail: taperAny ? (taperOn ? pctOf(taperTail, 1) : 0) : undefined,
@@ -798,7 +830,12 @@
     }
     EXTRA.hasTexture = !!brush.hasTexture;
     if (EXTRA.textureDepth === undefined) EXTRA.textureDepth = brush.textureDepth;
-    if (EXTRA.minSizeRatio === undefined) EXTRA.minSizeRatio = brush.minSizeRatio;
+    if (EXTRA.minSizeRatio === undefined) {
+      // 通用下限已经包含 Procreate 笔压权重；带回 C018 时不能再把它算进滑块下限。
+      EXTRA.minSizeRatio = brush.source === 'procreate' && Number.isFinite(brush._goPaintSizeFloor) &&
+        brush._rawNormalized && brush.minSizeRatio === brush._rawNormalized.minSizeRatio
+        ? brush._goPaintSizeFloor : brush.minSizeRatio;
+    }
     if (EXTRA.minOpacityRatio === undefined) EXTRA.minOpacityRatio = brush.minOpacityRatio;
     if (EXTRA.flowPct === undefined) EXTRA.flowPct = brush.flowPct;
     if (EXTRA.pressureCurves === undefined) EXTRA.pressureCurves = brush.gopaintPressureCurves;

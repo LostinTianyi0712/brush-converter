@@ -125,10 +125,11 @@
 
   let _nodeCrypto = undefined;
   let _md5K = null;
-  const _md5S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+  // 每轮四步后寄存器顺序复原。位移量用常量，避开每一步的分支和查表。
+  function md5Step(a, b, f, word, k, shift) {
+    const sum = (a + f + word + k) | 0;
+    return (b + ((sum << shift) | (sum >>> (32 - shift)))) | 0;
+  }
   u.md5 = function (bytes) {
     if (isNode()) {
       if (_nodeCrypto === undefined) {
@@ -153,23 +154,36 @@
     padding.setUint32(tail.length - 8, totalBits >>> 0, true);
     padding.setUint32(tail.length - 4, Math.floor(totalBits / 0x100000000), true);
     let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-    const S = _md5S, K = _md5K;
+    const K = _md5K;
     const M = new Uint32Array(16);
     for (let pos = 0; pos < full + tail.length; pos += 64) {
       const dv = pos < full ? source : padding;
       const off = pos < full ? pos : pos - full;
       for (let i = 0; i < 16; i++) M[i] = dv.getUint32(off + i * 4, true);
       let A = a0, B = b0, C = c0, D = d0;
-      for (let i = 0; i < 64; i++) {
-        let F, g;
-        if (i < 16) { F = (B & C) | (~B & D); g = i; }
-        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) & 15; }
-        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) & 15; }
-        else { F = C ^ (B | ~D); g = (7 * i) & 15; }
-        F = (F + A + K[i] + M[g]) | 0;
-        A = D; D = C; C = B;
-        const s = S[i];
-        B = (B + ((F << s) | (F >>> (32 - s)))) | 0;
+      for (let i = 0; i < 16; i += 4) {
+        A = md5Step(A, B, (B & C) | (~B & D), M[i], K[i], 7);
+        D = md5Step(D, A, (A & B) | (~A & C), M[i + 1], K[i + 1], 12);
+        C = md5Step(C, D, (D & A) | (~D & B), M[i + 2], K[i + 2], 17);
+        B = md5Step(B, C, (C & D) | (~C & A), M[i + 3], K[i + 3], 22);
+      }
+      for (let i = 16; i < 32; i += 4) {
+        A = md5Step(A, B, (D & B) | (~D & C), M[(5 * i + 1) & 15], K[i], 5);
+        D = md5Step(D, A, (C & A) | (~C & B), M[(5 * i + 6) & 15], K[i + 1], 9);
+        C = md5Step(C, D, (B & D) | (~B & A), M[(5 * i + 11) & 15], K[i + 2], 14);
+        B = md5Step(B, C, (A & C) | (~A & D), M[(5 * i + 0) & 15], K[i + 3], 20);
+      }
+      for (let i = 32; i < 48; i += 4) {
+        A = md5Step(A, B, B ^ C ^ D, M[(3 * i + 5) & 15], K[i], 4);
+        D = md5Step(D, A, A ^ B ^ C, M[(3 * i + 8) & 15], K[i + 1], 11);
+        C = md5Step(C, D, D ^ A ^ B, M[(3 * i + 11) & 15], K[i + 2], 16);
+        B = md5Step(B, C, C ^ D ^ A, M[(3 * i + 14) & 15], K[i + 3], 23);
+      }
+      for (let i = 48; i < 64; i += 4) {
+        A = md5Step(A, B, C ^ (B | ~D), M[(7 * i + 0) & 15], K[i], 6);
+        D = md5Step(D, A, B ^ (A | ~C), M[(7 * i + 7) & 15], K[i + 1], 10);
+        C = md5Step(C, D, A ^ (D | ~B), M[(7 * i + 14) & 15], K[i + 2], 15);
+        B = md5Step(B, C, D ^ (C | ~A), M[(7 * i + 5) & 15], K[i + 3], 21);
       }
       a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
     }

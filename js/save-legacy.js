@@ -54,6 +54,43 @@
     return String(name || 'file').split(/[\\/]/).pop() || 'file';
   }
 
+  // 只给手机网页散件的同名冲突分配下载名；保留原路径供 ZIP 写入。
+  function mobileDownloadNames(files) {
+    var util = window.BC && window.BC.util;
+    if (files.length < 2 || window.BrushNative || window.BrushDesktop || !isMobileWeb() ||
+        !util || !util.createOutputFileNamer || !files.some(function (f) { return /[\\/]/.test(f.name); })) return null;
+    var reserved = new Set(), duplicates = new Set();
+    var names = files.map(function (file) {
+      var leaf = downloadName(file.name), key = leaf.normalize('NFC').toLowerCase();
+      if (reserved.has(key)) duplicates.add(key);
+      reserved.add(key);
+      return leaf;
+    });
+    if (!duplicates.size) return null;
+    var next = util.createOutputFileNamer(reserved), seen = new Set();
+    var suffixRoom = 3 + String(files.length * 2 + 1).length;
+    return names.map(function (name) {
+      var key = name.normalize('NFC').toLowerCase();
+      if (!duplicates.has(key)) return name;
+      var first = !seen.has(key);
+      seen.add(key);
+      if (first && util.utf8Encode(name).length <= 255) return name;
+      var dot = name.lastIndexOf('.');
+      var base = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
+      // 复用现有编号规则，另给中文名的 UTF-8 字节上限预留扩展名和编号。
+      var match = /_(?:纹理|参数|优动漫(?:SUT|MTD)?导入说明)$/.exec(base);
+      var label = match ? match[0] : '';
+      if (label) base = base.slice(0, -label.length);
+      var room = 255 - suffixRoom - util.utf8Encode(label + ext).length;
+      while (base.length > 1 && util.utf8Encode(base).length > room) base = util.cutUtf16(base, base.length - 1);
+      base = base.replace(/[. ]+$/, '') + label;
+      // 首个合法原名已直接保留；编号器首次返回裸名时再取一次，避免占用它。
+      var result = next(base, ext);
+      if (result === base + ext && (!first || reserved.has(result.normalize('NFC').toLowerCase()))) result = next(base, ext);
+      return result;
+    });
+  }
+
   function clickAnchor(url, name) {
     var a = document.createElement('a');
     a.href = url;
@@ -89,11 +126,14 @@
   var downloadLinks = new WeakMap();
   var downloadUrls = [];
   function prepareDownload(file) {
+    return prepareNamedDownload(file);
+  }
+  function prepareNamedDownload(file, requestedName) {
     if (!file || !file.data || !file.data.length) return null;
     var info = downloadLinks.get(file);
-    if (!info) {
+    if (!info || (requestedName && info.name !== requestedName)) {
       var mime = mimeFor(file.name);
-      var name = downloadName(file.name);
+      var name = requestedName || downloadName(file.name);
       var blob = typeof File === 'function' ? new File([file.data], name, { type: mime }) : new Blob([file.data], { type: mime });
       info = { url: URL.createObjectURL(blob), name: name, mime: mime, blob: blob };
       downloadLinks.set(file, info);
@@ -167,7 +207,8 @@
        自动触发的那次经常被拦（夸克等）。 */
     downloadOne: function (file) {
       if (!file || !file.data || !file.data.length) return false;
-      downloadFile(file.name, file.data, mimeFor(file.name));
+      var link = downloadLinks.get(file);
+      downloadFile(link ? link.name : file.name, file.data, mimeFor(file.name));
       return true;
     },
     openOne: function (file) {
@@ -305,11 +346,13 @@
       }
 
       // 4) fallback: browser downloads
+      var mobileNames = mobileDownloadNames(files);
       for (i = 0; i < files.length; i++) {
-        progress(i / files.length, '正在下载 ' + (i + 1) + '/' + files.length + '：' + files[i].name);
-        var link = prepareDownload(files[i]);
+        var requestedName = mobileNames ? mobileNames[i] : downloadName(files[i].name);
+        progress(i / files.length, '正在下载 ' + (i + 1) + '/' + files.length + '：' + requestedName);
+        var link = prepareNamedDownload(files[i], requestedName);
         if (link) clickAnchor(link.url, link.name);
-        else downloadFile(files[i].name, files[i].data, mimeFor(files[i].name));
+        else downloadFile(requestedName, files[i].data, mimeFor(files[i].name));
         await sleep(180);
       }
       var hostile = downloadHostileName();
@@ -318,8 +361,8 @@
       }
       if (isWebKitIOS()) {
         return '已发起 ' + files.length + ' 个下载；苹果请到「文件」App →「下载」查看' +
-          (files.length > 1 ? '（如浏览器只放行一个，请在下方结果列表逐个下载）' : '') +
-          '；若没有反应，请点右上「分享保存」存到「文件」';
+          (files.length > 1 ? '（如浏览器只放行一个，请在下方结果列表逐个下载）' :
+            '；若没有反应，请用下方结果列表里的下载链接重试');
       }
       return '已发起 ' + files.length + ' 个下载；手机浏览器若没反应，请点下方「结果文件」里的下载链接重试';
     }

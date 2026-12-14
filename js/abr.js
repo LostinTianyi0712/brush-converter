@@ -263,6 +263,7 @@
     return brushes;
   }
 
+  const MAX_GROUP_DEPTH = 64;
   function readBlocks(bytes, start) {
     const blocks = [];
     let p = start;
@@ -279,6 +280,12 @@
       // 8BIM 块按偶数长度对齐（真实 PS 文件里奇数长度块后有 1 字节 pad）；
       // 不对齐会导致奇数长度 desc 之后的块（如 phry 分组）被静默丢弃
       p += 12 + len + (len & 1);
+      // Some Adobe 6.2/10.2 libraries align phry after desc to four
+      // bytes. Accept exactly two extra zeroes, never search the payload.
+      if (type === 'desc' && (p & 3) === 2 && p + 14 <= bytes.length &&
+          (!(len & 1) || bytes[p - 1] === 0) && bytes[p] === 0 && bytes[p + 1] === 0 &&
+          util.ascii(bytes, p + 2, 8) === '8BIMphry' && util.u32(bytes, p + 10) <= bytes.length - p - 14)
+        p += 2;
     }
     return blocks;
   }
@@ -314,6 +321,7 @@
     const patternSize = blocks.reduce((sum, block) => sum + (block.type === 'patt' ? block.data.length : 0), 0);
     let patternDone = 0;
     const presets = [];
+    let completePresets = false;
     for (const blk of blocks) {
       if (blk.type === 'samp') {
         if (preOpts && preOpts.sampEntries && !sampEntries.length) {
@@ -340,30 +348,57 @@
             for (const el of brsh.items) {
               if (el && el.type === 'descriptor') presets.push(el);
             }
+            completePresets = brsh.items.length === presets.length && parsed.fmtVersion === 16;
           }
         } catch (e) {
           warnings.push('描述信息解析失败: ' + e.message);
         }
       }
     }
-    // phry(hierarchy)：Grup{Nm} / preset{} / groupEnd{} 扁平 token 流，preset 按位置对应 desc 预设
-    const presetGroups = [];
-    for (const blk of blocks) {
-      if (blk.type !== 'phry') continue;
+    // In Photoshop phry, only preset tokens consume a desc entry. A
+    // groupEnd returns to the parent; it does not always mean root.
+    let presetGroups = [], groupRuns;
+    const hierarchy = blocks.filter(blk => blk.type === 'phry');
+    if (hierarchy.length) {
       try {
-        const pr = desc.parseDescBlock(blk.data);
+        if (hierarchy.length !== 1) throw new Error('存在多个分组表');
+        const pr = desc.parseDescBlock(hierarchy[0].data);
         const h = desc.getItem(pr.root, 'hierarchy');
-        if (h && h.type === 'list') {
-          let cur = null, idx = 0;
-          for (const el of h.items) {
-            if (!el || el.type !== 'descriptor') continue;
-            const cls = el.classId;
-            if (cls === 'Grup') cur = desc.getItem(el, 'Nm  ') || '';
-            else if (cls === 'preset') presetGroups[idx++] = cur || undefined;
-            else if (cls === 'groupEnd') cur = null;
+        if (!h || h.type !== 'list') throw new Error('缺少分组列表');
+        const stack = [], paths = [], runs = [];
+        // Only replay the observed v6.2/v9.2/v10.2 schema. Keep plain names and
+        // counts, never an opaque ActionDescriptor or a mutable brush path.
+        let replay = completePresets && blocks.filter(b => b.type === 'desc').length === 1 &&
+          (version === 6 || version === 9 || version === 10) && subversion === 2 && pr.fmtVersion === 16 &&
+          pr.root.items.length === 1 && h.items.length && h.items[h.items.length - 1]._span &&
+          h.items[h.items.length - 1]._span[1] === hierarchy[0].data.length;
+        for (const entry of h.items) {
+          const cls = entry && entry.type === 'descriptor' && entry.classId;
+          if (cls === 'Grup') {
+            const name = desc.getItem(entry, 'Nm  ');
+            if (typeof name !== 'string' || !name || stack.length >= MAX_GROUP_DEPTH)
+              throw new Error('分组名缺失或层级过深');
+            stack.push(name);
+          } else if (cls === 'preset') {
+            if (paths.length >= presets.length) throw new Error('分组中的笔刷数量不符');
+            paths.push(stack.slice());
+          } else if (cls === 'groupEnd') {
+            if (!stack.length) throw new Error('多余的分组结束标记');
+            stack.pop();
+          } else throw new Error('无法识别的分组标记');
+          if (replay) {
+            replay = cls === 'Grup' ? entry.items.length === 1 && entry.items[0].tag === 'TEXT' : !entry.items.length;
+            // Zero-count transitions keep empty folders and split adjacent
+            // siblings with the same label, even with no preset in between.
+            if (replay) runs.push({ groupPath: stack.slice(), count: cls === 'preset' ? 1 : 0 });
           }
         }
-      } catch (e) { warnings.push('分组信息解析失败: ' + e.message); }
+        // Some older writers emitted an empty hierarchy for ungrouped ABR.
+        if (stack.length || (h.items.length && paths.length !== presets.length))
+          throw new Error('分组未闭合或笔刷数量不符');
+        presetGroups = paths;
+        if (replay && paths.length) groupRuns = runs;
+      } catch (e) { warnings.push('分组信息解析失败，已按未分组导入: ' + e.message); }
     }
     const tipByUuid = new Map();
     for (const en of sampEntries) {
@@ -375,7 +410,25 @@
 
     const brushes = [];
     const usedTips = new Set();
-    let computedCount = 0;
+    let computedCount = 0, computedDualCount = 0;
+    // PS 计算副笔没有 samp 引用。只近似径向硬度；角度和圆度由目标参数表达，
+    // 不能再烘进遮罩。单包按整数硬度缓存，避免同类预设重复分配大位图。
+    const computedDualTips = new Map();
+    function computedDualTip(hardness) {
+      const key = Math.round(hardness * 100);
+      if (computedDualTips.has(key)) return computedDualTips.get(key);
+      const n = 256, c = (n - 1) / 2, hard = key / 100;
+      const data = new Uint8Array(n * n);
+      for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+        const r = Math.hypot(x - c, y - c) / c;
+        if (r >= 1) continue;
+        const t = r <= hard ? 1 : (1 - r) / (1 - hard);
+        data[y * n + x] = Math.round(255 * t * t * (3 - 2 * t));
+      }
+      const tip = { w:n, h:n, bpp:1, data };
+      computedDualTips.set(key, tip);
+      return tip;
+    }
     function toBrush(preset, tip) {
       const inner = desc.getItem(preset, 'Brsh');
       let diameter = desc.unitValue(desc.getItem(inner, 'Dmtr'));
@@ -398,6 +451,11 @@
       const scatterVr = desc.getItem(preset, 'scatterDynamics');
       const countVr = desc.getItem(preset, 'countDynamics');
       const flowVr = desc.getItem(preset, 'prVr');
+      // opVr、prVr 的 Mnm 各自独立。保留未启用的原生下限并不等于打开控制。
+      function variationFloor(v) {
+        const n = desc.unitValue(desc.getItem(v, 'Mnm '));
+        return Number.isFinite(n) && n >= 0 && n <= 100 ? n / 100 : undefined;
+      }
       const dual = desc.getItem(preset, 'dualBrush');
       const jit = function (vr) { try { return vr ? (desc.unitValue(desc.getItem(vr, 'jitter')) || 0) : 0; } catch (e) { return 0; } };
       const dualInfo = (function (d) {
@@ -541,6 +599,11 @@
         dynamicsControlScatter: useScatter ? readControl(scatterVr, 'Scatter') : null,
         dynamicsControlCount: useScatter ? readControl(countVr, 'Count') : null,
         dynamicsControlFlow: usePaintDynamics ? readControl(flowVr, 'Flow') : null,
+        // 专用字段：不能把 Photoshop 流量下限误作画世界 f51。
+        abrMinFlowRatio: variationFloor(flowVr),
+        _abrOpacityFloor: variationFloor(opVr),
+        _abrSizeFloor: Number.isFinite(minDiam) && minDiam >= 0 && minDiam <= 100 ? minDiam / 100 : undefined,
+        _abrPaintOff: usePaintDynamics === false,
         dynamicsFadeSteps: (function () {
           const steps = {};
           const vars = {size:szVr,opacity:opVr,angle:angleVr,roundness:roundVr,
@@ -594,8 +657,8 @@
         scatterBothAxes: bothAxes === true,
         scatterPct: jitterOf(scatterVr),
         countJitterPct: jitterOf(countVr),
-        flowJitterPct: jitterOf(flowVr),
-        opacityJitterPct: jitterOf(opVr),
+        flowJitterPct: usePaintDynamics === false ? 0 : jitterOf(flowVr),
+        opacityJitterPct: usePaintDynamics === false ? 0 : jitterOf(opVr),
         angleJitterDeg: jitterOf(angleVr),
         sizeJitterPct: jitterOf(szVr),
         tiltJitterPct: jitterOf(tiltVr),
@@ -692,7 +755,11 @@
             '：' + (uuid ? '采样UUID未匹配' : ('不支持的笔尖类型 ' + cls)) +
             '，跨格式仅按圆形/椭圆参数近似，未套用其它笔刷图像');
         }
-        if (presetGroups[pi]) brush.group = presetGroups[pi];
+        const path = presetGroups[pi];
+        if (path && path.length) {
+          brush.groupPath = path;
+          brush.group = path[path.length - 1];
+        }
         // 双笔刷：解析第二支笔尖（按 uuid 找对应采样），供不支持双笔刷的目标格式做近似烘焙
         if (brush.dualBrush && brush.dualBrush.enabled) {
           brush.dualOn = true;
@@ -700,6 +767,18 @@
           const du = String(brush.dualBrush.uuid || '').toLowerCase();
           const de = du ? tipByUuid.get(du) : null;
           if (de && de.tip) { brush.dualTip = de.tip; usedTips.add(du); }
+          else if (!du) {
+            const secondary = desc.getItem(desc.getItem(preset, 'dualBrush'), 'Brsh');
+            const hardness = desc.unitValue(desc.getItem(secondary, 'Hrdn'));
+            if (secondary && secondary.classId === 'computedBrush' &&
+                desc.getItem(secondary, 'sampledData') === undefined &&
+                Number.isFinite(hardness) && hardness >= 0 && hardness <= 100 &&
+                Number.isFinite(brush.dualBrush.diameter) && brush.dualBrush.diameter > 0) {
+              brush.dualBrush.hardness = hardness / 100;
+              brush.dualTip = computedDualTip(brush.dualBrush.hardness);
+              computedDualCount++;
+            }
+          }
           if (brush.dualBrush.diameter && brush.sizePx) {
             brush.dualSizeRatio = Math.max(0.05, Math.min(4, brush.dualBrush.diameter / brush.sizePx));
           }
@@ -780,8 +859,11 @@
     for (const en of sampEntries) if (en.tip && (!en.uuid || !usedTips.has(en.uuid))) skippedTips++;
     if (skippedTips > 0 && brushes.length) warnings.push(skippedTips + ' 个未使用的笔尖已忽略');
     if (computedCount > 0) warnings.push(computedCount + ' 个参数化(computed)笔刷没有采样笔尖，已按参数生成程序化笔尖');
+    if (computedDualCount) warnings.push(computedDualCount + ' 个 Photoshop 计算副笔已按硬度生成近似圆形遮罩，实际混合效果可能不同');
     if (!brushes.length) throw new Error('ABR 中未找到可用的笔刷');
-    return { version, brushes, warnings };
+    const result = { version, brushes, warnings };
+    if (groupRuns && brushes.length === presets.length) result._abrGroupRuns = groupRuns;
+    return result;
   }
 
   /* ---------------- legacy ABR v2 writer ----------------
@@ -947,6 +1029,29 @@
     // 0 < n < 1 时默认（PS 口径）钳到 1%，允许亚 1% 间距的目标（如 CSP/优动漫）保留至 0.01%。
     if (!isFinite(n) || n <= 0) return 1;
     return Math.max(allowSubOne ? 0.01 : 1, Math.min(1000, n));
+  }
+
+  // 原生计算副笔只有参数，没有采样 UUID。就地补它的几何，保留小数直径、
+  // 原始分布/散布控制和未知键；不能走缺少采样的禁用模板。
+  function patchComputedDual(it, allowSubOne) {
+    const raw = it.rawDualObjc, info = it.dualInfo;
+    const sub = desc.getItem(desc.readDescriptor(raw), 'Brsh');
+    if (!sub || sub.classId !== 'computedBrush' || desc.getItem(sub, 'sampledData') !== undefined) return null;
+    const changes = [];
+    function unit(key, type, value) {
+      if (!Number.isFinite(value) || value === desc.unitValue(desc.getItem(sub, key))) return;
+      changes.push({path:['Brsh', key], tag:'UntF', data:_descUntF(type, value)});
+    }
+    if (info.diameter > 0) unit('Dmtr', '#Pxl', Math.min(5000, info.diameter));
+    if (Number.isFinite(info.spacing) && info.spacing !== desc.unitValue(desc.getItem(sub, 'Spcn'))) {
+      unit('Spcn', '#Prc', clampAbrSpacing(info.spacing, allowSubOne));
+    }
+    unit('Angl', '#Ang', info.angle);
+    unit('Rndn', '#Prc', info.roundness);
+    if (it.rawPatchPaths && it.rawPatchPaths.includes('dualBrush.BlnM')) {
+      changes.push({path:['BlnM'], tag:'enum', data:_descEnum('BlnM', ir.DUAL_BLEND.toAbrEnum(it.dualBlend))});
+    }
+    return changes.length ? desc.patchDescriptor(raw, changes) : raw;
   }
 
   function buildDualObjc(o) {
@@ -1255,6 +1360,39 @@
     return util.concat([_ascii4('8BIM'), _ascii4(type), _u32be(data.length), data, new Uint8Array(pad)]);
   }
 
+  // A single intact, unchanged Photoshop set can receive one outer path
+  // without re-encoding its sampled tips, patterns or brush descriptors.
+  // No scanning: require a known layout and one final, strictly parsed list.
+  function wrapGroupPrefix(pack, prefix) {
+    const bytes = pack.bytes, runs = pack.groupRuns;
+    if (!runs || !prefix.length || ![6,9,10].includes(util.u16(bytes,0)) || util.u16(bytes,2) !== 2 ||
+        pack.groupCrc !== util.crc32(bytes)) return null;
+    const blocks = readBlocks(bytes, 4);
+    if (!/^samp,(patt,)?desc,phry$/.test(blocks.map(b => b.type).join(','))) return null;
+    let end = 4;
+    for (const block of blocks) {
+      const at = block.data.byteOffset - bytes.byteOffset;
+      if (util.u32(bytes, at - 4) !== block.data.length) return null;
+      for (let p = end; p < at - 12; p++) if (bytes[p] !== 0) return null;
+      end = at + block.data.length;
+    }
+    if (end !== bytes.length && !((end & 1) && end + 1 === bytes.length && bytes[end] === 0)) return null;
+    if (runs.some(r => r.groupPath.length + prefix.length > MAX_GROUP_DEPTH))
+      throw new Error('ABR 分组名缺失或层级过深');
+    const data = blocks[blocks.length - 1].data;
+    const header = util.concat([_u32be(16), _descUnicode(''), _descId('null'), _u32be(1),
+      _descItem('hierarchy', 'VlLs', _u32be(runs.length))]);
+    if (!header.every((b,i) => b === data[i])) return null;
+    const starts = prefix.map(s => util.concat([_ascii4('Objc'),
+      _descObjc('', 'Grup', [_descItem('Nm  ', 'TEXT', _descText(s))])]));
+    const close = util.concat([_ascii4('Objc'), _descObjc('', 'groupEnd', [])]);
+    const extra = starts.reduce((n,t) => n + t.length + close.length, 0);
+    const start = data.byteOffset - bytes.byteOffset;
+    return util.concat([bytes.subarray(0, start - 4), _u32be(data.length + extra),
+      header.subarray(0, header.length - 4), _u32be(runs.length + prefix.length * 2),
+      ...starts, bytes.subarray(start + header.length, end), ...prefix.map(() => close), bytes.subarray(end)]);
+  }
+
   /* #23：写出端防串型——控制源只接受数字。旧读端/手工构造可能给出 enum 字符串
      （如 'Idir'），字符串当 long 写会产出垃圾 bVTy；这里归一为数字。 */
   function ctlNum(v) {
@@ -1267,9 +1405,17 @@
     return typeof v === 'string' && BLNM_MODES.indexOf(v) >= 0 ? v : dflt;
   }
 
-  function patchesFromFresh(raw,fresh,paths) {
+  function patchesFromFresh(raw,fresh,paths,textureBlend) {
     const original=desc.readDescriptor(raw),target=desc.readDescriptor(fresh),patches=[],seen=new Set();
     for(const name of paths||[]){
+      // 不用重建模板的默认值替换未知、关闭或有歧义的原生纹理模式。
+      if (name === 'textureBlendMode') {
+        const modes = original.items.filter(x => x.key === name);
+        const toggles = original.items.filter(x => x.key === 'useTexture');
+        const old = modes.length === 1 && modes[0].value;
+        if (toggles.length !== 1 || toggles[0].value !== true || !old || old.type !== 'enum' ||
+            old.typeId !== 'BlnM' || !blnmMode(old.value) || !blnmMode(textureBlend)) continue;
+      }
       const steps=name.split('.');let a=original,b=target;
       for(let i=0;i<steps.length;i++){
         const old=a&&a.items&&a.items.find(x=>x.key===steps[i]),next=b&&b.items&&b.items.find(x=>x.key===steps[i]);
@@ -1503,8 +1649,10 @@
       {
         presetItems.push(_descItem('opVr', 'Objc', brv(opacityControl, it.opacityJitterPct, (it.minOpacityRatio === undefined ? 0.25 : it.minOpacityRatio) * 100, 'opacity')));
       }
-      if (flowControl || it.flowJitterPct || it.rawPreset)
-        presetItems.push(_descItem('prVr', 'Objc', brv(flowControl, it.flowJitterPct, 0, 'flow')));
+      if (flowControl || it.flowJitterPct || it.rawPreset || it.abrMinFlowRatio !== undefined) {
+        const floor = Number.isFinite(it.abrMinFlowRatio) ? Math.max(0, Math.min(1, it.abrMinFlowRatio)) : 0;
+        presetItems.push(_descItem('prVr', 'Objc', brv(flowControl, it.flowJitterPct, floor * 100, 'flow')));
+      }
       const minDepthPct = Math.round(Math.max(0, Math.min(100, (it.grainDepthMinimum === undefined ? 0 : it.grainDepthMinimum) * 100)));
       const depthJitterPct = Math.round(Math.max(0, Math.min(100, (it.grainDepthJitter || 0) * 100)));
       const depthControl = ctlNum(it.dynamicsControlTextureDepth);
@@ -1565,6 +1713,9 @@
           blend: it.dualBlend,
           allowSubOneSpacing: !!(optsFromArgs && optsFromArgs.allowSubOneSpacing)
         }));
+      }
+      if (!dualObjc && it.rawPreset && it.rawDualObjc && it.dualOn && it.dualInfo && Number.isFinite(it.dualInfo.hardness)) {
+        dualObjc = patchComputedDual(it, !!(optsFromArgs && optsFromArgs.allowSubOneSpacing));
       }
       presetItems.push(
         _descItem('dualBrush', 'Objc', dualObjc ||
@@ -1678,7 +1829,7 @@
       }
       const preset = _descObjc('', 'brushPreset', presetItems);
       if(it.rawPreset){
-        const patches=patchesFromFresh(it.rawPreset,preset,it.rawPatchPaths);
+        const patches=patchesFromFresh(it.rawPreset,preset,it.rawPatchPaths,it.textureBlendMode);
         if(it.mainTipChanged && desc.getItem(desc.readDescriptor(it.rawPreset),'sampledData')!==undefined)
           patches.push({path:['sampledData'],tag:'TEXT',data:_descText(p.uuid)});
         presetObjs.push(util.concat([_ascii4('Objc'),desc.patchDescriptor(it.rawPreset,patches)]));
@@ -1722,20 +1873,34 @@
       }
       const pattBlock = (pattData && pattData.length) ? _block8('patt', pattData) : new Uint8Array(0);
 
-      // phry(hierarchy)：分组 = Grup{Nm} + 若干 preset{} + groupEnd{} 扁平 token 流
+      // Keep descriptor order. Close just the changed suffix before
+      // starting a sibling, returning to an ancestor or reaching the root.
       const groups = (optsFromArgs && optsFromArgs.groups) || [];
       let hierItems = null;
       if (groups.length) {
         const toks = [];
-        for (const g of groups) {
-          const cnt = Math.max(0, g.count | 0);
-          if (g.name) {
-            toks.push(_descObjc('', 'Grup', [_descItem('Nm  ', 'TEXT', _descText(g.name))]));
-          }
-          for (let i = 0; i < cnt; i++) toks.push(_descObjc('', 'preset', []));
-          if (g.name) toks.push(_descObjc('', 'groupEnd', []));
+        let open = [], total = 0;
+        function moveTo(path) {
+          let common = 0;
+          while (common < open.length && common < path.length && open[common] === path[common]) common++;
+          for (let i = open.length; i > common; i--) toks.push(_descObjc('', 'groupEnd', []));
+          for (let i = common; i < path.length; i++)
+            toks.push(_descObjc('', 'Grup', [_descItem('Nm  ', 'TEXT', _descText(path[i]))]));
+          open = path;
         }
-        if (toks.length) {
+        for (const g of groups) {
+          const path = Array.isArray(g.groupPath) ? g.groupPath : (g.name ? [String(g.name)] : []);
+          if (path.length > MAX_GROUP_DEPTH || path.some(n => typeof n !== 'string' || !n))
+            throw new Error('ABR 分组名缺失或层级过深');
+          if (!Number.isInteger(g.count) || g.count < 0 || total + g.count > presetObjs.length)
+            throw new Error('ABR 分组与笔刷数量不符');
+          moveTo(path);
+          for (let i = 0; i < g.count; i++) toks.push(_descObjc('', 'preset', []));
+          total += g.count;
+        }
+        moveTo([]);
+        if (total !== presetObjs.length) throw new Error('ABR 分组与笔刷数量不符');
+        if (toks.length > total) {
           hierItems = util.concat([_u32be(toks.length)].concat(toks.map(function (t) {
             return util.concat([_ascii4('Objc'), t]);
           })));
@@ -1809,7 +1974,7 @@
     return new Uint8Array(rec);
   }
 
-  const api = { isAbr, parse, parseAsync, parseSampBlock, rleEncode, writeAbr, writeAbrV6, writeAbrV6Async, buildPatternFile, splitPatternBlock, maskFromRGBA };
+  const api = { isAbr, parse, parseAsync, wrapGroupPrefix, parseSampBlock, rleEncode, writeAbr, writeAbrV6, writeAbrV6Async, buildPatternFile, splitPatternBlock, maskFromRGBA };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { abr: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
