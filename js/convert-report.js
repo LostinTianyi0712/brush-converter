@@ -88,6 +88,19 @@
     return [['Photoshop 纹理明暗', '转画世界时，若烘焙为笔尖，Photoshop 纹理的亮度和对比度不会带入；独立纹理层的效果需实绘核对。']];
   }
 
+  function abrProcreateBrightnessRisks(brush, target, opts) {
+    if ((target !== 'brush' && target !== 'brushset' && target !== 'all') ||
+        brush.source !== 'abr' || !brush.hasTexture || !brush._patternPixels?.data?.length ||
+        opts?.noTextureBake === true || opts?.grainBake === false) return [];
+    // ABR stores a signed brightness number (e.g. -150), while the Procreate
+    // archive field is bounded to [-1, 1]. This describes a field limit, not rendered brightness.
+    const brightness = brush.textureBrightness;
+    if (!Number.isFinite(brightness) || Math.abs(brightness) <= 100) return [];
+    const percent = n => (n > 0 ? '+' : '') + n + '%';
+    return [['Photoshop 纹理亮度', 'Photoshop 纹理亮度 → Procreate：' + percent(brightness) +
+      ' 超过目标参数范围，按 ' + percent(Math.sign(brightness) * 100) + ' 写入；不代表笔触明暗等效。']];
+  }
+
   function abrPressureRoundnessRisks(brush, target, opts) {
     if ((target !== 'brush' && target !== 'brushset' && target !== 'all') ||
         brush.source !== 'abr' || brush.dynamicsControlRoundness !== 2 || brush.minRoundnessRatio === 1) return [];
@@ -144,7 +157,7 @@
 
   function sourceRisks(brush, target, opts, kept) {
     return [...goPaintStrokeRisks(brush, target), ...gihRisks(brush, target, opts, kept), ...abrToneRisks(brush, target, opts),
-      ...abrPressureRoundnessRisks(brush, target, opts), ...kritaTextureOffsetRisks(brush, target, opts),
+      ...abrProcreateBrightnessRisks(brush, target, opts), ...abrPressureRoundnessRisks(brush, target, opts), ...kritaTextureOffsetRisks(brush, target, opts),
       ...kritaBruSubtractRisks(brush, target, opts), ...myPaintSmudgeRisks(brush, target)];
   }
 
@@ -158,6 +171,8 @@
   }
 
   function create(deps) {
+    const goWriter = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined'
+      ? require('./gobrushWrite.js') : root.BC?.gobrushWrite;
     const {
       util, png, hsjModel, zip, abr, tpl, procreate, bru, mypaint, krita, medibang, gobrush, sai2,
       pressureSizeOn, abrTaperFade, bruTaperLength, rawBrushUnchanged, nativeGimpTipFits, rawSutGroup, sutRibbonLoss, withExportSettings, flowCurveInfluence,
@@ -559,6 +574,21 @@
         }
         if (brush.dynamicsControlAngle === 6 && brush._rawPreset && brush.bruRotationMode === undefined) {
           return '近似（沿用旧版方向跟随映射；初始方向与完整跟随仍需原生核验）';
+        }
+      }
+      if (target === 'gobrush' && key === 'angle' && brush.source === 'procreate') {
+        const adjusted = withExportSettings(brush,opts);
+        const rotation = Number(brush._params?.shapeRotation) || 0;
+        const signed = goWriter?.sourcePathRotationPct(adjusted, opts);
+        if (signed !== undefined) {
+          return '参数映射（天生会画有符号路径旋转 ' + (signed > 0 ? '+' : '') + signed + '%；取整，实际笔迹待验证）';
+        }
+        const secondary = brush.dualOn ? brush.dualSubBrush?._params?.shapeRotation : undefined;
+        if (Number.isFinite(secondary) && Math.abs(secondary) > 0.000001 && Math.abs(secondary - 1) > 0.000001) {
+          const primaryAlsoLost = Math.abs(rotation) > 0.000001 && Math.abs(rotation - 1) > 0.000001;
+          return primaryAlsoLost
+            ? '未完整写入（主笔和副笔的部分或反向方向跟随未写入）'
+            : '未完整写入（副笔的部分或反向方向跟随未写入）';
         }
       }
       if (target === 'gobrush' && (key === 'angle' || key === 'roundness') && goPaintEditableForeignTip(brush, opts))

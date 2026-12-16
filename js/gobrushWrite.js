@@ -297,6 +297,27 @@
   }
   // 原生图表的旋转值是有符号微弧度，压缩量与圆度互补。shapeRotation
   // 单独控制方向跟随；固定角编辑绝不能切换它或“固定初始侧旋角度”。
+  // C015 is the editor limit, independent of the C018 current size and B005
+  // toolbar value. A native archive can use 100, 306, 408 etc.; on a matching
+  // untouched tip, do not replace it with the compatibility template's 1600.
+  const SIZE_BOUND_PROPS = ['propertiesMaxSize', 'propertiesMinSize'];
+
+  function originalSizeLimit(brush, tip, flags) {
+    if (!nativePropSource(brush) || !brush._rawGobrush?.length || !brush._rawTipState ||
+        flags.sizeTouched || brush.dualOn || brush.flipX || brush.flipY ||
+        tip.w !== brush.tip?.w || tip.h !== brush.tip?.h ||
+        (flags.prop18 && SIZE_BOUND_PROPS.some(key => Object.prototype.hasOwnProperty.call(flags.prop18, key)))) return undefined;
+    const [high, low] = SIZE_BOUND_PROPS.map(key => brush.gopaintPropMeta?.[key]);
+    if (!high || !low || high.type !== 'VALUE' || low.type !== 'VALUE' ||
+        high.group !== 'propertiesAction' || low.group !== 'propertiesAction' ||
+        high.min !== 0 || low.min !== 0 || high.max !== low.max ||
+        !Number.isInteger(high.max) || high.max < 1 || high.max > 1600) return undefined;
+    const max = brush.gopaintProps.propertiesMaxSize, min = brush.gopaintProps.propertiesMinSize;
+    if (!Number.isInteger(max) || !Number.isInteger(min) || min < 0 || max < min || max > high.max ||
+        brush._rawTipState !== util.brushFingerprint({tip: brush.tip})) return undefined;
+    return high.max;
+  }
+
   function graphAngle(value) {
     if (!Number.isFinite(value)) return undefined;
     const deg = value % 360;
@@ -331,6 +352,31 @@
         values.shapeControl !== 0 || values.shapeAzimuth !== 0 ||
         values.shapeRotation !== (base.bruRotationMode === 1 ? 100 : 0)) return undefined;
     return follow ? 100 : 0;
+  }
+  // Both native editors use a signed path-rotation slider, distinct from a
+  // fixed angle and from stylus or mirror controls. Only map the documented
+  // scalar from a parsed, ordinary Procreate single; don't infer other axes.
+  function sourcePathRotationPct(brush, opts) {
+    if (brush?.source !== 'procreate' || !brush._rawArchive?.length ||
+        util.ascii(brush._rawArchive, 0, 8) !== 'bplist00' ||
+        brush.dualOn || brush.dualBrush || brush.dualSubBrush || brush.dualTip ||
+        brush.flipX || brush.flipY || brush.flipXJitter || brush.flipYJitter ||
+        brush._procreateDualBridge || brush._nativeArchiveBackup || brush._bruExtra ||
+        opts?.grainMode === 'tip' || opts?.prop18?.shapeRotation !== undefined) return undefined;
+    const native = brush._params, before = brush._rawNormalized;
+    if (!native || !before || brush.bruRotationMode !== 0 ||
+        brush.bruRotationMode !== before.bruRotationMode ||
+        brush.dynamicsControlAngle !== before.dynamicsControlAngle ||
+        brush.angle !== 0 || brush.roundness !== 100 || native.shapeAzimuth !== false ||
+        native.shapeOrientation !== 1 || native.shapeAngle !== 0 || native.shapeRoundness !== 1) return undefined;
+    for (const flag of ['shapeRoll','shapeScatterRoll','shapeFlipXJitter','shapeFlipYJitter','shapeRandomise','shapeInverted']) {
+      if (native[flag] !== undefined && native[flag] !== false) return undefined;
+    }
+    const v = native.shapeRotation;
+    // Preserve the existing 0/+100 handling. An unrepresentable fraction
+    // below half a target unit is still not written and not reported as mapped.
+    if (!Number.isFinite(v) || v < -1 || v === 0 || v >= 1) return undefined;
+    return Math.sign(v) * Math.round(Math.abs(v) * 100) || undefined;
   }
   function samePropValue(a, b) {
     if (a === b) return true;
@@ -531,6 +577,9 @@
     // prop18 是调用方的显式逃生口，优先级最高，和计划一起走同一遍（顺带获得「追加新属性」能力）。
     const plan = EXTRA.propPlan ? Object.assign({}, EXTRA.propPlan, EXTRA.prop18 || {}) : (EXTRA.prop18 || null);
     propBytes = applyPropPlan(propBytes, plan, EXTRA.propRawBlock);
+    if (EXTRA.nativeSizeLimit !== undefined) {
+      for (const key of SIZE_BOUND_PROPS) setPropField(propBytes, key, EXTRA.nativeSizeLimit, 0x15);
+    }
     const propBlock = recordBytes(rec(0, 0xc0, propBytes));
     const tail = concat([recordBytes(rec(0, 0xd0, concat(res))), paramBlock, propBlock, new Uint8Array([0xff, 0xff])]);
     const head = [];
@@ -850,7 +899,7 @@
       // 外部素材只有调用方明确保留了几何独立的像素时才写图表，避免再次变换。
       shapeRotationAngle: foreignGraph ? graphAngle(brush.angle ?? 0) : nativeBase ? graphAngle(brush.angle) : undefined,
       shapeCompression: foreignGraph ? graphCompression(brush.roundness ?? 100) : nativeBase ? graphCompression(brush.roundness) : undefined,
-      shapeRotation: followsPath(brush, nativeBase) ? 100 : 0,
+      shapeRotation: sourcePathRotationPct(brush, USER) ?? (followsPath(brush, nativeBase) ? 100 : 0),
       propertiesSmudge: smudgeKnown
         ? (brush.smudgeOn ? Math.round(SMUDGE_ANCHOR + (100 - SMUDGE_ANCHOR) * clamp01(brush.smudgeAmount, 0.5)) : SMUDGE_ANCHOR)
         : undefined,
@@ -1013,6 +1062,8 @@
 
     /* ── 属性回写计划（第282轮 / 第303轮抽取为 populatePropPlan 供原位改写与整份重建共用）── */
     populatePropPlan(brush, USER, spacing, opacity, true, foreignGraph);
+    const nativeSizeLimit = originalSizeLimit(brush, tip, EXTRA);
+    EXTRA.nativeSizeLimit = nativeSizeLimit;
 
     const info = buildInfo(uuid, name, size, spacing, opacity, tip, grain, shapeBytes, grainBytes);
     const files = [
@@ -1024,7 +1075,8 @@
       { name: 'snapshot_light_' + uuid + '.png', data: png.encode(snapshotLight.w, snapshotLight.h, snapshotLight.rgba) }
     ];
     void opts;
-    return { bytes: zip.writeGopaint(files, uuid), name: name, uuid: uuid };
+    return { bytes: zip.writeGopaint(files, uuid), name: name, uuid: uuid,
+      nativeSizeRangeRetained: nativeSizeLimit !== undefined };
   }
 
   /** 整套笔刷 -> 单个 .gobrushes（真实结构：N 个 <uuid>.gobrush + brushgroup.info 二进制，无 info.json） */
@@ -1081,7 +1133,7 @@
     return { bytes: zip.writeGopaint(files, groupUuid), groupName: groupName, count: brushList.length, groupUuid: groupUuid };
   }
 
-  const api = { makeGobrush: makeGobrush, makeGobrushes: makeGobrushes, makeUuid: makeUuid };
+  const api = { makeGobrush, makeGobrushes, makeUuid, sourcePathRotationPct };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { gobrushWrite: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

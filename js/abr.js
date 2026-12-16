@@ -1832,7 +1832,10 @@
         presetItems.push(_descItem('H   ', 'UntF', _descUntF('#Prc', prc(it.colorJitterHue))));
         presetItems.push(_descItem('Strt', 'UntF', _descUntF('#Prc', prc(it.colorJitterSat))));
         presetItems.push(_descItem('Brgh', 'UntF', _descUntF('#Prc', prc(it.colorJitterVal))));
-        presetItems.push(_descItem('purity', 'UntF', _descUntF('#Prc', prc(it.colorJitterPurity))));
+        // Unlike the jitter controls, Photoshop Purity is signed (-100..100).
+        const purity = Number.isFinite(it.colorJitterPurity) ? it.colorJitterPurity : 0;
+        const purityPct = Math.round(Math.max(-100, Math.min(100, purity * 100)));
+        presetItems.push(_descItem('purity', 'UntF', _descUntF('#Prc', purityPct)));
         presetItems.push(_descItem('colorDynamicsPerTip', 'bool', _descBool(it.colorPerTip === undefined ? true : !!it.colorPerTip)));
       }
       const flowPct100 = it.flowPct === undefined ? 100 : Math.max(0, Math.min(100, Math.round(it.flowPct * 100)));

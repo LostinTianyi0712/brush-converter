@@ -3368,23 +3368,24 @@
     return tpl;
   }
 
-  // 缺字段和非法值读回也可能是 0/1。只采信与原始快照一致的单一合法 float32，
-  // 导出用当前值，避免拿旧值盖过有效编辑。f14 与压力开关、f26 与 f25/f51 分别独立。
+  // 缺字段和非法值读回也可能像合法值。只采信与原始快照一致的单一合法 float32。
+  // 保墨字段时使用当前值，不拿旧值盖过有效编辑；尺寸调用方另行检查几何是否未改。
   const nativeInkKeys = [[14, 'minOpacityRatio'], [26, 'bruSmallFlow']];
+  const nativeBruWriteKeys = nativeInkKeys.concat([[9, '_bruNativeSmallWidth', 5000]]);
   const linkedInkKeys = nativeInkKeys.concat([[25, 'flowPct'], [51, 'minFlowRatio']]);
-  function nativeBruInkFields(brush, bytes, keys) {
+  function nativeBruFloatFields(brush, bytes, keys) {
     const out = {};
     if (brush.source !== 'bru' || !ArrayBuffer.isView(bytes) || !bytes.length) return out;
     const fields = pbScan(bytes, 0, bytes.length);
     if (!fields.length || fields[fields.length - 1].end !== bytes.length) return out;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (const [id, key] of keys) {
+    for (const [id, key, max = 1] of keys) {
       const value = brush[key];
-      if (!Number.isFinite(value) || value < 0 || value > 1) continue;
+      if (!Number.isFinite(value) || value < 0 || value > max) continue;
       const found = fields.filter(x => x.f === id);
       if (found.length !== 1 || found[0].w !== 5) continue;
       const original = view.getFloat32(found[0].off, true);
-      if (original >= 0 && original <= 1 && original === brush._rawState?.[key]) out[key] = found[0];
+      if (original >= 0 && original <= max && original === brush._rawState?.[key]) out[key] = found[0];
     }
     return out;
   }
@@ -3396,7 +3397,7 @@
     // 省略从非零改为零的 f14；f25/f26/f51 即使改为零也必须有各自的字段。
     const sub = brush.dualSubBrush, before = sub?._rawState;
     if (!meta.bruDualSubBrush && before && linkedInkKeys.some(([, key]) => sub[key] !== before[key])) {
-      const fields = nativeBruInkFields(sub, nativeBruSubInkSource(brush), linkedInkKeys);
+      const fields = nativeBruFloatFields(sub, nativeBruSubInkSource(brush), linkedInkKeys);
       const edits = Object.keys(fields).filter(key => sub[key] !== before[key]);
       if (edits.length) {
         inner = new Uint8Array(inner);
@@ -3613,6 +3614,31 @@
     const on = auto || brush.smudgeOn;
     return {on, amount:auto && !(brush.smudgeAmount > 0) ? mix : brush.smudgeAmount,
       defaults:brush.source !== 'bru' && on};
+  }
+
+  function editedBruMixControls(brush, mix) {
+    const ex = brush._bruExtra, raw = brush._params, before = brush._rawNormalized;
+    const unit = v => Number.isFinite(v) && v >= 0 && v <= 1;
+    if (!mix.on || brush.source !== 'procreate' || ex?.smudgeOn !== true ||
+        !unit(ex.procreateMix) || !unit(ex.smudgeAmount) || typeof ex.smudgeAmountField !== 'boolean' ||
+        !brush._rawArchive?.length || !before || typeof raw?.brushConvBruExtra !== 'string') return {};
+    function edit(key, saved, slider, fallback, low) {
+      const original = ex[saved], current = raw[slider];
+      // Only an archived slider change on this layer overrides the saved
+      // value; an explicit edit of the BRU alias itself has higher priority.
+      if (brush[key] !== original || before[key] !== original || !unit(current) ||
+          before[slider] !== current || brush[slider] !== current ||
+          (original !== undefined && !(Number.isFinite(original) && original >= low && original <= 1))) return;
+      const projected = original === undefined ? fallback : Math.max(0, Math.min(1, original));
+      if (Math.abs(current - projected) > 1e-6) return current;
+    }
+    // Historical brushConvBruExtra stores the native values, not the two
+    // Procreate projections. The writer's original clamp/defaults let us
+    // detect an edit without activating mixing or converting untouched data.
+    return {
+      len: edit('bruMixLen', 'mixLen', 'dynamicsLoad', 0.5, -1),
+      water: edit('bruMixWater', 'mixWater', 'dynamicsMixSoftening', 0, 0)
+    };
   }
 
   // The period is expressed in source canvas pixels at the nominal
@@ -4099,8 +4125,18 @@
     const bruPressure = brush.source === 'procreate' && opts.pressure === undefined ? brush._bruPressure : null;
     const useOriginalMinOpacity = bruPressure && brush._rawNormalized &&
       brush.minOpacityRatio === brush._rawNormalized.minOpacityRatio;
-    const nativeInk = nativeBruInkFields(brush, brush._rawMeta || brush._bruInkSource, nativeInkKeys);
+    const nativeInk = nativeBruFloatFields(brush, brush._rawMeta || brush._bruInkSource, nativeBruWriteKeys);
     const nativeMinOpacity = nativeInk.minOpacityRatio ? brush.minOpacityRatio : undefined;
+    // 画世界单独保有 f9 和 f50；两者不是可互相重算的同一个参数。
+    // 同格式重建只在原几何不动时留住 f9；缩放、改比例和改压感仍走原计算路径。
+    const beforeSize = brush._rawState;
+    const nativeSmallWidth = nativeInk._bruNativeSmallWidth && keepSizeRatio && beforeSize &&
+      opts.pressure === undefined && opts.minSizeRatio === undefined &&
+      opts.pressureCurve === undefined && opts.pressureCurves === undefined &&
+      brush._bruNativeSmallWidth === beforeSize._bruNativeSmallWidth &&
+      brush.minSizeRatio === beforeSize.minSizeRatio &&
+      pressureSizeOn(brush) === beforeSize.pressureSize && brush.pressureOpacity === beforeSize.pressureOpacity
+      ? brush._bruNativeSmallWidth : undefined;
     // 笔迹浓度归一（画世界）：真机标定发现画世界按每个笔尖累加 alpha——间距 4.2% 时同一位置叠约 24 次，
     // α=0.18 的笔尖最终覆盖 1-(0.82)^24≈99%，必然画成纯黑（实测亮度 26.8、颇粒 hf 2.68），
     // 而 Procreate 原样张是中灰的半透明颇粒（目标覆盖 ~0.6）。
@@ -4139,6 +4175,7 @@
     const bruBorder = burntBorder || { on: !!(brush.borderOn || automaticBorder), blend: brush.borderBlend, brightness: brush.borderBrightness, strength: brush.borderStrength };
     const color = bruProcreateColor(brush);
     const mix = bruMixSettings(brush);
+    const mixEdit = editedBruMixControls(brush, mix);
     // The random clock (f65) and the input's slider units are independent.
     const dualColorAmount = bruSecondaryJitter(brush);
     // A separately stored secondary still draws with the primary.
@@ -4210,7 +4247,7 @@
         densityOpacity !== null ? densityOpacity : (brush.opacity === undefined ? 1 : brush.opacity), match),
       minSizeRatio: usePressure ? (brush.minSizeRatio === undefined ? 0.1 : brush.minSizeRatio) : 1,
       _bruNativeSmallWidth: brush._bruNativeSmallWidthFromSource && sizeScale === 1 ? brush._bruNativeSmallWidth
-        : ((keepNoShape || keepBuiltinTip) && bridgeTipUnchanged && !brush._bruPcSizeEdited && opts.pressure === undefined &&
+        : nativeSmallWidth ?? ((keepNoShape || keepBuiltinTip) && bridgeTipUnchanged && !brush._bruPcSizeEdited && opts.pressure === undefined &&
           sizeScale === 1 && brush.sizePx === bridgeExtra.sizePx && brush.minSizeRatio === bridgeExtra.nativeMinSizeRatio
           ? bridgeExtra.nativeSmallWidth : undefined),
       /* 【第297轮】源字段存在性（brushset 往返时由 brushConvBruExtra 带回）：
@@ -4404,10 +4441,10 @@
       // 仅 Procreate 重度混色(dynamicsMix>=0.5)才自动开混色模式，轻湿混(<0.5)保持普通绘图笔正常出墨。
       smudgeOn: mix.on,
       smudgeAmount: mix.amount,
-      bruMixLen: brush.bruMixLen !== undefined ? brush.bruMixLen : (mix.defaults
+      bruMixLen: mixEdit.len !== undefined ? mixEdit.len : brush.bruMixLen !== undefined ? brush.bruMixLen : (mix.defaults
         ? (brush.dynamicsLoad > 0 ? Math.max(0.1, Math.min(1, brush.dynamicsLoad)) : (brush.wetEdgesAccumulation > 0 ? Math.max(0.1, Math.min(1, brush.wetEdgesAccumulation)) : 0.6))
         : undefined),
-      bruMixWater: brush.bruMixWater !== undefined ? brush.bruMixWater : (mix.defaults
+      bruMixWater: mixEdit.water !== undefined ? mixEdit.water : brush.bruMixWater !== undefined ? brush.bruMixWater : (mix.defaults
         ? (brush.dynamicsMixSoftening > 0 ? Math.max(0, Math.min(1, brush.dynamicsMixSoftening)) : 0)
         : undefined),
       bruMixLight: brush.bruMixLight !== undefined ? brush.bruMixLight : (mix.defaults ? 0.5 : undefined),
@@ -8684,10 +8721,6 @@ Write-Host 'restart MediBang Paint Pro'
     /* 仅当确实无法原位改写而走整份重建（如 forceRebuild、改动了笔尖/纹理/翻转，
        或原 .info 结构异常）时，才发出整份重建告警。 */
     const rebuildingNative = !!(brush._rawGobrush && brush._rawGobrush.length);
-    const nativeWarnings = rebuildingNative ? ['天生会画：改过参数的原生 .gobrush 会整份重建——' +
-      '容器内原始资源（brush_*.info 原始载荷、高分辨率 shape/grain）不保留，' +
-      '笔刷上限/滑块范围按默认重算，UUID 会换新（App 里会多一支）；' +
-      '只想保原样请不改参数直接导出，或用「原样导出」'] : null;
     // 目标的原生图表和素材分存：能独立表达的固定角度/圆度不栅格化。
     // 显式镜像、双笔与未校正的组合仍按旧路走，避免改变变换次序。
     const foreignGraph = goPaintEditableForeignTip(brush, opts);
@@ -8725,6 +8758,11 @@ Write-Host 'restart MediBang Paint Pro'
     b2 = Object.assign({}, b2, { hasTexture: !!brush.hasTexture && opts.noTextureBake !== true && (!!texture || opts.grainMode === 'tip') });
     if (b2.source === 'abr') b2 = angleControlAliases(b2);
     const made = gobrushWrite.makeGobrush(b2, opts, foreignGraph);
+    const nativeWarnings = rebuildingNative ? ['天生会画：改过参数的原生 .gobrush 会整份重建——' +
+      '容器内原始资源（brush_*.info 原始载荷、高分辨率 shape/grain）不保留，' +
+      (made.nativeSizeRangeRetained ? '保留了原生尺寸滑块范围，' : '尺寸滑块范围采用兼容重建的默认范围，') +
+      'UUID 会换新（App 里会多一支）；' +
+      '只想保原样请不改参数直接导出，或用「原样导出」'] : null;
     const out = { bytes: made.bytes, fileName:fileName, uuid:made.uuid, count: 1 };
     if (nativeWarnings) out.warnings = nativeWarnings.concat(made.warnings || []);
     else if (made.warnings && made.warnings.length) out.warnings = made.warnings;

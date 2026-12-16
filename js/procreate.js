@@ -1803,9 +1803,9 @@
   }
 
   // A native brush's size floor affects BOTH axes, and the separate Pencil
-  // influence changes pressure response before that floor. A rebuild must
-  // not replace the latter with 100% and put the full light-pressure diameter
-  // in minSize: that can thicken the short axis even at full pressure.
+  // influence changes pressure response before that floor. Its slider range
+  // is also independent of that influence, including when it is zero, weak,
+  // or full. Replacing maxSize with the current diameter loses larger sizes.
   function nativeRebuildPressureGeometry(brush, opts, p) {
     if (!p || opts.spacingOverride > 0) return null;
     const before = brush._rawNormalized;
@@ -1815,9 +1815,15 @@
     if (!Number.isFinite(scale) || !(scale > 0) || !(before.sizePx > 0) ||
         brush.sizePx !== before.sizePx * scale) return null;
     if (!['minSize','maxSize','paintSize','shapeRoundness','dynamicsPressureSize','plotSpacing'].every(k => Number.isFinite(p[k])) ||
-        !(p.dynamicsPressureSize > 0.05 && p.dynamicsPressureSize < 1) || p.minSize < 0 || p.maxSize <= p.minSize ||
+        p.dynamicsPressureSize < 0 || p.dynamicsPressureSize > 1 || p.minSize < 0 || p.maxSize <= p.minSize ||
         p.paintSize <= 0 || p.paintSize > 1 || p.shapeRoundness < 0 || p.shapeRoundness > 1 || p.plotSpacing < 0 ||
         Math.abs(p.plotSpacing - plotSpacingForBrush(brush)) > 1e-7) return null;
+    // Keep the established override behaviour for these newly covered
+    // endpoints, and do not reinterpret a foreign brush's bridge archive.
+    if ((p.dynamicsPressureSize <= 0.05 || p.dynamicsPressureSize === 1) &&
+        (scale !== 1 || brush._nativeArchiveBackup || brush._nativeArchiveRestore ||
+          brush._carriedProcreateGrain || brush._pcScalarRestore ||
+          Object.keys(p).some(key => /^brushConv/i.test(key)))) return null;
     const maxSize = p.maxSize * scale, minSize = p.minSize * scale;
     const limit = 1 + 15 * Math.min(1, plotSpacingForBrush(brush) / 0.02);
     if (p.maxSize > limit || maxSize > limit ||
@@ -2231,7 +2237,21 @@
     }
     return params;
   }
-  function buildArchive(brush, opts, shapeBytes) {
+  // A native Texturized grain stays fixed on the canvas; replacing its
+  // mode with Moving changes the stroke even when Grain.png is unchanged.
+  // Only carry it with the same active, original inline grain on this layer.
+  function nativeTexturizedGrain(brush) {
+    if (brush.source !== 'procreate' || !brush.hasTexture || brush.textureCanvasSpace !== undefined ||
+        brush._params?.textureApplication !== 1 || !brush._rawGrain?.length || !brush._grainRgba?.rgba?.length ||
+        brush.grainFromLibrary || brush._nativeArchiveBackup || brush._nativeArchiveRestore ||
+        brush._carriedProcreateGrain || brush._pcScalarRestore ||
+        brush._rawGrainState !== util.brushFingerprint({tip:brush._grainRgba})) return false;
+    const native = validatedNativeParams(brush._rawArchive);
+    return native?.textureApplication === 1 && native.grainDepth > 0 &&
+      !Object.keys(native).some(key => /^brushConv/i.test(key));
+  }
+
+  function buildArchive(brush, opts, shapeBytes, grainBytes) {
     // A parsed BRU keeps dynamicsMix as an alias of its active strength.
     // After an explicit switch/amount edit that alias may still be stale.
     const base = brush.source === 'bru' && brush._rawState;
@@ -2242,6 +2262,7 @@
       brush = {...brush, smudgeAmount:brush.dynamicsMix, smudgeOn:brush.dynamicsMix > 0};
     }
     const params = archiveParams(brush, opts);
+    if (grainBytes && nativeTexturizedGrain(brush)) params.textureApplication = 1;
     if (brush.source === 'bru' && Number.isFinite(brush.minOpacityRatio) && Number.isFinite(brush.flowPct) && Number.isFinite(brush.minFlowRatio)) {
       params.brushConvBruPressure = JSON.stringify({ legacyMinWidth: !!brush.bruLegacyMinWidth && !!brush.pressureSize,
         minOpacity: brush.minOpacityRatio, flow: brush.flowPct, minFlow: brush.minFlowRatio,
@@ -2777,7 +2798,7 @@
     const shape = shapePng(mask, opts.maxTipSize || 2048);
     const thumb = brush._nativeArchiveRestore && brush._nativeThumbnailRestore ? brush._nativeThumbnailRestore :
       thumbPng(mask, { spacingPct: brush.spacingPct, opacity: brush.opacity });
-    const archive = buildArchive(brush, opts, omitCarriedShape ? null : shape.png);
+    const archive = buildArchive(brush, opts, omitCarriedShape ? null : shape.png, grain);
     const entries = [
       { name: 'Brush.archive', data: brush._nativeArchiveRestore || archive },
       { name: 'QuickLook/Thumbnail.png', data: thumb }

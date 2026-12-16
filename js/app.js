@@ -2560,8 +2560,10 @@
           });
         fallback = result.fallback;
         if (!fallback && !state.cancelRequested) {
+          // ZIP 名或目录名可能已带库后缀，只规范外部文件名，不改包内分组。
           const output = result.libraries.map(lib => ({
-            name:uniqueFile(BC.convert.sanitizeName((opts.prefix || '') + lib.name, 0, true), '.brushlibrary'),
+            name:uniqueFile(BC.convert.sanitizeName((opts.prefix || '') +
+              lib.name.replace(/(?:\.brushlibrary)+$/i, ''), 0, true), '.brushlibrary'),
             data:lib.bytes
           }));
           outFiles.push(...output);
@@ -3282,6 +3284,7 @@
       lastSavedFiles = payload;
       savedMsg = await saveOutputs(payload, { packOut: folderZip || opts.packOut !== false });
     } catch (e) {
+      setOutputLocation('本次保存失败', null);
       toast('保存失败：' + (e && e.message ? e.message : e), 7000);
       state.converting = false;
       setProgress(null);
@@ -3291,8 +3294,9 @@
     state.converting = false;
     setProgress(null);
     render();
-    if (savedMsg === null) return; // user cancelled
+    if (savedMsg === null) { setOutputLocation('本次已取消保存', null); return; }
     if (savedMsg && String(savedMsg).indexOf('ERROR') === 0) {
+      setOutputLocation('本次保存失败', null);
       toast('保存失败：' + String(savedMsg).slice(6), 7000);
       return;
     }
@@ -3530,7 +3534,11 @@
       }
       lastSavedFiles = outAll;
       const savedMsg = await saveOutputs(outAll, { packOut: packOutMode });
-      if (savedMsg === null) { toast('已取消保存'); return; }
+      if (savedMsg === null) {
+        setOutputLocation('本次已取消保存', null);
+        toast('已取消保存');
+        return;
+      }
       if (savedMsg && String(savedMsg).indexOf('ERROR') === 0) throw new Error(String(savedMsg).slice(6));
       if (!cancelled && goPaintOutput) {
         const saved = sink.map(batch => batch.goPaintSaved).filter(Boolean);
@@ -3556,6 +3564,7 @@
       toast(msg + (savedMsg ? '｜' + savedMsg : ''), 9000);
       setOutputLocation(savedMsg);
     } catch (e) {
+      setOutputLocation('本次保存失败', null);
       toast('保存失败：' + (e && e.message ? e.message : e), 7000);
     }
   }
@@ -3566,6 +3575,8 @@
     // Release the previous ZIP before allocating the next conversion output.
     lastSavedFiles = null;
     state.lastGoPaintCompare = null;
+    // The status next to the new batch must not inherit an earlier save.
+    setOutputLocation('本次尚未保存', null);
     renderResultPanel();
     updateConvertButton();
     try {
@@ -3838,7 +3849,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.176';
+const APP_VERSION = '2.8.177';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
