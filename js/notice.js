@@ -40,15 +40,15 @@
     var seen = '';
     try { seen = localStorage.getItem(KEY) || ''; } catch (e) { seen = ''; }
     if (!seen) show();
-    var footer = document.querySelector('.footer');
+    var footer = document.querySelector('.footer-tools');
     if (footer && !document.getElementById('showNotice')) {
-      var a = document.createElement('a');
+      var a = document.createElement('button');
       a.id = 'showNotice';
-      a.href = 'javascript:void(0)';
+      a.type = 'button';
+      a.className = 'btn ghost';
       a.textContent = '公告';
-      a.style.cssText = 'margin-left:10px;color:#2563eb;text-decoration:underline;cursor:pointer;font-size:12px;white-space:nowrap;flex:0 0 auto';
       a.addEventListener('click', show);
-      footer.appendChild(a);
+      footer.insertBefore(a, footer.querySelector('#ver'));
     }
   }
   /* 仅在真实浏览器里执行 DOM 初始化；Node vm 测试环境（无 document/window）直接跳过 */

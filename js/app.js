@@ -3849,7 +3849,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.177';
+const APP_VERSION = '2.8.178';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
@@ -3890,15 +3890,15 @@ const UPDATE_ENABLED = false;
     let seen = '';
     try { seen = localStorage.getItem(NOTICE_KEY) || ''; } catch (e) { seen = ''; }
     if (!seen) showNoticeModal();
-    const footer = document.querySelector('.footer');
+    const footer = document.querySelector('.footer-tools');
     if (footer && !document.getElementById('showNotice')) {
-      const a = document.createElement('a');
+      const a = document.createElement('button');
       a.id = 'showNotice';
-      a.href = 'javascript:void(0)';
+      a.type = 'button';
+      a.className = 'btn ghost';
       a.textContent = '公告';
-      a.style.cssText = 'margin-left:10px;color:#2563eb;text-decoration:underline;cursor:pointer;font-size:12px';
       a.addEventListener('click', showNoticeModal);
-      footer.appendChild(a);
+      footer.insertBefore(a, footer.querySelector('#ver'));
     }
   }
 
@@ -4452,7 +4452,8 @@ const UPDATE_ENABLED = false;
       input.value = '';
     });
     ['dragover', 'dragleave', 'drop'].forEach(type => drop.addEventListener(type, e => {
-      e.preventDefault();
+      if (type !== 'dragleave' && !isExternalFileDrag(e)) return;
+      if (type !== 'dragleave') e.preventDefault();
       drop.classList.toggle('over', type === 'dragover');
       if (type !== 'drop') return;
       e.stopPropagation();
@@ -4567,30 +4568,48 @@ const UPDATE_ENABLED = false;
     addFiles(e.target.files);
     fileInput.value = '';
   });
-  ['dragenter', 'dragover'].forEach(ev => {
-    dz.addEventListener(ev, e => { e.preventDefault(); e.stopPropagation(); if (!isBusy()) dz.classList.add('over'); });
-  });
-  ['dragleave', 'drop'].forEach(ev => {
-    dz.addEventListener(ev, e => { e.preventDefault(); e.stopPropagation(); dz.classList.remove('over'); });
-  });
-  /* #263 拖入文件夹以前完全没反应：用 webkitGetAsEntry 递归展开目录里的文件 */
-  async function collectDroppedFiles(dt) {
+  let localDrag = false;
+  let dropScan = null;
+  let dropLeaveTimer = 0;
+  function isExternalFileDrag(e) {
+    const dt = e.dataTransfer;
+    // 被保护的 dragenter / dragover 中 files 可能为空；不要拦截文本、链接或软件内部拖拽。
+    return !!(!localDrag && dt && (Array.from(dt.types || []).includes('Files') ||
+      Array.from(dt.items || []).some(item => item.kind === 'file') || (dt.files && dt.files.length)));
+  }
+  function clearDropFeedback() {
+    clearTimeout(dropLeaveTimer);
+    dropLeaveTimer = 0;
+    document.body.classList.remove('brush-file-drag');
+    dz.classList.remove('over');
+  }
+  /* #263 目录保留相对路径；没有目录接口的浏览器继续使用 FileList。 */
+  async function collectDroppedFiles(dt, shouldStop) {
     if (!dt) return [];
     const plain = Array.from(dt.files || []);
-    const items = dt.items ? Array.from(dt.items) : [];
-    const roots = [];
-    for (const it of items) {
-      if (it.kind !== 'file' || typeof it.webkitGetAsEntry !== 'function') continue;
-      const entry = it.webkitGetAsEntry && it.webkitGetAsEntry();
-      if (entry) roots.push(entry);
-    }
-    if (!roots.length) return plain;
+    const items = Array.from(dt.items || []).filter(item => item.kind === 'file');
+    const roots = items.map((item, i) => {
+      let entry = null, file = null;
+      try { entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null; }
+      catch (e) { /* Safari 等浏览器仍可用普通文件接口 */ }
+      if (!entry || entry.isFile) {
+        // 顶层文件直接读取 DataTransfer 中的 File；部分浏览器对同一项的 entry.file 会失败。
+        try { file = typeof item.getAsFile === 'function' ? item.getAsFile() : null; }
+        catch (e) { /* 再用 FileList 原项 */ }
+        if (!file) {
+          const same = plain[i];
+          file = entry ? (same && same.name === entry.name ? same : plain.find(f => f.name === entry.name)) : same;
+        }
+      }
+      return { entry, file };
+    });
+    if (!roots.some(r => r.entry)) return plain;
     const out = [];
     async function walk(entry) {
-      if (!entry) return;
+      if (!entry || shouldStop()) return;
       if (entry.isFile) {
         const f = await new Promise(function (res) { try { entry.file(res, function () { res(null); }); } catch (e) { res(null); } });
-        if (f) {
+        if (f && !shouldStop()) {
           /* entry.fullPath 形如 /子目录/文件.bru：记下相对目录，转出时还原结构 */
           const full = String(entry.fullPath || '');
           const cut = full.lastIndexOf('/');
@@ -4600,15 +4619,19 @@ const UPDATE_ENABLED = false;
       }
       if (entry.isDirectory) {
         const reader = entry.createReader();
-        for (;;) {
+        while (!shouldStop()) {
           const batch = await new Promise(function (res) { try { reader.readEntries(res, function () { res([]); }); } catch (e) { res([]); } });
           if (!batch || !batch.length) break;
           for (const e of batch) await walk(e);
         }
       }
     }
-    for (const r of roots) await walk(r);
-    return out.length ? out : plain;
+    for (const root of roots) {
+      if (shouldStop()) break;
+      if (root.file) out.push(root.file);
+      else if (root.entry) await walk(root.entry);
+    }
+    return out;
   }
   /* 「选择文件夹」：webkitdirectory 拿到的 File 带 webkitRelativePath，addFiles 会据此还原目录 */
   (function initFolderPick() {
@@ -4622,12 +4645,6 @@ const UPDATE_ENABLED = false;
     });
   })();
 
-  dz.addEventListener('drop', async e => {
-    if (isBusy()) { toast('正在转换，完成后再添加文件'); return; }
-    const files = await collectDroppedFiles(e.dataTransfer);
-    if (!files.length) { toast('没读到文件：文件夹里的笔刷请打包成 ZIP 再拖入'); return; }
-    addFiles(files);
-  });
   // 本地日志（不联网）：记录错误/警告，便于反馈
   window.__brushLogs = window.__brushLogs || [];
   function pushLog(line) { window.__brushLogs.push(new Date().toISOString() + ' ' + line); }
@@ -5038,14 +5055,52 @@ const UPDATE_ENABLED = false;
     updateConvertButton();
   });
 
-  /* #263 拖到虚线框外也不该静默：提示放到框里 */
-  document.addEventListener('dragover', e => e.preventDefault());
-  document.addEventListener('drop', e => {
+  /* 转换页内统一走一条文件拖入路径。素材制笔框的文件处理保留，不读取拖入的网址。 */
+  document.addEventListener('dragstart', () => { localDrag = true; clearDropFeedback(); }, true);
+  document.addEventListener('dragend', () => { localDrag = false; clearDropFeedback(); }, true);
+  window.addEventListener('blur', clearDropFeedback);
+  function scanIsPending() { return dropScan && dropScan.token === state.importToken; }
+  function showDropFeedback(e) {
+    if (e.defaultPrevented || !isExternalFileDrag(e)) return;
+    e.preventDefault(); // 不让 Chromium 把外部文件作为页面打开。
+    if ($('#conversionWorkspace').hidden || isBusy() || isImporting() || scanIsPending()) {
+      clearDropFeedback();
+      return;
+    }
+    clearTimeout(dropLeaveTimer);
+    e.dataTransfer.dropEffect = 'copy';
+    document.body.classList.add('brush-file-drag');
+    dz.classList.add('over');
+  }
+  document.addEventListener('dragenter', showDropFeedback);
+  document.addEventListener('dragover', showDropFeedback);
+  document.addEventListener('dragleave', e => {
+    if (!document.body.classList.contains('brush-file-drag') || e.relatedTarget) return;
+    // 某些 Chromium 事件跨子元素时 relatedTarget 也为空；下一次 dragover 可取消这次清除。
+    clearTimeout(dropLeaveTimer);
+    dropLeaveTimer = setTimeout(clearDropFeedback, 70);
+  });
+  document.addEventListener('drop', async e => {
+    clearDropFeedback();
+    if (e.defaultPrevented || !isExternalFileDrag(e)) return;
     e.preventDefault();
-    if (dz.contains(e.target)) return;
-    if (!$('#studioWorkspace').hidden) { toast('把图片拖到素材导入框里'); return; }
+    if ($('#conversionWorkspace').hidden) { toast('把图片拖到素材导入框里'); return; }
     if (isBusy()) { toast('正在转换，完成后再添加文件'); return; }
-    toast('把笔刷文件拖到上面的虚线框里');
+    if (isImporting() || scanIsPending()) { toast('正在导入上一个文件，稍等'); return; }
+    const job = { token: state.importToken };
+    dropScan = job;
+    const shouldStop = () => state.importToken !== job.token || $('#conversionWorkspace').hidden;
+    try {
+      const files = await collectDroppedFiles(e.dataTransfer, shouldStop);
+      // 文件夹展开也是异步的；清空或重新导入之后，旧目录不能再回填卡片。
+      if (shouldStop()) return;
+      if (!files.length) { toast('没读到文件：文件夹里的笔刷请打包成 ZIP 再拖入'); return; }
+      await addFiles(files);
+    } catch (e) {
+      if (!shouldStop()) toast('没能读取拖入的文件：' + friendlyError(e && e.message || e));
+    } finally {
+      if (dropScan === job) dropScan = null;
+    }
   });
 
   /* ---------------- 内置笔尖图库（Procreate 内置 shape 资源） ----------------

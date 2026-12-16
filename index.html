@@ -18,7 +18,7 @@
 <header class="topbar">
   <div class="brand">
     <button type="button" id="workspaceMenu" class="btn ghost" aria-label="工作区侧边栏" aria-expanded="false" aria-controls="workspaceNav"><span class="menu-bars" aria-hidden="true"></span></button>
-    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M26.4 3.8C21 6.7 12.8 13.4 11.8 17.7c1.7.6 2.7 1.6 3.4 3.2C19.3 19.8 26 11.7 28 5.8c.6-1.6-.1-2.6-1.6-2ZM10 19c-4.7-.1-3.5 5.2-7.6 7.5C8.8 28.3 14 26.2 14 23c0-2-1.8-4-4-4Z"/></svg>
+    <img class="logo" src="img/icon-192.png" alt="" width="32" height="32" aria-hidden="true">
     <div class="brand-text">
       <h1>笔刷转换器</h1>
     </div>
@@ -532,7 +532,7 @@
   <div id="progress" class="progress hidden"><div class="bar"></div><span class="ptext"></span></div>
 </main>
 
-<section class="footer-extra" aria-label="检查更新与声明">
+<footer class="footer">
   <section id="updateLinks" class="update-links" hidden aria-label="新版本下载方式">
     <div class="ul-head">发现新版本 <b id="ulVer"></b> · 任选一种方式获取</div>
     <div class="ul-btns">
@@ -544,7 +544,7 @@
     <div id="ulHint" class="hint"></div>
   </section>
   <div class="footer-legal">
-          <details class="license-notice"><summary>MIT 开源协议</summary><pre id="mitLicense">MIT License
+          <details class="license-notice"><summary>MIT 开源协议</summary><pre id="mitLicense" tabindex="0" aria-label="MIT 开源协议正文">MIT License
 
 Copyright (c) 2026 BrushConv contributors
 
@@ -566,7 +566,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 </pre></details>
-          <details class="license-notice"><summary>第三方声明与素材说明</summary><pre id="thirdPartyLicense">BrushConv 第三方声明与素材说明
+          <details class="license-notice"><summary>第三方声明与素材说明</summary><pre id="thirdPartyLicense" tabindex="0" aria-label="第三方声明与素材说明正文">BrushConv 第三方声明与素材说明
 
 范围
 本项目的原创程序代码采用 MIT 协议，见 LICENSE / app/LICENSE.txt。
@@ -899,16 +899,13 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 </pre></details>
   </div>
-</section>
-
-<footer class="footer">
-  <div class="footer-tools">
+  <div class="footer-tools" aria-label="实用操作">
     <button id="btnLog" class="btn ghost" title="导出本次运行日志">导出日志</button>
     <button id="btnCheckUpdate" type="button" class="btn ghost" title="检查更新" aria-label="检查更新"><span class="ico" aria-hidden="true">↻</span><span class="lbl">检查更新</span></button>
     <span id="ver"></span>
     <button id="btnUpdateGo" type="button" class="btn ghost" hidden>刷新页面</button>
-    <span id="updateText" class="footer-update-text"></span>
   </div>
+  <span id="updateText" class="footer-update-text"></span>
 </footer>
   </div>
 </div>
