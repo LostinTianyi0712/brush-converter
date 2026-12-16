@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>笔刷转换器 · ABR / Procreate → 画世界Pro .bru</title>
+<title>笔刷转换器 · BrushConv</title>
 <meta name="theme-color" content="#2563eb">
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="mobile-web-app-capable" content="yes">
@@ -18,7 +18,7 @@
 <header class="topbar">
   <div class="brand">
     <button type="button" id="workspaceMenu" class="btn ghost" aria-label="工作区侧边栏" aria-expanded="false" aria-controls="workspaceNav"><span class="menu-bars" aria-hidden="true"></span></button>
-    <div class="logo"><img src="img/icon-192.png" alt=""></div>
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M26.4 3.8C21 6.7 12.8 13.4 11.8 17.7c1.7.6 2.7 1.6 3.4 3.2C19.3 19.8 26 11.7 28 5.8c.6-1.6-.1-2.6-1.6-2ZM10 19c-4.7-.1-3.5 5.2-7.6 7.5C8.8 28.3 14 26.2 14 23c0-2-1.8-4-4-4Z"/></svg>
     <div class="brand-text">
       <h1>笔刷转换器</h1>
     </div>
@@ -56,18 +56,18 @@
 <main>
   <div id="conversionWorkspace">
   <section id="step1" class="step">
-    <div class="step-head">
-      <div class="step-title"><h2>导入笔刷</h2></div>
-    </div>
-    <section id="dropzone" class="dropzone">
+    <section id="dropzone" class="dropzone" aria-label="导入笔刷">
       <div class="dz-inner">
         <div class="dz-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </div>
-        <p class="dz-title">拖入笔刷文件到此处，或点击选择</p>
-        <div class="dz-formats" aria-hidden="true">
-          <span>Procreate</span><span>画世界Pro</span><span>Photoshop</span><span>CSP / 优动漫</span><span>天生会画</span><span>Krita</span><span>SAI2</span><span>GIMP</span>
+        <div class="dz-copy">
+          <h2 class="dz-title">导入笔刷<span>或拖入文件</span></h2>
+          <div class="dz-formats">
+            <span>Procreate、画世界Pro、Photoshop、CSP</span><span>、天生会画、Krita、SAI2、GIMP</span> 等
+          </div>
         </div>
+        <button id="btnPickBrush" type="button" class="btn ghost">选择文件</button>
         <button id="btnPickFolder" type="button" class="btn ghost dz-folder-btn">选择文件夹</button>
         <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
         <!-- Do not restrict accept: iOS document pickers can gray out custom brush types. The parser validates selected files. -->
@@ -76,11 +76,11 @@
     </section>
 
     <div class="step-head step-head-tight">
-      <div class="step-title"><h2>调整转换</h2></div>
+      <div class="step-title"><h2>转换设置</h2></div>
     </div>
     <section id="options" class="options card">
       <div class="opt opt-target">
-        <label>目标格式</label>
+        <label for="optTarget">目标格式</label>
         <select id="optTarget">
           <optgroup label="画世界Pro">
             <option value="bru" selected>画世界Pro .bru</option>
@@ -118,37 +118,24 @@
         </select>
       </div>
       <div class="opt">
-        <label>笔尖最大边长</label>
+        <label for="optTipSize">笔尖最大边长</label>
         <select id="optTipSize">
           <option value="256">256 px（体积最小）</option>
           <option value="384">384 px</option>
           <option value="512">512 px（均衡）</option>
           <option value="1024">1024 px（高清）</option>
-          <option value="2048" selected>2048 px（原图高清 · 推荐）</option>
+          <option value="2048" selected>2048 px</option>
           <option value="5000">5000 px（PS/ABR 大图）</option>
         </select>
       </div>
       <div class="opt">
-        <label>压感</label>
+        <label for="optPressure">压感</label>
         <select id="optPressure">
           <option value="auto" selected>跟随原笔刷</option>
           <option value="on">全部开启</option>
           <option value="off">全部关闭</option>
         </select>
       </div>
-      <div class="opt">
-        <label>整体尺寸倍数</label>
-        <input id="optSizeScale" type="number" min="0.1" max="10" step="0.1" value="1">
-      </div>
-      <div class="opt">
-        <label>统一间距（%）</label>
-        <input id="optSpacing" type="number" min="1" max="1000" step="1" placeholder="留空 = 原样">
-      </div>
-      <div class="opt grow">
-        <label>文件名前缀（可选）</label>
-        <input id="optPrefix" type="text" placeholder="留空 = 保留原名">
-      </div>
-
       <!-- 设置分组（第197轮）：高级设置在上（格式专属 / 还原与近似 / 素材库），输出与打包在下；两组默认收起。
       格式专属面板按 data-for 跟随目标格式显示，由 app.js 的 initOptionGroups() 控制。 -->
       <div class="opt-groups">
@@ -156,27 +143,40 @@
           <summary><span class="og-title">高级设置</span><span class="og-changed" hidden></span><span class="og-sum" id="advSum"></span></summary>
           <div class="og-body">
             <div class="og-sec">
+              <div class="opt-section">尺寸与间距</div>
+              <div class="opt-row">
+                <div class="opt">
+                  <label for="optSizeScale">尺寸倍数</label>
+                  <input id="optSizeScale" type="number" min="0.1" max="10" step="0.1" value="1">
+                </div>
+                <div class="opt">
+                  <label for="optSpacing">间距（%）</label>
+                  <input id="optSpacing" type="number" min="1" max="1000" step="1" placeholder="沿用原间距">
+                </div>
+              </div>
+            </div>
+            <div class="og-sec">
               <div class="opt-section">格式专属</div>
               <div class="fmt-panel" data-for="bru all">
                 <div class="fmt-title">画世界 .bru 专属</div>
                 <div class="opt-row">
                   <div class="opt">
-                    <label>双笔刷写法（单条仍在测试，若重影请选自动）</label>
+                    <label for="optBruEmbed">双笔刷写法（单条仍在测试，若重影请选自动）</label>
                     <select id="optBruEmbed">
-                      <option value="compact" selected>单条双笔（默认，无法内嵌时跳过）</option>
+                      <option value="compact" selected>单条输出（默认，无法内嵌时静态合成或保留主笔）</option>
                       <option value="1">自动（兼容，可能增加辅助条目）</option>
                       <option value="0">主笔+辅助条目（兼容拆分）</option>
                     </select>
                   </div>
                   <div class="opt">
-                    <label>Procreate / PS 双笔处理</label>
+                    <label for="optDualPair">Procreate / PS 双笔处理</label>
                     <select id="optDualPair">
                       <option value="1" selected>按上方写法（默认）</option>
                       <option value="0">静态合成单一笔尖（覆盖上项）</option>
                     </select>
                   </div>
                   <div class="opt">
-                    <label>额外叠加沙纸</label>
+                    <label for="optBruTex">额外叠加沙纸</label>
                     <select id="optBruTex">
                       <option value="off" selected>关（自动匹配原纹理）</option>
                       <option value="auto">开：叠加内置沙纸</option>
@@ -184,21 +184,21 @@
                     </select>
                   </div>
                   <div class="opt">
-                    <label>笔迹浓度</label>
+                    <label for="optBruDensity">笔迹浓度</label>
                     <select id="optBruDensity">
                       <option value="off" selected>保持原不透明度（默认）</option>
                       <option value="auto">自动平衡笔迹浓度</option>
                     </select>
                   </div>
                   <div class="opt">
-                    <label>描边笔刷（Procreate 焦边）</label>
+                    <label for="optBurntOutline">描边笔刷（Procreate 焦边）</label>
                     <select id="optBurntOutline">
                       <option value="outline" selected>自动加深色描边（默认）</option>
                       <option value="off">不加（保持原样）</option>
                     </select>
                   </div>
                   <div class="opt">
-                    <label>笔尖边缘软硬</label>
+                    <label for="optTipEdge">笔尖边缘软硬</label>
                     <select id="optTipEdge">
                       <option value="1" selected>跟随原笔尖（默认，不改）</option>
                       <option value="0.7">更硬：边缘收窄、笔迹略粗</option>
@@ -212,7 +212,7 @@
                 <div class="fmt-title">Photoshop .abr / .tpl 专属</div>
                 <div class="opt-row">
                   <div class="opt">
-                    <label>纹理怎么带过去</label>
+                    <label for="optTextureMode">纹理怎么带过去</label>
                     <select id="optTextureMode">
                       <option value="pattern" selected>PAT 自动关联（默认，可调纹理）</option>
                       <option value="bake">烘焙进笔尖 + 附纹理合集（备用）</option>
@@ -224,7 +224,7 @@
                 <div class="fmt-title">天生会画专属</div>
                 <div class="opt-row">
                   <div class="opt">
-                    <label>默认散布</label>
+                    <label for="optGoScatter">默认散布</label>
                     <select id="optGoScatter">
                       <option value="auto">跟随原笔刷散布</option>
                       <option value="0">0</option>
@@ -265,28 +265,28 @@
               <div class="opt-section">还原与近似</div>
               <div class="opt-row">
                 <div class="opt">
-                  <label>还原优先</label>
+                  <label for="optFidelity">还原优先</label>
                   <select id="optFidelity">
                     <option value="on" selected>开启（默认，同格式字节级保留）</option>
                     <option value="off">关闭（强制重建笔刷）</option>
                   </select>
                 </div>
                 <div class="opt">
-                  <label>纹理处理</label>
+                  <label for="optGrainBake">纹理处理</label>
                   <select id="optGrainBake">
                     <option value="on" selected>开启（匹配或烘焙）</option>
                     <option value="off">关闭（纯净笔尖）</option>
                   </select>
                 </div>
                 <div class="opt">
-                  <label>双笔刷合成（近似）</label>
+                  <label for="optDualBake">双笔刷合成（近似）</label>
                   <select id="optDualBake">
                     <option value="1" selected>开启（无原生双笔刷的目标使用近似）</option>
                     <option value="0">关闭（无原生支持时仅保留主笔）</option>
                   </select>
                 </div>
                 <div class="opt">
-                  <label>散布换算系数（× 源值）</label>
+                  <label for="optScatterScale">散布换算系数（× 源值）</label>
                   <select id="optScatterScale">
                     <option value="auto" selected>按来源（Procreate等比例，PS使用校准系数）</option>
                     <option value="5">5%（更小）</option>
@@ -334,25 +334,29 @@
         </details>
 
         <details class="opt-group" id="outOpts">
-          <summary><span class="og-title">输出与打包</span><span class="og-changed" hidden></span><span class="og-sum" id="outSum"></span></summary>
+          <summary><span class="og-title">命名与打包</span><span class="og-changed" hidden></span><span class="og-sum" id="outSum"></span></summary>
           <div class="og-body">
             <div class="opt-row">
               <div class="opt">
-                <label>输出方式</label>
+                <label for="optPrefix">文件名前缀</label>
+                <input id="optPrefix" type="text" placeholder="保留原名">
+              </div>
+              <div class="opt">
+                <label for="optMode">输出方式</label>
                 <select id="optMode">
                   <option value="pack" selected>整包一个文件（推荐）</option>
                   <option value="single">每支笔刷单独文件</option>
                 </select>
               </div>
               <div class="opt">
-                <label>输出形式</label>
+                <label for="optPack">输出形式</label>
                 <select id="optPack">
                   <option value="zip" selected>自动打包</option>
                   <option value="files">直接输出文件</option>
                 </select>
               </div>
               <div class="opt">
-                <label>每 N 支一个包</label>
+                <label for="optBatchN">每 N 支一个包</label>
                 <select id="optBatchN">
                   <option value="0" selected>不拆分（全部一个包）</option>
                   <option value="20">20 支/包</option>
@@ -363,14 +367,14 @@
                 </select>
               </div>
               <div class="opt">
-                <label>大输出自动分卷（>200MB）</label>
+                <label for="optAutoBatch">大输出自动分卷（>200MB）</label>
                 <select id="optAutoBatch">
                   <option value="1" selected>是（自动拆成多个 ZIP）</option>
                   <option value="0">否（单文件）</option>
                 </select>
               </div>
               <div class="opt">
-                <label>ZIP 内按来源分文件夹</label>
+                <label for="optGroup">ZIP 内按来源分文件夹</label>
                 <select id="optGroup">
                   <option value="0" selected>否（扁平，方便导入）</option>
                   <option value="1">是（ZIP 内按来源分文件夹）</option>
@@ -378,7 +382,7 @@
                 <div class="hint" id="optGroupHint">选「每支笔刷单独文件」后可用</div>
               </div>
               <div class="opt">
-                <label>附带参数对比页</label>
+                <label for="optCompareReport">附带参数对比页</label>
                 <select id="optCompareReport">
                   <option value="0" selected>不生成（默认）</option>
                   <option value="1">生成 参数对比.html</option>
@@ -409,7 +413,7 @@
         </div>
       </div>
       <div class="pt-right">
-        <input id="brushSearch" class="pt-search" type="search" placeholder="搜索笔刷名称…" autocomplete="off">
+        <input id="brushSearch" class="pt-search" type="search" aria-label="搜索笔刷名称" placeholder="搜索笔刷" autocomplete="off">
         <button id="btnInvertSel" type="button" class="btn tiny ghost" title="反选当前列表中的笔刷">反选</button>
       </div>
     </div>
@@ -418,7 +422,7 @@
       <div class="empty-icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/><path d="M19 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h6"/></svg>
       </div>
-      <div class="empty-title">暂无已加载笔刷</div>
+      <div class="empty-title">未导入笔刷</div>
     </section>
   </section>
   </div>
@@ -495,7 +499,7 @@
       <div class="step-title"><h2>导出</h2></div>
     </div>
     <div id="exportRow" class="export-row card" hidden>
-      <div id="saveDirectoryControls" class="outpath inline" hidden><button id="btnSaveDirectory" class="btn ghost">选择保存目录</button> <span id="saveDirectoryText">选择一次，后续保存复用该目录</span></div>
+      <div id="saveDirectoryControls" class="outpath inline" hidden><button id="btnSaveDirectory" class="btn ghost">选择保存目录</button> <span id="saveDirectoryText">未设置保存目录</span></div>
     </div>
     <div id="outPath" class="outpath">输出位置：<span id="outPathText">转换后显示保存目录</span></div>
     <section id="resultPanel" class="outpath" style="display:none">
@@ -511,6 +515,20 @@
     </section>
     <div id="precheck" class="outpath" style="display:none"></div>
   </section>
+  <details class="glossary" id="brushTerms">
+    <summary><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 6C9 4 5 4 2 5v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1Zm0 0v14"/></svg>名词解释</summary>
+    <dl>
+      <div><dt>笔尖</dt><dd>笔印的形状，最大边长限制的是图片分辨率而不是线宽。</dd></div>
+      <div><dt>纹理</dt><dd>笔迹里的颗粒或纸纹。同一笔尖换种纹理，质感也会变。</dd></div>
+      <div><dt>间距</dt><dd>连续两个笔印相隔多远。调小更连贯，调大更像印章。</dd></div>
+      <div><dt>压感</dt><dd>用力轻重对粗细、浓淡等参数的影响。</dd></div>
+      <div><dt>流量</dt><dd>每次笔印带出的墨量。调低后，多次重叠才会变浓。</dd></div>
+      <div><dt>不透明度</dt><dd>笔迹遮住底色的程度。数值越低，底色越明显。</dd></div>
+      <div><dt>原生双笔</dt><dd>主笔和副笔分别保留，由目标软件一起绘制。</dd></div>
+      <div><dt>兼容合成</dt><dd>把两层笔尖合成一个，不能再分别调整主副笔。</dd></div>
+      <div><dt>烘焙</dt><dd>需要时把效果固定在笔尖图里，相应参数不能再单独调。</dd></div>
+    </dl>
+  </details>
   <div id="progress" class="progress hidden"><div class="bar"></div><span class="ptext"></span></div>
 </main>
 
@@ -669,6 +687,190 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
+
+JPEG progressive decoder / jpeg-js 0.4.4
+来源：https://github.com/jpeg-js/jpeg-js/blob/v0.4.4/lib/decoder.js
+文件：core/jpeg.js 中的 ProgressiveImage，由上游解码器裁剪网络接口、增加严格边界检查，并通过 Uint8Array 封装。
+沿用上面的 jpeg-js 包 BSD-3-Clause 声明，解码器原始文件另附许可证：
+Copyright 2011 notmasteryet
+Licensed under the Apache License, Version 2.0.
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
 
 Electron 31.7.7 — MIT
 仅 Windows 发行使用。Chromium 和 Node.js 的各自许可见运行时随附的 LICENSE.electron.txt / LICENSES.chromium.html 等声明。

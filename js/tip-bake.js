@@ -330,6 +330,42 @@
       return out;
     }
   
+    // Adobe Texture > Scale is a percentage of the pattern's original
+    // dimensions. A 10 px PAT at 100% tiles five times across a 50 px
+    // brush, whether its embedded tip image has 50 or 256 pixels.
+    // This is a nominal-size static stamp, not canvas phase or pressure.
+    function abrTileForStamp(tex, w, h, brush) {
+      const diameter = Math.max(1, brush.abrPatternDiameter);
+      const scale = brush.textureScale;
+      if (!Number.isFinite(diameter) || !(scale >= 0.01 && scale <= 10) ||
+          brush.textureRotation || Math.max(tex.w, tex.h) * scale > diameter) return null;
+      const step = diameter / (Math.max(w, h) * scale);
+      const periodX = tex.w / step, periodY = tex.h / step;
+      // Keep the existing full-pattern fallback when a tile is larger
+      // than the brush (unknown crop/phase), or too fine to resolve.
+      if (periodX < 2 || periodY < 2) return null;
+      if (step <= 1) return { ...tex, periodX, periodY };
+
+      // A sparse point sample can hit the same source column on every
+      // repeat. Filter the tile once before shrinking, not on every stamp
+      // pixel. Keep fractional periods separate to avoid accumulating drift.
+      const tw = Math.round(periodX), th = Math.round(periodY);
+      const gray = new Uint8Array(tw * th);
+      for (let y = 0; y < th; y++) {
+        const y0 = Math.floor(y * tex.h / th), y1 = Math.floor((y + 1) * tex.h / th);
+        for (let x = 0; x < tw; x++) {
+          const x0 = Math.floor(x * tex.w / tw), x1 = Math.floor((x + 1) * tex.w / tw);
+          let total = 0;
+          for (let iy = y0; iy < y1; iy++) {
+            const base = iy * tex.w;
+            for (let ix = x0; ix < x1; ix++) total += tex.gray[base + ix];
+          }
+          gray[y * tw + x] = Math.round(total / ((y1 - y0) * (x1 - x0)));
+        }
+      }
+      return { w: tw, h: th, gray, periodX, periodY };
+    }
+
     /* 用源笔刷的真实纹理（ABR 图案 / Procreate Grain）烘焙；没有真实像素时保持原样，
        不生成程序化噪声（伪造纹理会让笔刷图案偏离原笔刷）。 */
     function bakeTextureIntoRGBA(rgba, w, h, brush, strength, tone, alphaFloor) {
@@ -356,8 +392,13 @@
       const rotRad = brush && brush.textureRotationIsRadians ? -rotRaw
         : (Math.abs(rotRaw) <= 1 ? rotRaw * Math.PI * 2 : rotRaw * Math.PI / 180);
       const useRot = Math.abs(rotRad) > 1e-4;
-      const minDepth = brush && brush.grainDepthMinimum !== undefined && brush.grainDepthMinimum > 0
-        ? Math.max(0, Math.min(1, brush.grainDepthMinimum)) : 0.15;
+      // Photoshop minimumDepth limits dynamic Depth (e.g. with pressure); it is
+      // not the minimum alpha of dark pattern pixels. For an ABR stamp baked
+      // statically for BRU, use the source's nominal Depth (k) with our usual
+      // pixel floor. In particular 100% minimum + 100% depth must not erase
+      // the pattern. Leave legacy floors for other callers and sources intact.
+      const floorInput = brush && !brush.abrDepthControlFloor ? brush.grainDepthMinimum : undefined;
+      const minDepth = floorInput > 0 ? Math.max(0, Math.min(1, floorInput)) : 0.15;
       const invScale = useScale ? 1 / scale : 1;
       /* 【第400轮（作者：Lead）】alphaFloor：烘焙至少要保留多少笔尖 alpha。
          先空扫一遍拿实际保留率 ratio，再按 s=(1-floor)/(1-ratio) 等比减弱衰减后写盘，
@@ -366,7 +407,8 @@
       const __floor = Number.isFinite(alphaFloor) ? Math.max(0.05, Math.min(1, alphaFloor)) : 1;
       const cosR = useRot ? Math.cos(rotRad) : 1, sinR = useRot ? Math.sin(rotRad) : 0;
       const cx = (w - 1) / 2, cy = (h - 1) / 2;
-      const tw = tex.w, th = tex.h, texGray = tex.gray;
+      const tile = brush.abrPatternDiameter ? abrTileForStamp(tex, w, h, brush) : null;
+      const { w: tw, h: th, gray: texGray } = tile || tex;
       const maxW = Math.max(1, w), maxH = Math.max(1, h);
       // 预计算 256 级灰度→调制系数查找表，消除循环内 toneCurve 分支与重复乘加
       const factorTable = new Float64Array(256);
@@ -376,7 +418,10 @@
       }
       // 无旋转时预计算 x/y 纹理坐标映射，消除两遍扫描里的全部浮点除法与取模
       let txMap = null, tyRowMap = null;
-      if (!useRot) {
+      if (tile) {
+        txMap = Int32Array.from({ length: w }, (_, x) => Math.floor((x + 0.5) * tw / tile.periodX) % tw);
+        tyRowMap = Int32Array.from({ length: h }, (_, y) => (Math.floor((y + 0.5) * th / tile.periodY) % th) * tw);
+      } else if (!useRot) {
         txMap = new Int32Array(w);
         for (let x = 0; x < w; x++) {
           let tx = Math.floor(x * tw / maxW * invScale);

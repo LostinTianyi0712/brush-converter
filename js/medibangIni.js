@@ -46,9 +46,11 @@
     return entries;
   }
 
-  function decodeBitmap(files, name) {
-    if (!files || !name) return null;
-    const cand = files[name] || files['brush_bitmap/' + name] || files['brush_bitmap\\' + name];
+  function bitmapFile(files, name) {
+    return files && name ? files[name] || files['brush_bitmap/' + name] || files['brush_bitmap\\' + name] : null;
+  }
+
+  function decodeBitmap(cand) {
     if (!cand) return null;
     try {
       if (png.isPng(cand)) {
@@ -71,8 +73,8 @@
       const opacity = Math.max(0, Math.min(1, num(e.opacity, 1)));
       const type = (e.type || 'program').toLowerCase();
       const isBitmap = type.indexOf('bitmap') === 0;
-      let tip = null;
-      if (isBitmap && e.bitmapFile) tip = decodeBitmap(files, e.bitmapFile);
+      const bitmap = isBitmap && e.bitmapFile ? bitmapFile(files, e.bitmapFile) : null;
+      const tip = decodeBitmap(bitmap);
       const minRatio = width > 0 ? Math.max(0, Math.min(1, minW / width)) : 0;
       let bs = null;
       let bsBytes = null;
@@ -114,6 +116,8 @@
            脚本整份消失）。这两份快照让写侧能「只覆盖自己算的键、其余原样带回」。 */
         _medibangEntry: Object.assign({}, e),
         _medibangScript: bsBytes || null,
+        _medibangBitmap: tip ? bitmap : null,
+        _medibangTipState: tip ? util.brushFingerprint({ tip }) : undefined,
         source: 'medibang'
       });
     }
@@ -170,21 +174,27 @@
     opts = opts || {};
     const lines = ['[General]', 'activeIndex=0', 'version=1', ''];
     const images = [];
+    const warnings = [];
     const usedNames = Object.create(null);
     let idx = 0;
     for (const b of (brushList || [])) {
-      const name = sanitize(b.name || ('brush ' + (idx + 1)));
+      const srcEntry = b._medibangEntry || null;
+      const label = b.name || ('brush ' + (idx + 1));
+      const name = srcEntry ? String(label).replace(/[\r\n]/g, '_') : sanitize(label);
       const size = Math.max(1, Math.min(5000, Math.round(b.sizePx || 30)));
       const min = Math.max(0, Math.min(size, Math.round(size * (b.minSizeRatio === undefined ? 0 : b.minSizeRatio))));
       const opacity = Math.max(0, Math.min(1, b.opacity === undefined ? 1 : b.opacity));
       const tip = b.tip;
-      const srcEntry = b._medibangEntry || null;
       const srcScript = b._medibangScript || null;
-      /* 源是「程序笔刷」且脚本还在手上：保持 program 类型并把原脚本写回，
-         这样脚本里的动态参数不会因为「转成一张位图」而全部消失。
-         convert 的 makeMediBangIniPack 会给程序笔刷合成笔尖，这里以源类型为准。 */
-      const srcIsProgram = !!(srcEntry && /^program/i.test(String(srcEntry.type || '')) && srcScript);
-      const isBitmap = !srcIsProgram && !!(tip && tip.rgba);
+      const srcType = srcEntry && srcEntry.type || null;
+      // These native engines already have exact Brush2.ini identifiers. A
+      // synthesized preview must not convert e.g. water/eraser to bitmap.
+      const isBitmap = srcType ? /^bitmap/i.test(srcType) : !!(tip && tip.rgba);
+      const origWidth = srcEntry ? Math.max(1, Math.min(5000, num(srcEntry.width, 10))) : null;
+      const origMin = srcEntry ? Math.max(0, Math.min(origWidth, num(srcEntry.min, 0))) : null;
+      const keepWidth = srcEntry && Math.round(origWidth) === b.sizePx;
+      const keepMin = keepWidth && Math.abs(origMin / origWidth - (b.minSizeRatio || 0)) <= 1e-9;
+      const keepOpacity = srcEntry && opacity === Math.max(0, Math.min(1, num(srcEntry.opacity, 1)));
       const sec = [String(idx)];
       const push = function (k, v) { sec.push(k + '=' + v); };
       const written = Object.create(null);
@@ -199,10 +209,10 @@
       };
       lines.push('[' + idx + ']');
       put('name', name);
-      put('type', isBitmap ? 'bitmap' : 'program');
-      put('width', String(size));
-      put('min', String(min));
-      put('opacity', String(Math.round(opacity * 100) / 100));
+      put('type', srcType || (isBitmap ? 'bitmap' : 'program'));
+      put('width', keepWidth && srcEntry.width !== undefined ? srcEntry.width : String(size));
+      put('min', keepMin && srcEntry.min !== undefined ? srcEntry.min : String(min));
+      put('opacity', keepOpacity && srcEntry.opacity !== undefined ? srcEntry.opacity : String(Math.round(opacity * 100) / 100));
       put('pSize', (b.pressureSize === undefined ? b.pressure : b.pressureSize) ? 'true' : 'false');
       put('pAlpha', b.pressureOpacity ? 'true' : 'false');
       if (isBitmap) {
@@ -211,19 +221,26 @@
         if (usedNames[file]) file = 'brushconv_' + (idx + 1) + '.png';
         usedNames[file] = true;
         put('bitmapFile', file);
-        images.push({ name: 'brush_bitmap/' + file, data: png.encode(tip.w, tip.h, tip.rgba) });
-      } else if (srcIsProgram) {
+        if (b._medibangBitmap && b._medibangTipState === util.brushFingerprint({ tip })) {
+          images.push({ name: 'brush_bitmap/' + file, data: new Uint8Array(b._medibangBitmap) });
+        } else if (tip && tip.rgba && (!srcType || b._medibangBitmap)) {
+          images.push({ name: 'brush_bitmap/' + file, data: png.encode(tip.w, tip.h, tip.rgba) });
+        } else {
+          warnings.push(name + '：MediBang 原笔刷缺少位图原档，只保留原类型和图像引用。');
+        }
+      } else if (srcScript) {
         const want = b._medibang && b._medibang.script ? sanitizeFile(b._medibang.script) : null;
         let file = want && !usedNames[want] ? want : 'brushconv_' + (idx + 1) + '.bs';
         if (usedNames[file]) file = 'brushconv_' + (idx + 1) + '.bs';
         usedNames[file] = true;
         put('script', file);
         images.push({ name: 'brush_script/' + file, data: new Uint8Array(srcScript) });
-      } else {
-        put('script', 'brushconv_' + (idx + 1) + '.bs');
+      } else if (srcEntry && srcEntry.script) {
+        put('script', sanitizeFile(srcEntry.script));
+        warnings.push(name + '：MediBang 原笔刷缺少 .bs 脚本，只保留原类型和脚本引用。');
       }
       /* 源条目的其余键：先按源里的原始顺序带回，再补齐缺失的默认值 */
-      const defaults = isBitmap ? KEY_DEFAULTS_BITMAP : KEY_DEFAULTS_PROGRAM;
+      const defaults = srcEntry ? {} : isBitmap ? KEY_DEFAULTS_BITMAP : KEY_DEFAULTS_PROGRAM;
       if (srcEntry) {
         for (const k of Object.keys(srcEntry)) {
           if (COMPUTED_KEYS.indexOf(k) >= 0 || written[k]) continue;
@@ -231,7 +248,7 @@
         }
       }
       for (const k of Object.keys(defaults)) if (!written[k]) put(k, defaults[k]);
-      if (!written.cloudId) put('cloudId', String(-1 - idx));
+      if (!srcEntry && !written.cloudId) put('cloudId', String(-1 - idx));
       lines.push(sec.slice(1).join('\n'));
       lines.push('');
       idx++;
@@ -248,7 +265,7 @@
       }
     }
     const bytes = zip.write(files);
-    return { bytes: bytes, count: idx, fileName: ((opts.name && sanitize(opts.name)) || 'MediBang笔刷') + '_云笔刷包.zip' };
+    return { bytes: bytes, count: idx, warnings: warnings, fileName: ((opts.name && sanitize(opts.name)) || 'MediBang笔刷') + '_云笔刷包.zip' };
   }
 
   const api = { isIni, parseIni, writeIniPack, parseIniEntries, parseBsScript };

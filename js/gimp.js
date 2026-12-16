@@ -127,6 +127,7 @@
       const h = readHeader(bytes, pos);
       if (!h) { warnings.push('第 ' + (i + 1) + ' 个 GIH 笔刷头损坏，已停止'); break; }
       const tip = toTip(bytes, h, warnings);
+      if (!tip) break; // Don't treat a truncated last cell as a complete native pipe.
       const fallback = (pipeName || (fileName || '').replace(/\.[^.]+$/, '')) + '-' + (i + 1);
       const name = h.name || fallback;
       const cell = brushOf(h, tip, name);
@@ -149,13 +150,35 @@
     /* 头部参数表随管道一起保存：写回时要按源 token 原样还原
        （sel0/step/dim/cols/rows/placement/未知项），不再一律套常量模板。 */
     const params = parsePipeParams(line2);
-    const rawGroup = { bytes: bytes, count: brushes.length, name: pipeName, line2: line2, params: params, cellW: cellW, cellH: cellH };
+    const rawGroup = { bytes: bytes, count: brushes.length, declaredCount: count, name: pipeName, line2: line2, params: params, cellW: cellW, cellH: cellH, cellsStart: z + 1 };
     brushes.forEach(function (b, index) {
       b._rawFile = bytes; b._rawKind = 'gih';
       b._rawGroup = rawGroup; b._rawGroupIndex = index;
       b._rawBrushState = util.brushFingerprint(b);
     });
     return { brushes: brushes, warnings: warnings, pipeName: pipeName, scatterPipe: scatterPipe };
+  }
+
+  // GIH can contain differently sized GBRs. Edit the big-endian spacing
+  // fields directly instead of rebuilding/cropping any frame. The separate
+  // "step" header token is not the brush spacing GIMP loads from the first GBR.
+  function patchGihSpacing(group, spacing) {
+    const src = group.bytes;
+    let pos = group.cellsStart;
+    if (!src || !Number.isInteger(pos)) return null;
+    const fields = [];
+    for (let i = 0; i < group.declaredCount; i++) {
+      const h = readHeader(src, pos);
+      if (!h || h.version !== 2) return null;
+      fields.push(pos + 24);
+      pos = h.dataStart + h.width * h.height * h.bpp;
+      if (pos > src.length) return null;
+    }
+    const out = new Uint8Array(src);
+    const view = new DataView(out.buffer);
+    const value = Math.max(1, Math.min(1000, Math.round(spacing)));
+    for (const field of fields) view.setUint32(field, value, false);
+    return out;
   }
 
   function cstr(str) {
@@ -282,18 +305,9 @@
         case 'cellheight': if (!sameLayout) v = String(h); break;
         case 'step': v = String(spacing); break;
         case 'sel0': v = String(sel); break;
-        default:
-          if (/^rank\d+$/.test(tok.key)) {
-            /* rank0 是第 0 维的 cell 数：1 维 pipe 时等于 cell 数。
-               多维 pipe（存在 rank1..）在 cell 数不变时原样保留，变了就压成 1 维。 */
-            if (!sameLayout) {
-              if (tok.key === 'rank0') v = String(n);
-              else continue;                                  /* 多维维度作废 */
-            }
-          } else if ((tok.key === 'cols' || tok.key === 'rows') && !sameLayout) {
-            v = '1';
-          }
-          break;
+        // A source header is only used when all cells retain their order.
+        // Pixel dimensions may change without changing the selection axes.
+        default: break;
       }
       out.push(tok.key + ':' + v);
     }
@@ -313,11 +327,11 @@
     /* 整组同源的 pipe 头部：每个 cell 都来自同一个 _rawGroup、下标对齐、数量不变才算「同源」 */
     const g0 = brushes[0] && brushes[0]._rawGroup;
     let srcParams = null;
-    if (g0 && g0.params && g0.count === n && brushes.every(function (b, i) {
+    if (g0 && g0.params && g0.count === g0.declaredCount && g0.count === n && brushes.every(function (b, i) {
       return b && b._rawGroup === g0 && b._rawGroupIndex === i;
     })) srcParams = g0.params;
     const sameLayout = !!srcParams && Number(g0.cellW) === w && Number(g0.cellH) === h;
-    const srcSel = srcParams && srcParams.map.sel0 && /^(incremental|angular|velocity|random|pressure|xtilt|ytilt)$/.test(srcParams.map.sel0)
+    const srcSel = srcParams && srcParams.map.sel0 && /^(constant|incremental|angular|velocity|random|pressure|xtilt|ytilt)$/.test(srcParams.map.sel0)
       ? srcParams.map.sel0 : null;
     const sel = (opts && typeof opts.sel === 'string') ? opts.sel : (srcSel || 'incremental');
     /* step（管道踏步）与 cell 的 spacing 是两个字段：源里 step:0 表示不指定，
@@ -399,7 +413,7 @@
     return cells;
   }
 
-  const api = { isGbr, parseGbr, parseGih, writeGbr, writeGih, scatterCells };
+  const api = { isGbr, parseGbr, parseGih, writeGbr, writeGih, patchGihSpacing, scatterCells };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { gimp: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

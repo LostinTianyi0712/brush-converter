@@ -258,7 +258,20 @@
     return Math.max(0, Math.min(10, bruToProcreateSpacingPct(brush) / (100 * PROCREATE_SPACING_SCALE)));
   }
 
-  function sizeArchiveParams(brush) {
+  // Photoshop's minimum diameter is a pressure endpoint, not a width
+  // floor for the short axis. When the two conflict, move the floor r
+  // into pressure strength: D*(1-(1-r)*(1-q)) = D*(r+(1-r)*q).
+  // q is the pressure curve output. Do not turn a zero Rndn into an
+  // invisible dab, or a weak positive response into our reader's off band.
+  function abrPressureGeometry(brush) {
+    if (brush.source !== 'abr' || !brush.pressureSize || brush.dynamicsControlSize !== 2) return null;
+    const r = brush.minSizeRatio;
+    if (!Number.isFinite(r) || r > 1 || !Number.isFinite(brush.roundness) ||
+        !(brush.roundness > 0 && brush.roundness < 100 * r) || (r >= 0.95 && r < 1)) return null;
+    return {strength:1 - r};
+  }
+
+  function sizeArchiveParams(brush, abrGeometry) {
     const spacing = plotSpacingForBrush(brush);
     const limit = 1 + 15 * Math.min(1, spacing / 0.02);
     const size = typeof brush.sizePx === 'number' && isFinite(brush.sizePx) && brush.sizePx > 0 ? brush.sizePx : 100;
@@ -270,6 +283,10 @@
     const curveFloor = pixel && brush.kritaCurves && brush.kritaCurves.Size && brush.minSizeRatio === pixel.floor;
     const ratio = curveFloor ? 0 : Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.05 : brush.minSizeRatio));
     const minMax = PROCREATE_CALIB.MIN_UNCLAMPED_MAX_SIZE;
+    if (abrGeometry) {
+      const high = Math.max(minMax, targetHigh);
+      return { paintSize:targetHigh / high, maxSize:high, minSize:0 };
+    }
     // 保持 maxSize >= minMax 并按 nativeSizeDiameter 公式反解 paintSize，避免小笔径被 Procreate 下限钳位。
     const carry = brush._carriedProcreateGrain;
     if (brush.source === 'bru' && (!carry || carry.keepBruSizeFloor) && targetHigh < minMax && limit >= minMax) {
@@ -1135,10 +1152,18 @@
   // Ambiguous, mixed or larger ZIPs retain the existing expansion path.
   function folderLibraryMembers(entries) {
     if (!entries.length || entries.length > 128) return null;
-    const members = [], seen = new Set(), groups = new Map();
+    const members = [], seen = new Set(), groups = new Map(), markers = new Set();
     // detect() runs on the UI thread. Never read a member's data here.
     let total = 0;
     for (const entry of entries) {
+      // ZIP repackers may include a zero-byte Set/ record. Keep the
+      // library boundary instead of expanding its brushes as loose files.
+      if (entry.dir) {
+        if (entry.method !== 0 || entry.size !== 0 || entry.compSize !== 0 || entry.crc !== 0 ||
+            (entry.flags & ~0x800) || markers.has(entry.name)) return null;
+        markers.add(entry.name);
+        continue;
+      }
       total += entry.size;
       const match = /^([^/]+)\/([^/]+)\.brush$/i.exec(entry.name);
       if (!match || entry.dir || entry.method !== 0 || entry.compSize !== entry.size ||
@@ -1152,7 +1177,9 @@
       seen.add(file);
       members.push({ group, stem, entry });
     }
-    return members;
+    // Only redundant markers qualify, not empty, nested or aliased sets.
+    for (const group of groups.values()) markers.delete(group + '/');
+    return markers.size ? null : members;
   }
 
   // Only parseSteps may adopt a brush. Validate each nested ZIP, its
@@ -1743,7 +1770,13 @@
   // The native Pencil controls are independent of the normalized Size/
   // Opacity switches. A weak nonzero value may already look “off” there.
   // Keep Touch, tilt, random, curves, response speeds and unknown keys intact.
+  // Procreate 5.4.15: both roundness endpoints 1 are the native 0%
+  // Pressure Roundness setting. The Tilt Roundness fields are independent.
+  const NEUTRAL_PRESSURE_ROUNDNESS = {
+    dynamicsPressureShapeRoundness:1, dynamicsPressureShapeRoundnessMinimum:1
+  };
   const NATIVE_PENCIL_OFF = {
+    ...NEUTRAL_PRESSURE_ROUNDNESS,
     dynamicsPressureSize:0, dynamicsPressureOpacity:0, dynamicsPressureOpacityTransfer:0,
     dynamicsPressureMix:0, dynamicsPressureBleed:0, dynamicsPressureResponse:0, dynamicsPressureSmoothing:0,
     dynamicsPressureHue:0, dynamicsPressureSaturation:0, dynamicsPressureBrightness:0,
@@ -1761,9 +1794,108 @@
     return false;
   }
 
+  function nativeRebuildUneditedPressureParams(brush, opts) {
+    if (brush.source !== 'procreate' || !(opts.fidelity === false || opts.forceRebuild) ||
+        opts.pressure !== undefined || /^(on|off)$/.test(opts.pressureMode) ||
+        opts.pressureCurve !== undefined || opts.pressureCurves !== undefined) return null;
+    const p = validatedNativeParams(brush._rawArchive);
+    return p && !p.brushConvBruExtra && !p.brushConvGoPressure ? p : null;
+  }
+
+  // A native brush's size floor affects BOTH axes, and the separate Pencil
+  // influence changes pressure response before that floor. A rebuild must
+  // not replace the latter with 100% and put the full light-pressure diameter
+  // in minSize: that can thicken the short axis even at full pressure.
+  function nativeRebuildPressureGeometry(brush, opts, p) {
+    if (!p || opts.spacingOverride > 0) return null;
+    const before = brush._rawNormalized;
+    if (!before || !['maxSizePx','minSizeRatio','roundness','pressureSize','spacingPct'].every(k => brush[k] === before[k]))
+      return null;
+    const scale = opts.sizeScale === undefined ? 1 : opts.sizeScale;
+    if (!Number.isFinite(scale) || !(scale > 0) || !(before.sizePx > 0) ||
+        brush.sizePx !== before.sizePx * scale) return null;
+    if (!['minSize','maxSize','paintSize','shapeRoundness','dynamicsPressureSize','plotSpacing'].every(k => Number.isFinite(p[k])) ||
+        !(p.dynamicsPressureSize > 0.05 && p.dynamicsPressureSize < 1) || p.minSize < 0 || p.maxSize <= p.minSize ||
+        p.paintSize <= 0 || p.paintSize > 1 || p.shapeRoundness < 0 || p.shapeRoundness > 1 || p.plotSpacing < 0 ||
+        Math.abs(p.plotSpacing - plotSpacingForBrush(brush)) > 1e-7) return null;
+    const maxSize = p.maxSize * scale, minSize = p.minSize * scale;
+    const limit = 1 + 15 * Math.min(1, plotSpacingForBrush(brush) / 0.02);
+    if (p.maxSize > limit || maxSize > limit ||
+        (scale !== 1 && maxSize < PROCREATE_CALIB.MIN_UNCLAMPED_MAX_SIZE)) return null;
+    return { paintSize:p.paintSize, maxSize, minSize,
+      shapeRoundness:p.shapeRoundness, pressure:p.dynamicsPressureSize };
+  }
+
+  // Pencil influence (including 0% and 100%) does not define the opacity
+  // slider's range. Preserve the whole native tuple on an unedited rebuild,
+  // even if its current value hits the reader's 1% nominal opacity floor.
+  function nativeRebuildPressureOpacity(brush, p) {
+    const before = brush._rawNormalized;
+    if (!p || !before || !['opacity','minOpacityRatio','pressureOpacity'].every(k => brush[k] === before[k]) ||
+        !['dynamicsPressureOpacity','minOpacity','maxOpacity','paintOpacity'].every(k =>
+          Number.isFinite(p[k]) && p[k] >= 0 && p[k] <= 1) ||
+        p.minOpacity > p.maxOpacity) return null;
+    const nominal = p.minOpacity + (p.maxOpacity - p.minOpacity) * p.paintOpacity;
+    if (!Number.isFinite(brush.opacity) || Math.abs(Math.max(0.01, nominal) - brush.opacity) > 1e-7) return null;
+    return { minOpacity:p.minOpacity, maxOpacity:p.maxOpacity, paintOpacity:p.paintOpacity,
+      strength:p.dynamicsPressureOpacity };
+  }
+
+  // Procreate's signed Dynamics > Speed > Size is independent of Pencil
+  // pressure. The shared model remains nonnegative for foreign formats;
+  // recover a valid negative setting only when regenerating its own archive.
+  function nativeRebuildSpeedSize(brush, opts) {
+    if (brush.source !== 'procreate' || !(opts.fidelity === false || opts.forceRebuild) ||
+        brush._rawNormalized?.speedSizeDyn !== 0 || brush.speedSizeDyn !== 0 ||
+        !(brush._params?.dynamicsSpeedSize < 0)) return undefined;
+    const p = validatedNativeParams(brush._rawArchive);
+    if (p && !p.brushConvBruExtra && !p.brushConvGoPressure &&
+        Number.isFinite(p.dynamicsSpeedSize) && p.dynamicsSpeedSize >= -1 && p.dynamicsSpeedSize < 0)
+      return p.dynamicsSpeedSize;
+    return undefined;
+  }
+
+  // Rendering mode is a native tuple, separate from Flow, Pencil and
+  // blend-mode enums. Rebuilding the same format must preserve the whole
+  // tuple, not replace it with the foreign-output default or infer a mode.
+  function nativeRebuildRendering(brush, opts) {
+    if (brush.source !== 'procreate' || !(opts.fidelity === false || opts.forceRebuild)) return null;
+    const p = validatedNativeParams(brush._rawArchive);
+    return p && typeof p.renderingMaxTransfer === 'boolean' &&
+      typeof p.renderingModulatedTransfer === 'boolean' &&
+      typeof p.renderingRecursiveMixing === 'boolean' ? p : null;
+  }
+
+  // 只有真实原生档上的正常流量轴才接受通用流量编辑；回转标记与外来来源走原规则。
+  function nativeGlazedFlowBase(brush) {
+    const before = brush._rawNormalized;
+    if (brush.source !== 'procreate' || !Number.isFinite(before?.dynamicsGlazedFlow) ||
+        !(before.dynamicsGlazedFlow > 0 && before.dynamicsGlazedFlow <= 1) ||
+        brush._nativeArchiveBackup || brush._nativeArchiveRestore || brush._carriedProcreateGrain || brush._pcScalarRestore)
+      return null;
+    const native = validatedNativeParams(brush._rawArchive);
+    if (!native || native.dynamicsGlazedFlow !== before.dynamicsGlazedFlow ||
+        Object.keys(native).some(k => /^brushConv/i.test(k))) return null;
+    return {flowPct:before.flowPct, importedFromABR:native.importedFromABR};
+  }
+
+  function editedNativeGlazedFlow(brush) {
+    const before = brush._rawNormalized, value = brush.flowPct;
+    if (!before || !Number.isFinite(value) || value < 0.01 || value > 1 || value === before.flowPct ||
+        brush.dynamicsGlazedFlow !== before.dynamicsGlazedFlow) return undefined;
+    const base = nativeGlazedFlowBase(brush);
+    return base ? {value, importedFromABR:base.importedFromABR} : undefined;
+  }
+
   function archiveParams(brush, opts) {
     const D = defaultsApi.defaults();
     const fromGoPaint = brush.source === 'gopaint' && brush.gopaintProps;
+    const kritaOffset = brush.source === 'krita' && brush.hasTexture && brush._grainRgba?.rgba?.length &&
+      !opts.noTextureBake && brush._kritaTextureOffset;
+    // Krita offsets are independent; Procreate has only one switch. Do not
+    // replace template/explicit output preferences for missing or unequal axes.
+    const kritaOffsetJitter = kritaOffset && typeof kritaOffset.x === 'boolean' && kritaOffset.x === kritaOffset.y
+      ? (typeof brush.textureOffsetJitter === 'boolean' ? brush.textureOffsetJitter : kritaOffset.x) : undefined;
     const goReturn = brush.source === 'procreate' && brush._params && brush._params.brushConvGoPressure === '1';
     const useStoredFloor = goReturn && Number.isFinite(brush._goPaintSizeFloor) && brush._rawNormalized &&
       brush.minSizeRatio === brush._rawNormalized.minSizeRatio;
@@ -1772,7 +1904,12 @@
     const scaled = brush.source === 'bru' && brush.pressureSize && opts.pressure === undefined &&
       brush._pcScaledPencilSize?.diameter === brush.sizePx ? brush._pcScaledPencilSize : null;
     const floor = scaled ? scaled.floor : useStoredFloor ? brush._goPaintSizeFloor : undefined;
-    const sizeParams = sizeArchiveParams(floor === undefined ? brush : {...brush, minSizeRatio:floor});
+    const abrGeometry = abrPressureGeometry(brush);
+    const nativePressure = nativeRebuildUneditedPressureParams(brush, opts);
+    const nativeGeometry = nativeRebuildPressureGeometry(brush, opts, nativePressure);
+    const nativeOpacity = nativeRebuildPressureOpacity(brush, nativePressure);
+    const nativeRendering = nativeRebuildRendering(brush, opts);
+    const sizeParams = nativeGeometry || sizeArchiveParams(floor === undefined ? brush : {...brush, minSizeRatio:floor}, abrGeometry);
     // 对应百分比滑块近似换算，不推断笔压曲线、负向含义或流量控制。
     function strength(active, goKey, pcKey) {
       if (!active) return 0;
@@ -1813,17 +1950,18 @@
       paintSize: sizeParams.paintSize,
       maxSize: sizeParams.maxSize,
       minSize: sizeParams.minSize,
-      maxOpacity: outMaxOpacity,
-      paintOpacity: 1,
-      renderingMaxTransfer: bruLowOp ? false : D.renderingMaxTransfer,
-      renderingModulatedTransfer: bruLowOp ? false : D.renderingModulatedTransfer,
-      renderingRecursiveMixing: bruLowOp ? true : D.renderingRecursiveMixing,
+      maxOpacity: nativeOpacity ? nativeOpacity.maxOpacity : outMaxOpacity,
+      paintOpacity: nativeOpacity ? nativeOpacity.paintOpacity : 1,
+      renderingMaxTransfer: nativeRendering?.renderingMaxTransfer ?? (bruLowOp ? false : D.renderingMaxTransfer),
+      renderingModulatedTransfer: nativeRendering?.renderingModulatedTransfer ?? (bruLowOp ? false : D.renderingModulatedTransfer),
+      renderingRecursiveMixing: nativeRendering?.renderingRecursiveMixing ?? (bruLowOp ? true : D.renderingRecursiveMixing),
       // Procreate 间距允许 >100%（印章笔样本 121%），不要钳到 100；
       // 第342轮实测点距 = √2 × D × plotSpacing，故写回时除以 √2 与跨格式 1.0×D 对齐；
       // 画世界链条/花边等大片透明留白笔尖按有效内容包围盒占比折算，避免 Procreate 拉稀断开。
       plotSpacing: plotSpacingForBrush(brush),
       // PS 圆度 0% 是合法值（扁线），不要抬到 5%
-      shapeRoundness: roundnessArchiveParam(brush, {low:sizeParams.minSize, high:sizeParams.maxSize, slider:sizeParams.paintSize}),
+      shapeRoundness: nativeGeometry ? nativeGeometry.shapeRoundness :
+        roundnessArchiveParam(brush, {low:sizeParams.minSize, high:sizeParams.maxSize, slider:sizeParams.paintSize}),
       shapeAngle: ((brush.angle || 0) * Math.PI / 180),
       shapeRotation: directionParams.shapeRotation,
       shapeAzimuth: directionParams.shapeAzimuth,
@@ -1894,9 +2032,11 @@
         !brush.bruProceduralTip && !brush._bruSyntheticShape && !brush._bruGrainInTip && !brush._carriedProcreateGrain,
       shapeOrientation: 1,
       previewSize: 0.08,
-      dynamicsPressureSize: strength((brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) &&
-        !bruFullMinSizeNoop(brush), 'pencilPressureSize', 'dynamicsPressureSize'),
-      dynamicsPressureOpacity: strength(brush.pressureOpacity, 'pencilPressureAlpha', 'dynamicsPressureOpacity'),
+      dynamicsPressureSize: abrGeometry ? abrGeometry.strength : nativeGeometry ? nativeGeometry.pressure :
+        strength((brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) &&
+          !bruFullMinSizeNoop(brush), 'pencilPressureSize', 'dynamicsPressureSize'),
+      dynamicsPressureOpacity: nativeOpacity ? nativeOpacity.strength :
+        strength(brush.pressureOpacity, 'pencilPressureAlpha', 'dynamicsPressureOpacity'),
       dynamicsJitterSize: Math.max(0, Math.min(1, (brush.sizeJitterPct || 0) / 100)),
       dynamicsJitterOpacity: Math.max(0, Math.min(1, (brush.opacityJitterPct || 0) / 100)),
       jitterShapeRoundness: (function () {
@@ -1906,15 +2046,23 @@
         }
         return Math.max(0, Math.min(1, (brush.roundnessJitterPct || 0) / 100));
       })(),
-      dynamicsPressureShapeRoundnessMinimum: brush.minRoundnessRatio === undefined ? D.dynamicsPressureShapeRoundnessMinimum : Math.max(0, Math.min(1, brush.minRoundnessRatio)),
+      // A PS preset can store a roundness floor while that axis is explicitly off.
+      // Do not use such dormant values for Procreate's Pressure Roundness control.
+      // Keep active, jitter-only, and unclassified (older) source records unchanged.
+      dynamicsPressureShapeRoundnessMinimum:
+        brush.minRoundnessRatio === undefined ||
+        (brush.source === 'abr' && brush.dynamicsControlRoundness === 0 && brush.roundnessJitterPct === 0)
+          ? D.dynamicsPressureShapeRoundnessMinimum
+          : Math.max(0, Math.min(1, brush.minRoundnessRatio)),
       dynamicsTiltSize: Math.max(0, Math.min(1, brush.tiltSizeDyn === undefined ? Math.max((brush.tiltJitterPct || 0) / 100, brush.dynamicsControlSize === 3 ? 1 - (brush.minSizeRatio === undefined ? 0 : brush.minSizeRatio) : 0) : brush.tiltSizeDyn)),
       dynamicsTiltOpacity: Math.max(0, Math.min(1, brush.tiltOpacityDyn === undefined ? (brush.dynamicsControlOpacity === 3 ? 1 - (brush.minOpacityRatio === undefined ? 0 : brush.minOpacityRatio) : 0) : brush.tiltOpacityDyn)),
       dynamicsTiltAngle: Math.max(0, Math.min(1, Math.max(brush.tiltAngleDyn || 0, brush.dynamicsControlAngle === 3 ? (brush.angleJitterDeg || 0) / 180 : 0))),
       // Procreate 5.4.15 实测标定（第342轮）：1=UI 0%（不压扁），0=UI -100%（触摸下压成 2px 细线）。
       dynamicsTiltShapeRoundness: 1 - Math.max(0, Math.min(1, Math.max(brush.tiltRoundnessDyn || 0, brush.dynamicsControlRoundness === 3 ? (brush.roundnessJitterPct || 0) / 100 : 0))),
-      dynamicsSpeedSize: Math.max(0, Math.min(1, brush.speedSizeDyn || 0)),
+      dynamicsSpeedSize: nativeRebuildSpeedSize(brush, opts) ?? Math.max(0, Math.min(1, brush.speedSizeDyn || 0)),
       dynamicsSpeedOpacity: Math.max(0, Math.min(1, brush.speedOpacityDyn || 0)),
-      minOpacity: brush.pressureOpacity && !opacityCurveFloor ? outMaxOpacity * (brush.minOpacityRatio === undefined ? 0 : Math.max(0, Math.min(1, brush.minOpacityRatio))) : 0,
+      minOpacity: nativeOpacity ? nativeOpacity.minOpacity :
+        brush.pressureOpacity && !opacityCurveFloor ? outMaxOpacity * (brush.minOpacityRatio === undefined ? 0 : Math.max(0, Math.min(1, brush.minOpacityRatio))) : 0,
       grainDepth: brush.hasTexture ? Math.max(0, Math.min(1, brush.textureDepth === undefined ? (brush.grainStrength === undefined ? 0.6 : brush.grainStrength) : brush.textureDepth)) : 0,
       /* 【第198轮】画世界纹理层与 PS 纹理都按画布坐标采样，对应 Procreate 的「纹理化」颗粒
          （textureApplication=1；鱼鱼鱼/吹石样本里背景质感、杂色纹理、质感叠加这类全是 1）。
@@ -1929,6 +2077,7 @@
         return 1;
       })(),
       textureInverted: !!brush.textureInverted,
+      ...(kritaOffsetJitter === undefined ? {} : {textureOffsetJitter:kritaOffsetJitter}),
       // Use the existing cross-engine 1% floor for explicit BRU zero as
       // well. Only an absent value should fall through to the 100% default.
       dynamicsGlazedFlow: (brush.dynamicsGlazedFlow === undefined && Number.isFinite(brush.flowPct) && brush.flowPct < 1 &&
@@ -1991,6 +2140,12 @@
       if(fgBgDynOverride > 0 && (key === 'jitterSecondary' || key === 'jitterStrokeSecondary')) return;
       params[nativeFields[key]]=brush[key];
     });
+    // 流量别名显式更改且原生键未动时，别让后者的旧快照盖回去。
+    const flowEdit = editedNativeGlazedFlow(brush);
+    if (flowEdit) {
+      params.dynamicsGlazedFlow = flowEdit.value;
+      if (typeof flowEdit.importedFromABR === 'boolean') params.importedFromABR = flowEdit.importedFromABR;
+    }
     if (brush._carriedProcreateGrain) {
       Object.assign(params, brush._carriedProcreateGrain.params);
       if (brush._carriedProcreateGrain.bundledShapePath) params.bundledShapePath = brush._carriedProcreateGrain.bundledShapePath;
@@ -2055,6 +2210,8 @@
         params.dynamicsPressureSizeSpeed = scaled.speed;
       }
     }
+    if (opts.pressure === false && brush.source === 'abr' && brush.dynamicsControlRoundness === 2)
+      Object.assign(params, NEUTRAL_PRESSURE_ROUNDNESS);
     if (opts.pressure === false && brush.source === 'procreate') {
       nativePencilOff(params, params);
       // Normalized HSV includes pressure. Rebuilding must not convert that
@@ -2333,6 +2490,18 @@
     return !!validatedNativeParams(rawBytes);
   }
 
+  // Existing SilicaBrush archives may carry a legacy scale below the
+  // current slider minimum. Only keep the parsed and unedited source value
+  // when retaining the original archive; a rebuilt or changed value is new.
+  function keepsLegacyTextureScale(brush, opts, min) {
+    if (brush.source !== 'procreate' || brush._bruTexParams || brush._bruExtra ||
+        opts?.fidelity === false || opts?.forceRebuild ||
+        !(brush.textureScale > 0 && brush.textureScale < min) ||
+        brush._rawNormalized?.textureScale !== brush.textureScale) return false;
+    const raw = validatedNativeParams(brush._rawArchive);
+    return !!raw && raw.textureScale === brush.textureScale;
+  }
+
   function unchanged(brush,opts) {
     opts=opts||{};
     function imageKept(bytes) { return !bytes || nativeGrayPng(readPngHeader(bytes)); }
@@ -2390,6 +2559,7 @@
     if ('brushConvBruHollowColor' in params) mapping.hollowColor = ['brushConvBruHollowColor'];
     Object.keys(nativeFields).forEach(key=>{mapping[key]=[nativeFields[key]];});
     Object.keys(mapping).forEach(function(key){if(brush[key]!==before[key])mapping[key].forEach(k=>{changes[k]=params[k];});});
+    if (editedNativeGlazedFlow(brush) !== undefined) changes.dynamicsGlazedFlow = params.dynamicsGlazedFlow;
     if (brush.smoothingStrength !== before.smoothingStrength) {
       changes.plotMovingAverageStabilization = 0;
       changes.plotFFTSmoothingAmount = 0;
@@ -2763,10 +2933,11 @@
       slots.forEach(function (slot, i) {
         if (omitted.has(i)) return;
         if (slot.grains) for (const grain of slot.grains) opts._onGrainWrite(...grain);
-        const stem = set.list[i].name;
+        // 内部名称可含斜杠、冒号或重复空格；只有 ZIP 叶子名在这里按文件规则清洗。
+        const stem = util.fileBase(set.list[i].name, { fallback:'brush_' + String(i + 1).padStart(3, '0') });
         const safe = stem.startsWith('.') || /^__MACOSX$/i.test(stem) ? '_' + stem : stem;
         const name = names(set.name + '/' + safe, '.brush');
-        if (name !== set.name + '/' + stem + '.brush') warnings.add('已处理隐藏或重名的笔刷文件名。');
+        if (name !== set.name + '/' + set.list[i].name + '.brush') warnings.add('已处理隐藏、不安全或重名的笔刷文件名。');
         members.push({ name, data:slot.data });
       });
     }
@@ -2795,8 +2966,8 @@
   }
 
   const api = { isProcreate, folderLibraryMembers, writeFolderLibraryAsync, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
-    nativePairCandidates, plotSpacingForBrush, nativePlotJitter, plotJitterForBrush,
-    unchanged, isValidNativeArchive, validatedNativeParams, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, dualBlendCodes,
+    nativePairCandidates, plotSpacingForBrush, nativePlotJitter, plotJitterForBrush, abrPressureGeometry,
+    unchanged, isValidNativeArchive, validatedNativeParams, keepsLegacyTextureScale, nativeGlazedFlowBase, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, dualBlendCodes,
     orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, isShadedRgbaBruTip, bruCoverage, bruMaskTip, opaqueLightShape, PROCREATE_CALIB };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { procreate: api });

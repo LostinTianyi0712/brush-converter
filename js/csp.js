@@ -75,6 +75,11 @@
 
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
+  // CSP writes 0.1 for a 0.1% manual gap (e.g. SAH_BrushSmear), not 1%.
+  function modelSpacing(interval) {
+    return Number.isFinite(interval) && interval > 0 ? clamp(interval, 0.1, 1000) : 10;
+  }
+
   // Native CSP 5.1.5 exports: ABR 90deg -> BrushRotation 270,
   // ABR 45deg -> 315. CSP uses the opposite angular direction.
   function modelAngle(rotation) { return ((360 - rotation) % 360 + 360) % 360; }
@@ -94,7 +99,7 @@
       dualSizeUnit: unit,
       dualFlowPct: typeof v.DualFlow === 'number' ? clamp(v.DualFlow / 100, 0, 1) : 1,
       dualHardness: typeof v.DualHardness === 'number' ? clamp(v.DualHardness / 100, 0, 1) : 1,
-      dualSpacingPct: typeof v.DualInterval === 'number' ? clamp(v.DualInterval, 1, 1000) : 10,
+      dualSpacingPct: modelSpacing(v.DualInterval),
       dualThickness: typeof v.DualThickness === 'number' ? clamp(v.DualThickness, 1, 100) : 100,
       dualAngle: typeof v.DualRotation === 'number' ? modelAngle(v.DualRotation) : 0,
       dualCompositeMode: typeof v.DualBrushCompositeMode === 'number' ? v.DualBrushCompositeMode : 0,
@@ -127,6 +132,20 @@
     const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
     const flags = dv.getUint32(8, false), min = dv.getUint32(12, false);
     return { pressure: (flags & 0x10) !== 0, min: clamp(min / 100, 0, 1) };
+  }
+
+  // 实样 SAH_BrushSmear (Manager 136)：这是纯数字的固定间距效应块。
+  // 只识别验证过的布局、控制字和两点线性图；不猜未识别的编码，也不跨软件解读。
+  function knownNativeIntervalEffector(blob) {
+    if (!(blob instanceof Uint8Array) || blob.length !== 88) return false;
+    const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    const u = at => dv.getUint32(at, false);
+    return u(0) === 44 && u(4) === 496 && u(8) === 208 && u(12) === 100 &&
+      u(16) === 0 && u(20) <= 100 && u(24) <= 100 && u(28) === 0 &&
+      u(32) === 44 && u(36) === 0 && u(40) === 100 &&
+      u(44) === 12 && u(48) === 2 && u(52) === 16 &&
+      dv.getFloat64(56, false) === 0 && dv.getFloat64(64, false) === 0 &&
+      dv.getFloat64(72, false) === 1 && dv.getFloat64(80, false) === 1;
   }
 
   /* 【第417轮（作者：Lead）】CSP 压力曲线：`Manager.PressureGraph` 的编码。
@@ -178,6 +197,27 @@
     return out;
   }
 
+  // CSP「飘带」只用于图案笔尖；喷涂时开关可能保留但不生效。
+  // https://help.clip-studio.com/en-us/manual_en/810_subtools/S.htm
+  function cspRibbonEnabled(v, prefix) {
+    const on = x => x === 1 || x === true || x === '1';
+    const spray = v[prefix + 'UseSpray'];
+    return on(v[prefix + 'Ribbon']) && on(v[prefix + 'UsePatternImage']) &&
+      (spray === 0 || spray === false || spray === '0');
+  }
+
+  // 副笔及伴随 JSON 只摘取报告用的原生开关，不据此生成目标软件的动态。
+  function cspReportStroke(v, prefix) {
+    const auto = v[prefix + 'AutoIntervalType'];
+    const adjust = v[prefix + 'AdjustFlowByInterval'];
+    const continuous = v[prefix + 'ContinuousPlot'];
+    const stroke = {};
+    if (Number.isInteger(auto)) stroke.autoIntervalType = auto;
+    if (adjust === 0 || adjust === 1) stroke.adjustFlowByInterval = adjust;
+    if (continuous === 0 || continuous === 1) stroke.continuousPlot = continuous;
+    return Object.keys(stroke).length ? stroke : null;
+  }
+
   function readExtraCspFields(v, clamp) {
     if (!v) return {};
     const taperIn = !!v.BrushUseIn, taperOut = !!v.BrushUseOut;
@@ -193,7 +233,12 @@
     const sprayOn = !!v.BrushUseSpray && (Number(v.BrushSprayDensity) || 0) > 1;
     const sprayCnt = sprayOn && typeof v.BrushSprayDensity === 'number' ? clamp(Math.round(v.BrushSprayDensity), 1, 16) : 1;
     const texRot = typeof v.TextureRotate === 'number' && v.TextureRotate ? v.TextureRotate * Math.PI / 180 : 0;
+    const dualActive = Number(v.UseDualBrush) === 1;
+    const dualStroke = dualActive && cspReportStroke(v, 'Dual');
     return {
+      cspRibbon: cspRibbonEnabled(v, 'Brush'),
+      cspDualRibbon: dualActive && cspRibbonEnabled(v, 'Dual'),
+      ...(dualStroke ? { _cspDualStroke: dualStroke } : {}),
       taperOn: taperIn || taperOut,
       taperStartLength: taperIn && typeof v.BrushInLength === 'number' ? v.BrushInLength : 0,
       taperEndLength: taperOut && typeof v.BrushOutLength === 'number' ? v.BrushOutLength : 0,
@@ -212,7 +257,7 @@
     };
   }
 
-  function parseSut(bytes, fileName) {
+  function parseSut(bytes, fileName, options) {
     const warnings = [];
     const db = sqlite.read(bytes);
     const manager = sqlite.getTable(db, 'Manager');
@@ -266,13 +311,13 @@
 
     const nodes = nodeTable ? nodeTable.rows : [];
     const node = nodes.length ? nodes[0] : null;
-    const baseName = (node && decodeText(node.NodeName)) || (fileName || 'csp').replace(/\.[^.]+$/, '');
+    const fallbackName = (fileName || 'csp').replace(/\.[^.]+$/, '');
+    const baseName = (node && decodeText(node.NodeName)) || fallbackName;
 
     const brushes = [];
-    /* CSP 的 Variant 表通常是「当前 + 初始」两份仅 VariantID 不同的参数拷贝
-       （Node.NodeVariantID / NodeInitVariantID 各引用一行）。参数完全相同的行
-       只出 1 支，避免自产 SUT/MTD 回读时笔刷翻倍（#285）；参数不同的行视为
-       真·多变体，各出 1 支并保留 #n 命名。 */
+    /* 一个 Node 表示一个子工具：NodeVariantID 是当前设置，NodeInitVariantID 是重置设置。
+       即使参数不同，初始行也不是第二支笔。只在无可读 Node 链接的旧档或明确请求
+       初始配置对照时，按 Variant 的设置去重。 */
     function variantSignature(v) {
       const parts = [];
       for (const col of variantTable.columns) {
@@ -287,22 +332,35 @@
       }
       return parts.join('|');
     }
-    const uniqueVariants = [];
+    const selections = [];
     const seenSig = {};
     /* 未初始化的骨架行（如 NodeInitVariantID 指向的备份槽：BrushSize/Opacity 全为 NULL）
        不是笔刷，不能当成第二支（「三角 ok」曾因此读成 #1/#2）。 */
     const usable = variantTable.rows.filter(function (v) { return !(v.BrushSize == null && v.Opacity == null); });
-    for (const v of (usable.length ? usable : variantTable.rows)) {
-      const s = variantSignature(v);
-      if (seenSig[s]) continue;
-      seenSig[s] = true;
-      uniqueVariants.push(v);
+    if (!(options && options.includeInitialVariants)) {
+      const byId = new Map(usable.filter(v => v.VariantID != null).map(v => [v.VariantID, v]));
+      nodes.forEach(function (n, nodeIndex) {
+        const row = byId.get(n.NodeVariantID);
+        if (row) selections.push({ row, nodeIndex, name: decodeText(n.NodeName) || fallbackName });
+      });
+      if (selections.length && selections.length < nodes.length) {
+        warnings.push('CSP 有子工具的当前设置缺失；未把初始设置当成另一支笔刷');
+      }
+    }
+    if (!selections.length) {
+      for (const v of (usable.length ? usable : variantTable.rows)) {
+        const s = variantSignature(v);
+        if (seenSig[s]) continue;
+        seenSig[s] = true;
+        selections.push({ row: v });
+      }
     }
     const legacyPatterns = legacyMaterials.filter(function (e) { return e.role === 'pattern'; });
     const legacyTextures = legacyMaterials.filter(function (e) { return e.role === 'texture'; });
     const legacyNonTex = legacyMaterials.filter(function (e) { return e.role !== 'texture'; });
-    const variantTotal = uniqueVariants.length;
-    uniqueVariants.forEach(function (v, idx) {
+    selections.forEach(function (selection, idx) {
+      const v = selection.row;
+      const brushName = selection.name || (selections.length > 1 ? baseName + ' #' + (idx + 1) : baseName);
       const tipPath = cspMaterial.referencePath(v.BrushPatternImageArray);
       const texturePath = cspMaterial.referencePath(v.TextureImage);
       const dualTipPath = cspMaterial.referencePath(v.DualPatternImageArray);
@@ -325,7 +383,7 @@
       if (dualFields.dualOn && dualFields.dualBrush) {
         const db = dualFields.dualBrush;
         dualFields.dualSubBrush = {
-          name: (variantTotal > 1 ? baseName + ' #' + (idx + 1) : baseName) + ' (副)',
+          name: brushName + ' (副)',
           tip: db.tip || null,
           sizePx: db.diameter || 30,
           spacingPct: db.spacing || 10,
@@ -343,8 +401,7 @@
       if (unit === 1) sizePx = sizeRaw * 10; // percent-ish unit -> rough px
       sizePx = clamp(sizePx, 1, 4000);
       // Native CSP exports preserve 1% as BrushInterval=1, not a fraction.
-      const interval = typeof v.BrushInterval === 'number' ? v.BrushInterval : 10;
-      const spacingPct = clamp(interval || 10, 1, 1000);
+      const spacingPct = modelSpacing(v.BrushInterval);
       const opacityBase = typeof v.Opacity === 'number' ? v.Opacity / 100 : 1;
       const flow = typeof v.BrushFlow === 'number' ? v.BrushFlow / 100 : 1;
       const hardness = typeof v.BrushHardness === 'number' ? clamp(v.BrushHardness / 100, 0, 1) : 1;
@@ -355,7 +412,7 @@
       const hasSizeDynamics = sizeFx.pressure;
       const hasOpacityDynamics = opacityFx.pressure;
       brushes.push(Object.assign({
-        name: variantTotal > 1 ? baseName + ' #' + (idx + 1) : baseName,
+        name: brushName,
         tip: tip,
         hasTexture: !!(textureMaterial && textureMaterial.mask),
         _patternPixels: textureMaterial ? textureMaterial.mask : null,
@@ -377,7 +434,17 @@
         source: 'csp',
         cspVersion: version,
         // 回写原生 SUT 时用于定位这一支对应的 Variant 行（同一 SUT 的“当前/初始”副本）
-        _rawSutVariantId: v.VariantID
+        _rawSutVariantId: v.VariantID,
+        _rawSutNodeIndex: selection.nodeIndex,
+        // 只保留本变体的原生标量；不把未标定的控制码猜成其他软件的动态。
+        _cspStroke: {
+          angle: modelAngle(rotation), spacingPct: spacingPct,
+          rotationEffector: v.BrushRotationEffector, rotationRandomScale: v.BrushRotationRandomScale,
+          autoIntervalType: v.BrushAutoIntervalType, interval: v.BrushInterval,
+          adjustFlowByInterval: v.BrushAdjustFlowByInterval, continuousPlot: v.BrushContinuousPlot,
+          ...(version === 136 && v.BrushAutoIntervalType === 0 && knownNativeIntervalEffector(v.BrushIntervalEffector)
+            ? { intervalEffector: v.BrushIntervalEffector, pressureSize: hasSizeDynamics, pressureOpacity: hasOpacityDynamics } : {})
+        }
       }, readExtraCspFields(v, clamp), dualFields));
     });
     return { brushes: brushes, warnings: warnings };
@@ -398,13 +465,12 @@
   /* Build brushes from an already-loaded decrypted dump:
      `json` = params.json content (object or string),
      `tips` = array aligned with json.materials, each {w,h,rgba} or null. */
-  function parseDecryptedAssets(json, tips, fallbackName) {
+  function parseDecryptedAssets(json, tips, fallbackName, options) {
     if (json && (json instanceof Uint8Array || (typeof Buffer !== 'undefined' && Buffer.isBuffer && Buffer.isBuffer(json)))) {
       json = util.utf8Decode(json);
     }
     if (typeof json === 'string') json = JSON.parse(json);
     const warnings = [];
-    const rootDir = '';
     const brushName = String(json.brush_name || fallbackName || 'csp').trim();
     warnings.push('CSP 笔尖来自解密目录的真实材质（不再是加密 layer 的近似）');
     tips = Array.isArray(tips) ? tips : [];
@@ -413,31 +479,49 @@
 
     const variants = Array.isArray(json.variants) ? json.variants : [];
     if (!variants.length) throw new Error('解密目录里没有 Variant 参数');
-    // 与 parseSut 一致：「当前+初始」相同参数拷贝只出 1 支（#285）
+    // 有原始 SUT 的当前配置 ID 时，不能把伴随文件的重置配置当成笔刷。
+    const variantId = variant => variant?.params?.VariantID ?? variant?.variant_id;
+    const wanted = options && options.currentVariantIds;
+    const active = wanted && wanted.length && wanted.every(id => variants.some(v => variantId(v) === id))
+      ? wanted.map(id => variants.find(v => variantId(v) === id)) : variants;
     const uniqueVariants = [];
     const seenSig = {};
-    for (const variant of variants) {
+    for (const variant of active) {
       const p = (variant && variant.params) || {};
       const sigParts = [];
       Object.keys(p).sort().forEach(function (k) {
-        if (k === 'VariantID') return;
+        if (k === 'VariantID' || k === '_PW_ID') return;
         sigParts.push(k + '=' + JSON.stringify(p[k]));
       });
       const s = sigParts.join('|');
-      if (seenSig[s]) continue;
+      if (active === variants && seenSig[s]) continue;
       seenSig[s] = true;
       uniqueVariants.push(variant);
+    }
+    function findReferencedTip(ref) {
+      const items = ref && Array.isArray(ref.items) ? ref.items : [];
+      const referenced = [];
+      for (const item of items) {
+        const key = String(item);
+        if (!key) continue;
+        const hit = materials.findIndex(function (m) {
+          const cat = m && m.catalog_path ? String(m.catalog_path) : '';
+          return cat && (key.indexOf(cat) >= 0 || cat.indexOf(key) >= 0);
+        });
+        if (hit >= 0 && tips[hit] && referenced.indexOf(hit) < 0) referenced.push(hit);
+      }
+      if (referenced.length > 1) warnings.push('CSP 变体含多个图案材质，转换时使用其中第一个作为笔尖');
+      return referenced.length ? tips[referenced[0]] : null;
     }
     const variantTotal = uniqueVariants.length;
     const brushes = [];
     uniqueVariants.forEach(function (variant, idx) {
-      const p = variant.params || {};
+      const p = variant?.params || {};
       const rawSize = typeof p.BrushSize === 'number' ? p.BrushSize : 80;
       let sizePx = rawSize;
       if (p.BrushSizeUnit === 1) sizePx = rawSize * 10;
       sizePx = clamp(sizePx, 1, 4000);
-      const interval = typeof p.BrushInterval === 'number' ? p.BrushInterval : 10;
-      const spacingPct = clamp(interval || 10, 1, 1000);
+      const spacingPct = modelSpacing(p.BrushInterval);
       const opacityBase = typeof p.Opacity === 'number' ? p.Opacity / 100 : 1;
       const flow = typeof p.BrushFlow === 'number' ? p.BrushFlow / 100 : 1;
       const hardness = typeof p.BrushHardness === 'number' ? clamp(p.BrushHardness / 100, 0, 1) : 1;
@@ -447,24 +531,20 @@
       const flowCurve = p.BrushFlowEffector && Array.isArray(p.BrushFlowEffector.curve) ? p.BrushFlowEffector.curve.length : 0;
       const hasSizeDynamics = sizeCurve > 2;
       const hasOpacityDynamics = flowCurve > 2;
-      let tip = null;
-      const items = (p.BrushPatternImageArray && Array.isArray(p.BrushPatternImageArray.items))
-        ? p.BrushPatternImageArray.items : [];
-      const referenced = [];
-      for (const item of items) {
-        const key = String(item);
-        const hit = materials.findIndex(function (m) {
-          const cat = m && m.catalog_path ? String(m.catalog_path) : '';
-          return cat && (key.indexOf(cat) >= 0 || cat.indexOf(key) >= 0);
-        });
-        if (hit >= 0 && tips[hit]) { if (referenced.indexOf(hit) < 0) referenced.push(hit); }
-      }
-      if (referenced.length) tip = tips[referenced[0]];
-      if (!tip) {
+      let tip = p.BrushUsePatternImage === 0 ? null : findReferencedTip(p.BrushPatternImageArray);
+      if (!tip && p.BrushUsePatternImage !== 0) {
         const pool = tips.filter(Boolean);
         if (pool.length) tip = pool[idx % pool.length];
       }
-      if (referenced.length > 1) warnings.push('CSP 变体含多个图案材质，转换时使用其中第一个作为笔尖');
+      const stroke = cspReportStroke(p, 'Brush');
+      const dual = readDualFields(p, clamp);
+      if (dual.dualBrush && dual.dualUsePattern) {
+        const dualTip = findReferencedTip(p.DualPatternImageArray);
+        if (dualTip) {
+          dual.dualTip = dualTip;
+          dual.dualBrush.tip = dualTip;
+        }
+      }
       brushes.push(Object.assign({
         name: variantTotal > 1 ? brushName + ' #' + (idx + 1) : brushName,
         tip: tip,
@@ -481,14 +561,16 @@
         pressureOpacity: hasOpacityDynamics,
         minOpacityRatio: hasOpacityDynamics ? 0.3 : 1,
         source: 'csp-decrypted',
-        cspVersion: json.manager && json.manager.Version
-      }, readExtraCspFields(p, clamp), readDualFields(variant, clamp)));
+        cspVersion: json.manager && json.manager.Version,
+        ...(stroke ? { _cspStroke: stroke } : {}),
+        _rawSutVariantId: variantId(variant)
+      }, readExtraCspFields(p, clamp), dual));
     });
     return { brushes: brushes, warnings: warnings };
   }
 
   /* Read a decrypted dump folder from disk (desktop / node only). */
-  function parseDecrypted(dir) {
+  function parseDecrypted(dir, options) {
     if (!isNode) throw new Error('解密目录解析仅在桌面版可用');
     let paramsPath = dir;
     if (!/\.json$/i.test(dir)) {
@@ -504,7 +586,7 @@
       if (!prev || !prev.file) return null;
       return readTipPng(nodePath.join(rootDir, prev.file.replace(/\//g, nodePath.sep)));
     });
-    return parseDecryptedAssets(json, tips, nodePath.basename(rootDir));
+    return parseDecryptedAssets(json, tips, nodePath.basename(rootDir), options);
   }
 
   /** Locate the decrypted dump for a .sut even when the folder name differs
@@ -544,7 +626,7 @@
   }
 
   const api = {
-    decodePressureGraph, encodePressureGraph, isSut, parseSut, parseDecrypted, parseDecryptedAssets, hasDecrypted, findDecryptedFor, readTar };
+    decodePressureGraph, encodePressureGraph, knownNativeIntervalEffector, isSut, parseSut, parseDecrypted, parseDecryptedAssets, hasDecrypted, findDecryptedFor, readTar };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { csp: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

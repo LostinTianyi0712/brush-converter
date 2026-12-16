@@ -500,6 +500,7 @@
       const cdBri = desc.unitValue(desc.getItem(preset, 'Brgh'));
       const cdPur = desc.unitValue(desc.getItem(preset, 'purity'));
       const useTexture = desc.getItem(preset, 'useTexture');
+      const textureCoverage = desc.getItem(preset, 'TxtC');
       const textureInverted = desc.getItem(preset, 'InvT') === true;
       // #56：纹理混合模式（PS「模式」下拉，BlnM 枚举），原样保留字符串
       const texBlend = desc.getItem(preset, 'textureBlendMode');
@@ -646,6 +647,9 @@
         textureScale: texScale === undefined ? undefined : texScale / 100,
         textureBrightness: texBright === undefined ? undefined : texBright,
         textureContrast: texContrast === undefined ? undefined : texContrast,
+        // 保留原始布尔，包括显式 false；不推断其它软件的纹理坐标。
+        abrTextureCoverage: typeof textureCoverage === 'boolean' ? textureCoverage : undefined,
+        _abrNativeTextureMode: !!(texBlend && texBlend.type === 'enum' && texBlend.typeId === 'BlnM'),
         textureInverted: textureInverted,
         // #56：BlnM 枚举原值（'hght'/'Mltp'/'Nrml'…），跨格式映射见 convert 报告
         textureBlendMode: texBlend && texBlend.type === 'enum' && typeof texBlend.value === 'string' ? texBlend.value : undefined,
@@ -699,8 +703,16 @@
           brush.computed = computed;
           brush.className = cls;
           brush.tipStyle = 'auto';
-          if (computed) computedCount++;
-          else if (cls === 'dTips' && inner) {
+          if (computed) {
+            computedCount++;
+            const hardness = desc.getItem(inner, 'Hrdn');
+            const diameter = desc.getItem(inner, 'Dmtr');
+            if (desc.getItem(inner, 'sampledData') === undefined &&
+                hardness?.unit === '#Prc' && Number.isFinite(hardness.value) && hardness.value >= 0 && hardness.value <= 100 &&
+                diameter?.unit === '#Pxl' && Number.isFinite(diameter.value) && diameter.value > 0) {
+              brush._abrComputedMain = { interpolate: desc.getItem(inner, 'Intr') !== false };
+            }
+          } else if (cls === 'dTips' && inner) {
             // dTips = PS 侵蚀笔尖（type=0，含高度图）/ 喷枪笔尖（type=1，无高度图）。
             // 样本：应图马文件夹 154 支。高度图 = gridSize² × float32 LE，0..1 行主序。
             const dunit = function (k) { return desc.unitValue(desc.getItem(inner, k)); };
@@ -766,14 +778,20 @@
           brush.dualBlendMode = brush.dualBrush.blend;
           const du = String(brush.dualBrush.uuid || '').toLowerCase();
           const de = du ? tipByUuid.get(du) : null;
-          if (de && de.tip) { brush.dualTip = de.tip; usedTips.add(du); }
-          else if (!du) {
-            const secondary = desc.getItem(desc.getItem(preset, 'dualBrush'), 'Brsh');
+          const secondary = desc.getItem(desc.getItem(preset, 'dualBrush'), 'Brsh');
+          if (de && de.tip) {
+            brush.dualTip = de.tip;
+            usedTips.add(du);
+            if (brush._abrComputedMain && secondary?.classId === 'sampledBrush' && de.tip.bpp === 1 && de.body) {
+              brush._abrSampledDualUuid = du;
+            }
+          } else if (!du) {
             const hardness = desc.unitValue(desc.getItem(secondary, 'Hrdn'));
             if (secondary && secondary.classId === 'computedBrush' &&
                 desc.getItem(secondary, 'sampledData') === undefined &&
                 Number.isFinite(hardness) && hardness >= 0 && hardness <= 100 &&
                 Number.isFinite(brush.dualBrush.diameter) && brush.dualBrush.diameter > 0) {
+              brush._abrComputedDual = { interpolate: desc.getItem(secondary, 'Intr') !== false, hardness: hardness / 100 };
               brush.dualBrush.hardness = hardness / 100;
               brush.dualTip = computedDualTip(brush.dualBrush.hardness);
               computedDualCount++;
@@ -799,7 +817,7 @@
         } catch (e) { /* 保留失败不影响正常转换 */ }
         if (pattBlockData) brush._pattBlock = pattBlockData;
         if (brush.textureId || brush.textureName) {
-          brush._patternRecord = patternRecords.find(function (r) { return (brush.textureId && r.id === brush.textureId) || (brush.textureName && r.name === brush.textureName); }) || null;
+          brush._patternRecord = findPatternRecord(patternRecords, brush.textureId, brush.textureName);
           if (brush._patternRecord) {
             const rr = brush._patternRecord;
             if (rr.planes && rr.planes.gray) {
@@ -1048,26 +1066,69 @@
     }
     unit('Angl', '#Ang', info.angle);
     unit('Rndn', '#Prc', info.roundness);
+    const hard = desc.getItem(sub, 'Hrdn');
+    if (it.rawPatchPaths?.includes('dualBrush.Brsh.Hrdn') && hard?.type === 'unit' && hard.unit === '#Prc') {
+      unit('Hrdn', '#Prc', info.hardness * 100);
+    }
     if (it.rawPatchPaths && it.rawPatchPaths.includes('dualBrush.BlnM')) {
       changes.push({path:['BlnM'], tag:'enum', data:_descEnum('BlnM', ir.DUAL_BLEND.toAbrEnum(it.dualBlend))});
     }
     return changes.length ? desc.patchDescriptor(raw, changes) : raw;
   }
 
+  // 局部只写已证实存在的原生散布字段。brVr 的控制源、渐隐和最小值不从模板补写。
+  function computedDualScatterPatches(it) {
+    const info = it.rawComputedDualScatter;
+    if (!info) return [];
+    const dual = desc.readDescriptor(it.rawDualObjc), sub = desc.getItem(dual, 'Brsh');
+    if (dual.classId !== 'dualBrush' || desc.getItem(dual, 'useDualBrush') !== true ||
+        sub?.classId !== 'computedBrush' || desc.getItem(sub, 'sampledData') !== undefined) return [];
+    const patches = [];
+    function field(node, key, tag) {
+      const items = node?.items?.filter(item => item.key === key);
+      return items?.length === 1 && items[0].tag === tag ? items[0].value : undefined;
+    }
+    for (const axis of ['useScatter', 'bothAxes']) {
+      const old = field(dual, axis, 'bool'), value = info[axis];
+      if (typeof old === 'boolean' && typeof value === 'boolean' && value !== old) {
+        patches.push({path:['dualBrush', axis], tag:'bool', data:_descBool(value)});
+      }
+    }
+    const oldCount = field(dual, 'Cnt ', 'doub');
+    if (Number.isFinite(oldCount) && Number.isInteger(info.count) &&
+        info.count >= 1 && info.count <= 100 && info.count !== oldCount) {
+      patches.push({path:['dualBrush', 'Cnt '], tag:'doub', data:_doube(info.count)});
+    }
+    for (const [name, value, limit] of [
+      ['scatterDynamics', info.scatterPct, 1000], ['countDynamics', info.countJitterPct, 100]
+    ]) {
+      const variation = field(dual, name, 'Objc'), old = field(variation, 'jitter', 'UntF');
+      if (variation?.classId === 'brVr' && old?.unit === '#Prc' && Number.isFinite(old.value) &&
+          Number.isFinite(value) && value >= 0 && value <= limit && value !== old.value) {
+        patches.push({path:['dualBrush', name, 'jitter'], tag:'UntF', data:_descUntF('#Prc', value)});
+      }
+    }
+    return patches;
+  }
+
   function buildDualObjc(o) {
     o = o || {};
     const blend = ir.DUAL_BLEND.toAbrEnum(o.blend, 'hMix');
-    const brsh = _descObjc('', 'sampledBrush', [
-      _descItem('Dmtr', 'UntF', _descUntF('#Pxl', Math.max(1, Math.round(o.diameter || 100)))),
+    const computed = o.computedDual;
+    const diameter = computed ? Math.min(5000, o.diameter) : Math.max(1, Math.round(o.diameter || 100));
+    const tip = [
+      _descItem('Dmtr', 'UntF', _descUntF('#Pxl', diameter)),
       _descItem('Angl', 'UntF', _descUntF('#Ang', o.angle || 0)),
       _descItem('Rndn', 'UntF', _descUntF('#Prc', o.roundness === undefined ? 100 : o.roundness)),
-      _descItem('Nm  ', 'TEXT', _descText(o.name || '第二支笔刷')),
+      computed ? _descItem('Hrdn', 'UntF', _descUntF('#Prc', o.hardness * 100))
+        : _descItem('Nm  ', 'TEXT', _descText(o.name || '第二支笔刷')),
       _descItem('Spcn', 'UntF', _descUntF('#Prc', clampAbrSpacing(o.spacing, !!o.allowSubOneSpacing))),
-      _descItem('Intr', 'bool', _descBool(true)),
+      _descItem('Intr', 'bool', _descBool(!computed || computed.interpolate)),
       _descItem('flipX', 'bool', _descBool(!!o.flipX)),
-      _descItem('flipY', 'bool', _descBool(!!o.flipY)),
-      _descItem('sampledData', 'TEXT', _descText(o.uuid || ''))
-    ]);
+      _descItem('flipY', 'bool', _descBool(!!o.flipY))
+    ];
+    if (!computed) tip.push(_descItem('sampledData', 'TEXT', _descText(o.uuid || '')));
+    const brsh = _descObjc('', computed ? 'computedBrush' : 'sampledBrush', tip);
     const items = [
       _descItem('useDualBrush', 'bool', _descBool(true)),
       _descItem('Flip', 'bool', _descBool(!!o.flip)),
@@ -1152,6 +1213,22 @@
 
   /* 生成一张 256×256 的 RGB 颗粒图案记录（复用 PS 导出的记录前缀，只换像素） */
   /* 把源 ABR 的 patt 块拆成单独图案记录（记录按 4 字节对齐） */
+  function findPatternRecord(records, id, name) {
+    // Photoshop's Txtr Idnt identifies the image; identical display names
+    // can refer to entirely different pixels. A missing ID match must not
+    // select an unrelated image even when its label matches.
+    if (id) return records.find(record => record.id === id) || null;
+    if (!name) return null;
+    // Older descriptors carrying only a name can resolve a unique label.
+    let match = null;
+    for (const record of records) {
+      if (record.name !== name) continue;
+      if (match) return null;
+      match = record;
+    }
+    return match;
+  }
+
   function splitPatternBlock(data) {
     return Array.from(patternSteps(data));
   }
@@ -1401,11 +1478,11 @@
   /* #56：纹理混合模式白名单（PS BlnM 常用 charID）。源值不在表内时回退默认，
      避免写出 PS 不认识的枚举导致预设被丢弃。 */
   const BLNM_MODES = ['Nrml', 'Dslv', 'Drkn', 'Mltp', 'CBrn', 'LBrn', 'Lghn', 'ScrN', 'Ovrl', 'SftL', 'HrdL', 'VlLt', 'LnrL', 'PnLt', 'HrdM', 'Dfrn', 'Excl', 'H   ', 'Strt', 'Colr', 'Lmns'];
-  function blnmMode(v, dflt) {
-    return typeof v === 'string' && BLNM_MODES.indexOf(v) >= 0 ? v : dflt;
+  function blnmMode(v, dflt, nativeTexture) {
+    return typeof v === 'string' && (BLNM_MODES.includes(v) || (nativeTexture && ir.hasNativeAbrTextureModeId(v))) ? v : dflt;
   }
 
-  function patchesFromFresh(raw,fresh,paths,textureBlend) {
+  function patchesFromFresh(raw,fresh,paths,textureBlend,nativeTexture) {
     const original=desc.readDescriptor(raw),target=desc.readDescriptor(fresh),patches=[],seen=new Set();
     for(const name of paths||[]){
       // 不用重建模板的默认值替换未知、关闭或有歧义的原生纹理模式。
@@ -1414,7 +1491,7 @@
         const toggles = original.items.filter(x => x.key === 'useTexture');
         const old = modes.length === 1 && modes[0].value;
         if (toggles.length !== 1 || toggles[0].value !== true || !old || old.type !== 'enum' ||
-            old.typeId !== 'BlnM' || !blnmMode(old.value) || !blnmMode(textureBlend)) continue;
+            old.typeId !== 'BlnM' || !blnmMode(old.value, undefined, nativeTexture) || !blnmMode(textureBlend, undefined, nativeTexture)) continue;
       }
       const steps=name.split('.');let a=original,b=target;
       for(let i=0;i<steps.length;i++){
@@ -1435,7 +1512,8 @@
     if (!items || !items.length) throw new Error('没有可写入 ABR 的笔刷');
     const valid = [];
     for (const it of items) {
-      if (it.w && it.h && it.gray && it.gray.length === it.w * it.h) valid.push(it);
+      if ((it.computedMain && it.noSample) ||
+          (it.w && it.h && it.gray && it.gray.length === it.w * it.h)) valid.push(it);
     }
     if (!valid.length) throw new Error('没有有效的笔尖像素');
 
@@ -1467,12 +1545,12 @@
        * 没有 sampledData 引用，samp 里也没有它的条目；我们按 tip 合成一条 500×500 灰度图，实测让样本从
        * 0B 涨到 250KB 量级（整包 41396B → 258056B），而这条样本**没有任何 desc 指向它**，纯属死重。
        * 判据由 convert.js 给出（noSample = 保留原 preset + 源无 rawSample + 笔尖未改），这里只管照办。 */
-      if (it.noSample) { presets.push({ it, uuid }); return; }
+      // 计算主笔只跳过自己的采样；明确替换的副笔位图仍需写出。
       // 原样样本：直接复用源 ABR 的采样条目字节（只重算长度派生字段），
       // 用于“部分导出也保留 PS 原版特性”
       const sampleKey = String(uuid).toLowerCase();
-      if (sampledUuids.has(sampleKey)) {
-        /* 共用样本：desc.sampledData 指同一个 uuid，只写一份 */
+      if (it.noSample || sampledUuids.has(sampleKey)) {
+        /* 无主采样，或此 uuid 已经写入。 */
       } else if (it.rawSample && it.rawSample.length > 320) {
         const body = new Uint8Array(it.rawSample);
         const entryLenRaw = body.length;
@@ -1585,23 +1663,23 @@
       const diameter = it.sizePx || Math.max(it.w, it.h);
       // sampledBrush + sampledData is what makes Photoshop use the actual
       // bitmap tip (a computedBrush preset paints a plain round dab instead).
-      const inner = _descObjc('', 'sampledBrush', [
+      const computed = it.computedMain;
+      const tipFields = [
         _descItem('Dmtr', 'UntF', _descUntF('#Pxl', diameter)),
         _descItem('Angl', 'UntF', _descUntF('#Ang', it.angle || 0)),
         _descItem('Rndn', 'UntF', _descUntF('#Prc', it.roundness === undefined ? 100 : it.roundness)),
-        _descItem('Nm  ', 'TEXT', _descText(it.name || '')),
+        // Hrdn 只属于计算笔尖；采样笔尖的边缘软硬已经由图像承担。
+        computed ? _descItem('Hrdn', 'UntF', _descUntF('#Prc', it.hardness * 100))
+          : _descItem('Nm  ', 'TEXT', _descText(it.name || '')),
         // PS 对 Spcn=0 的处理等于「间距关闭」：描边只在路径锚点盖章、实画断续。
         // 默认钳位 1–1000%；allowSubOneSpacing=true（如 CSP/优动漫）保留 0.01–1000%（≤0 仍钳到 1%）。
         _descItem('Spcn', 'UntF', _descUntF('#Prc', clampAbrSpacing(it.spacingPct, !!(optsFromArgs && optsFromArgs.allowSubOneSpacing)))),
-        _descItem('Intr', 'bool', _descBool(true)),
+        _descItem('Intr', 'bool', _descBool(!computed || computed.interpolate)),
         _descItem('flipX', 'bool', _descBool(!!it.brushFlipX)),
-        _descItem('flipY', 'bool', _descBool(!!it.brushFlipY)),
-        _descItem('sampledData', 'TEXT', _descText(p.uuid))
-      ].concat(it.hardness === undefined ? [] : [
-        // Sampled tips encode their edge softness in the bitmap. Do not invent
-        // a sampledBrush hardness field; this alone is not a PS import check.
-        // _descItem('Hrdn', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.hardness)) * 100)))
-      ]));
+        _descItem('flipY', 'bool', _descBool(!!it.brushFlipY))
+      ];
+      if (!computed) tipFields.push(_descItem('sampledData', 'TEXT', _descText(p.uuid)));
+      const inner = _descObjc('', computed ? 'computedBrush' : 'sampledBrush', tipFields);
       // Preset item set/order copied from real Photoshop exports: PS silently falls back
       // to a computed brush when dualBrush / brushGroup / useColorDynamics ... are missing.
       const presetItems = [
@@ -1660,11 +1738,12 @@
       const texBrightVal = Math.max(-150, Math.min(150, Math.round(Number(it.textureBrightness) || 0)));
       const texContrastVal = Math.max(-50, Math.min(100, Math.round(Number(it.textureContrast) || 0)));
       const pref = (it.patternRef && it.psTexture) ? it.patternRef : null;
+      const coverage = typeof it.abrTextureCoverage === 'boolean' ? it.abrTextureCoverage : undefined;
       if (pref) {
         presetItems.push(_descItem('useTexture', 'bool', _descBool(true)));
-        presetItems.push(_descItem('TxtC', 'bool', _descBool(true)));
+        presetItems.push(_descItem('TxtC', 'bool', _descBool(coverage ?? true)));
         presetItems.push(_descItem('interpretation', 'bool', _descBool(true)));
-        presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'hght'))));
+        presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'hght', it.nativeAbrTextureMode))));
         presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.textureDepth === undefined ? 0.5 : it.textureDepth)) * 100))));
         presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
         presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
@@ -1677,9 +1756,9 @@
         presetItems.push(_descItem('textureContrast', 'long', _i32be(texContrastVal)));
       } else if (it.psTexture && patternTpl) {
         presetItems.push(_descItem('useTexture', 'bool', _descBool(true)));
-        presetItems.push(_descItem('TxtC', 'bool', _descBool(true)));
+        presetItems.push(_descItem('TxtC', 'bool', _descBool(coverage ?? true)));
         presetItems.push(_descItem('interpretation', 'bool', _descBool(true)));
-        presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'Nrml'))));
+        presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'Nrml', it.nativeAbrTextureMode))));
         presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.textureDepth === undefined ? 0.5 : it.textureDepth)) * 100))));
         presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
         presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
@@ -1706,8 +1785,9 @@
       presetItems.push(_descItem('InvT', 'bool', _descBool(!!it.textureInverted)));
       let dualObjc = null;
       if (it.rawDualObjc && it.dualOn && !it.rawDualChanged) dualObjc = it.rawDualObjc;
-      else if (it.dualUuid) {
+      else if (it.dualUuid || it.computedDual) {
         dualObjc = buildDualObjc(Object.assign({}, it.dualInfo || {}, {
+          computedDual: it.computedDual,
           uuid: it._dualUuidResolved || it.dualUuid,
           name: it.dualName, diameter: it.dualDiameter || (it.dualInfo && it.dualInfo.diameter) || it.sizePx,
           blend: it.dualBlend,
@@ -1807,9 +1887,9 @@
         addDefault('brushProjection', 'bool', _descBool(false));
         addDefault('tiltScale', 'UntF', _descUntF('#Prc', 200));
         addDefault('useScatter', 'bool', _descBool(false));
-        addDefault('TxtC', 'bool', _descBool(false));
+        addDefault('TxtC', 'bool', _descBool(coverage ?? false));
         addDefault('interpretation', 'bool', _descBool(false));
-        addDefault('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'Ovrl')));
+        addDefault('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'Ovrl', it.nativeAbrTextureMode)));
         addDefault('textureDepth', 'UntF', _descUntF('#Prc', 100));
         addDefault('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct));
         addDefault('textureDepthDynamics', 'Objc', texDepthDynObjc);
@@ -1829,7 +1909,8 @@
       }
       const preset = _descObjc('', 'brushPreset', presetItems);
       if(it.rawPreset){
-        const patches=patchesFromFresh(it.rawPreset,preset,it.rawPatchPaths,it.textureBlendMode);
+        const patches=patchesFromFresh(it.rawPreset,preset,it.rawPatchPaths,it.textureBlendMode,it.nativeAbrTextureMode);
+        patches.push(...computedDualScatterPatches(it));
         if(it.mainTipChanged && desc.getItem(desc.readDescriptor(it.rawPreset),'sampledData')!==undefined)
           patches.push({path:['sampledData'],tag:'TEXT',data:_descText(p.uuid)});
         presetObjs.push(util.concat([_ascii4('Objc'),desc.patchDescriptor(it.rawPreset,patches)]));

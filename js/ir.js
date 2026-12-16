@@ -159,6 +159,13 @@
     return out;
   };
 
+  // 已核对的 Photoshop 原生纹理 BlnM ID，非双笔刷枚举或跨格式默认值。
+  // 原生 PAT 预设同时使用 charID 和长名，写回时保留原枚举拼写。
+  const ABR_NATIVE_TEXTURE_MODE_IDS = new Set(['Hght', 'Sbtr', 'hardMix', 'linearHeight', 'linearBurn', 'CDdg']);
+  ir.hasNativeAbrTextureModeId = function (value) {
+    return ABR_NATIVE_TEXTURE_MODE_IDS.has(value);
+  };
+
   /* ---------- 跨格式双笔刷混合模式单一事实源（第469轮收拢） ----------
      统一 abr.js / bru.js / procreate.js / convert.js 四处双笔混合码与别名映射。 */
   const DUAL_BLEND_PROCREATE_NAMES = Object.freeze([

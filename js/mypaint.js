@@ -81,6 +81,13 @@
     const dabs = num(settings, 'dabs_per_actual_radius', 5.82)+num(settings,'dabs_per_basic_radius',0);
     const spacingPct = clamp(100 / (2 * Math.max(0.05, dabs)), 1, 200);
     const smudge = num(settings, 'smudge', 0);
+    // Pressure modifiers are additive and may activate smudge at base_value=0.
+    // Track the presence separately for reports; do not guess a static replacement.
+    const smudgePoints = pressurePoints(settings, 'smudge');
+    const smudgePressure = smudgePoints.length >= 2 && smudgePoints.length <= 64 &&
+      smudgePoints.length === settings.smudge.inputs.pressure.length &&
+      smudgePoints[0][0] < smudgePoints[smudgePoints.length - 1][0] &&
+      smudgePoints.every((p, i) => i === 0 || p[0] >= smudgePoints[i - 1][0]) && curveVaries(smudgePoints);
     const eraser = num(settings, 'eraser', 0);
     const ratio = num(settings, 'elliptical_dab_ratio', 1);
     const angle = num(settings, 'elliptical_dab_angle', 90);
@@ -145,6 +152,7 @@
         smoothingStrength: smoothingStrength,
         smudgeOn: smudge > 0,
         smudgeAmount: clamp(smudge, 0, 1),
+        ...(smudgePressure ? { _mypaintPressureSmudge: true } : {}),
         eraser: eraser > 0,
         eraserAmount: eraser > 0 ? clamp(eraser, 0, 1) : undefined,
         _rawMyb: bytes,
@@ -267,6 +275,10 @@
     const settings = doc.settings;
     const src = parseMyb(raw).brushes[0];
     const layout = docLayout(text);
+    // Read-back values are intentionally generalized; they can be clamped
+    // or combine multiple native slots. Only actual edits may replace them.
+    const changed = key => brush[key] !== undefined && (typeof brush[key] === 'number' && typeof src[key] === 'number'
+      ? !near(brush[key], src[key], 1e-9) : brush[key] !== src[key]);
 
     /* 压感开关：pressureSize/pressureOpacity=false 表示「这次导出不要压感」，
        必须真把源曲线摘掉（否则强制关压感的导出会原样留下源曲线）。
@@ -285,7 +297,7 @@
     const item = settings.radius_logarithmic;
     const pts = item && item.inputs && Array.isArray(item.inputs.pressure) && item.inputs.pressure.length
       ? item.inputs.pressure : null;
-    let hi = 0, lo = 0;
+    let hi = -Infinity, lo = Infinity;
     if (pts) {
       for (const p of pts) {
         if (!p || p.length < 2 || !isFinite(p[1])) continue;
@@ -293,19 +305,20 @@
         if (p[1] < lo) lo = p[1];
       }
     }
+    if (!Number.isFinite(hi) || !Number.isFinite(lo)) { hi = 0; lo = 0; }
     const baseOld = num(settings, 'radius_logarithmic', 1.0);
     const sizeCurveVaries = !!pts && hi - lo > 1e-9;
     /* 关压感且曲线确实在动：曲线摘掉，偏移折进 base。
        关压感但曲线是常数：曲线留着（那是固定偏移/门控），偏移照常折进 base。 */
     const baseNew = (sizePress === false && sizeCurveVaries)
       ? Math.log(radius)
-      : Math.log(radius) - hi;
+      : changed('sizePx') ? baseOld + Math.log(sizePx / src.sizePx) : baseOld;
     /* 没改动就别碰：1e-16 的浮点噪声也算「改了」，会让未编辑的笔刷重新导出后
        与源文件不一致，还会把 diff 工具刷成红的。 */
     if (!near(baseNew, baseOld, 1e-12)) setBase(settings, 'radius_logarithmic', baseNew);
     if (pts && sizePress === false) {
       if (sizeCurveVaries) dropCurve(settings, 'radius_logarithmic');
-    } else if (pts && hi - lo > 1e-9) {
+    } else if (sizeCurveVaries && changed('minSizeRatio')) {
       const minR = clamp(brush.minSizeRatio === undefined ? src.minSizeRatio : brush.minSizeRatio, 0.02, 1);
       const loNew = Math.log(radius * minR) - baseNew;
       const k = (hi - loNew) / (hi - lo);
@@ -323,7 +336,7 @@
     const spacingPct = clamp(brush.spacingPct === undefined ? src.spacingPct : brush.spacingPct, 1, 200);
     const basic = num(settings, 'dabs_per_basic_radius', 0);
     const dabsNew = 100 / (2 * spacingPct) - basic;
-    if (!near(dabsNew, num(settings, 'dabs_per_actual_radius', 5.82), 1e-9)) {
+    if (changed('spacingPct') && !near(dabsNew, num(settings, 'dabs_per_actual_radius', 5.82), 1e-9)) {
       setBase(settings, 'dabs_per_actual_radius', dabsNew);
     }
 
@@ -361,36 +374,39 @@
     }
 
     const hardNew = clamp(brush.hardness === undefined ? src.hardness : brush.hardness, 0, 1);
-    if (!near(hardNew, num(settings, 'hardness', src.hardness), 1e-12)) setBase(settings, 'hardness', hardNew);
+    if (changed('hardness') && !near(hardNew, num(settings, 'hardness', src.hardness), 1e-12)) setBase(settings, 'hardness', hardNew);
 
     /* 散布：MyPaint 的 offset_by_random 是「半径倍数」，可以 >1（样本里 1.54），
        不能按百分比钳到 100 —— 那是重写路径的老 bug。 */
     const scatter = brush.scatterOn ? Math.max(0, Math.min(10, (brush.scatterPct || 0) / 100)) : 0;
-    if (!near(scatter, num(settings, 'offset_by_random', 0), 1e-9)) setBase(settings, 'offset_by_random', scatter);
+    if ((changed('scatterOn') || changed('scatterPct')) && !near(scatter, num(settings, 'offset_by_random', 0), 1e-9))
+      setBase(settings, 'offset_by_random', scatter);
     const jitter = clamp(Math.max(0, brush.sizeJitterPct || 0) / 100, 0, 1);
-    if (!near(jitter, num(settings, 'radius_by_random', 0), 1e-9)) setBase(settings, 'radius_by_random', jitter);
+    if (changed('sizeJitterPct') && !near(jitter, num(settings, 'radius_by_random', 0), 1e-9))
+      setBase(settings, 'radius_by_random', jitter);
 
-    if (brush.colorDynamicsOn !== undefined || brush.colorJitterHue !== undefined) {
-      const hue = brush.colorDynamicsOn ? clamp(brush.colorJitterHue || 0, 0, 1) : 0;
-      const sat = brush.colorDynamicsOn ? clamp(brush.colorJitterSat || 0, 0, 1) : 0;
-      const val = brush.colorDynamicsOn ? clamp(brush.colorJitterVal || 0, 0, 1) : 0;
-      setBase(settings, 'change_color_h', hue);
-      setBase(settings, 'change_color_hsl_s', sat);
-      setBase(settings, 'change_color_v', val);
+    const colorChanged = changed('colorDynamicsOn');
+    for (const [key, settingName] of [
+      ['colorJitterHue', 'change_color_h'], ['colorJitterSat', 'change_color_hsl_s'], ['colorJitterVal', 'change_color_v']
+    ]) {
+      if (colorChanged || changed(key)) setBase(settings, settingName, brush.colorDynamicsOn ? clamp(brush[key] || 0, 0, 1) : 0);
     }
-    if (brush.smoothingStrength !== undefined) {
+    if (changed('smoothingStrength')) {
       setBase(settings, 'slow_tracking', clamp(brush.smoothingStrength * 2, 0, 10));
     }
-    if (brush.smudgeOn !== undefined) {
+    if (changed('smudgeOn') || changed('smudgeAmount')) {
       setBase(settings, 'smudge', brush.smudgeOn ? clamp(brush.smudgeAmount === undefined ? 0.4 : brush.smudgeAmount, 0, 1) : 0);
     }
-    if (brush.eraser !== undefined) {
+    if (changed('eraser') || changed('eraserAmount')) {
       setBase(settings, 'eraser', brush.eraser ? clamp(brush.eraserAmount === undefined ? 1 : brush.eraserAmount, 0, 1) : 0);
     }
-    if (brush.roundness !== undefined) {
+    if (changed('roundness')) {
       setBase(settings, 'elliptical_dab_ratio', 100 / Math.max(10, Math.min(100, brush.roundness)));
     }
-    if (brush.angle !== undefined) setBase(settings, 'elliptical_dab_angle', brush.angle);
+    if (changed('angle')) {
+      const delta = brush.angle - src.angle;
+      if (Math.abs(delta - Math.round(delta / 360) * 360) > 1e-9) setBase(settings, 'elliptical_dab_angle', brush.angle);
+    }
 
     /* parent_brush_name 在真实 MyPaint 文件里是「派生自哪支内置笔刷」（如 Dieterle/Blender），
        是分组语义，不能拿文件名覆盖。只有本工具自己写过前缀的文件才跟着改名。 */

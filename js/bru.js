@@ -176,7 +176,9 @@
          · minOp = 1（默认，未设置）→ 沿用第192轮逻辑：只在完全无压感时写 0.13。
        这样 Procreate「最小不透明度 30%」这类笔刷转过去不再被丢掉，既有输出不变。 */
     if (Number.isFinite(b.bruSmallAlpha)) {
-      if (b.bruSmallAlpha > 0) parts.push(u8arr(fF32(14, Math.min(1, b.bruSmallAlpha))));
+      if (b.bruSmallAlpha > 0 || (b.bruSmallAlpha === 0 && b._bruKeepZeroSmallAlpha === true)) {
+        parts.push(u8arr(fF32(14, Math.min(1, b.bruSmallAlpha))));
+      }
     } else if (minOp > 0 && minOp < 1) parts.push(u8arr(fF32(14, minOp)));   // SMALLALPHA（显式最小不透明度，面板绝对值）
     else if (minOp >= 1 && !sizePressOn && !transferOn) parts.push(u8arr(fF32(14, 0.13))); // 无压感默认落值
     else if (minOp >= 1) parts.push(u8arr(fF32(14, 1)));                    // 【第195轮】有压感 + 面板 100%（旧版省略 → App 显示 0%）
@@ -304,8 +306,8 @@
     if (b.bruFlowSmooth) parts.push(u8arr(fVarint(67, 1)));      // FLOWSMOOTH
     /* 【第230轮】同 scatter：原生 BRU 有「f74 没写、f77 有值」的笔刷（轻舟「色块平铺」taperOn=false + 尺寸 0.36），
        旧条件只看 taperOn，往返把 0.36 抹成默认 1。改成「开关为真、或任一锥度参数存在」就写出，f74 仍只在为真时写。 */
-    // Cross-format slider values only. Native BRU f75/f76 still pass through
-    // verbatim unless an imported Procreate slider was expressly changed.
+    // Native slider edits and cross-format approximations are in BRU units (0..8).
+    // Unedited native f75/f76 pass through as raw bytes, even with taper off.
     if (Number.isFinite(b._bruMappedTaperStart)) parts.push(u8arr(fF32(75, b._bruMappedTaperStart)));
     if (Number.isFinite(b._bruMappedTaperEnd)) parts.push(u8arr(fF32(76, b._bruMappedTaperEnd)));
     if (b.taperOn || b._bruTaperFields) {

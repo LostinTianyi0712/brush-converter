@@ -233,10 +233,20 @@
     return extractProps(info).values;
   }
 
+  // 华为把最小间距定义为连续笔触。仅接受原生 VALUE 的实际 0；
+  // 旧文件缺失字段或刻度未知时，仍走历史回退，不拿解析器的默认 0 当实值。
+  function spacingFromProps(records) {
+    const value = records.values.strokeSpacing;
+    const meta = records.meta.strokeSpacing;
+    if (value === 0 && meta && meta.type === 'VALUE' && meta.group === 'strokeProperties' &&
+        meta.min === 0 && meta.max === 100) return 0;
+    return value >= 1 && value <= 1000 ? value : 25;
+  }
+
   function extractParams(info) {
     const fullInfo = info;
     info = infoBlock(info, 0xb0);
-    const out = { size: 0, spacing: 0, opacity: undefined, flow: undefined, scatter: 0 };
+    const out = { size: 0, opacity: undefined, flow: undefined, scatter: 0 };
     const le = function (b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; };
     const block = paramBlockPayload(fullInfo);
     if (block) {
@@ -257,7 +267,6 @@
       }
     }
     const props = extractPropValues(fullInfo);
-    if (props.strokeSpacing !== undefined) out.spacing = props.strokeSpacing;
     if (props.propertiesMaxAlpha !== undefined) out.opacity = props.propertiesMaxAlpha;
     // tag5 is a percentage between the current minimum and maximum bounds.
     if (props.shapeScatter !== undefined) out.scatter = props.shapeScatter;
@@ -382,7 +391,7 @@
   /* 【第473轮】提取 brush_*.info 的 0xD0 资源块内嵌高清 PNG（shape / gray_shape / grain）。
      华为天生会画原生导出的 .gobrush 外层 shape_*.png / grain_*.png 常仅为 10x10 占位图，
      真正的高清笔尖（512²/800²，8-bit 黑底白图灰度）与纸纹（800²/1024²）嵌在 0xD0 记录的 tag 0x15 中。 */
-  function extractResourcePngs(info) {
+  function extractResourcePngs(info, boundUuid) {
     const block = recordWalkPayload(info, 0xd0);
     const out = { shape: null, grayShape: null, grain: null };
     if (!block) return out;
@@ -399,15 +408,20 @@
           else if (t2 === 0x15 && l2 >= 8) data = block.subarray(q + 6, e2);
           q = e2;
         }
+        if (boundUuid && q !== end) return {};
         if (data && png.isPng(data)) {
-          if (/^shape_.*\.png$/i.test(name)) out.shape = data;
-          else if (/^gray_shape_.*\.png$/i.test(name)) out.grayShape = data;
-          else if (/^grain_.*\.png$/i.test(name)) out.grain = data;
-        }
+          const field = /^shape_.*\.png$/i.test(name) ? 'shape'
+            : /^gray_shape_.*\.png$/i.test(name) ? 'grayShape' : /^grain_.*\.png$/i.test(name) ? 'grain' : null;
+          if (boundUuid) {
+            const prefix = field === 'grayShape' ? 'gray_shape' : field;
+            if (!field || out[field] || name.toLowerCase() !== prefix + '_' + boundUuid + '.png') return {};
+          }
+          if (field) out[field] = data;
+        } else if (boundUuid) return {};
       }
       p = end;
     }
-    return out;
+    return boundUuid && p !== block.length ? {} : out;
   }
 
   function decodePng(bytes, mask) {
@@ -455,6 +469,46 @@
     };
   }
 
+  // 华为「圆度」图表的绿点旋转、蓝点压扁。35 条原生 GRAPH 记录的范围分别是
+  // ±3141593 和 0..1000000；按微弧度和压缩比例换算，实际笔迹方向/比例仍待真机标定。
+  // shapeRotation 是路径跟随强度，shapeFixRollAngle 则是初始侧旋开关，都不是固定角。
+  function shapeGeometry(props, warnings, label) {
+    const raw = props.values;
+    const turn = raw.shapeRotationAngle;
+    const compression = raw.shapeCompression;
+    const graph = function (key, lo, hi) {
+      const m = props.meta[key];
+      return m && m.type === 'GRAPH' && m.min === lo && m.max === hi && raw[key] >= lo && raw[key] <= hi;
+    };
+    const angle = graph('shapeRotationAngle', -3141593, 3141593)
+      ? Math.max(-180, Math.min(180, turn * 180 / (Math.PI * 1e6))) : undefined;
+    const roundness = graph('shapeCompression', 0, 1000000) ? (1000000 - compression) / 10000 : undefined;
+    if ((turn !== undefined && angle === undefined) || (compression !== undefined && roundness === undefined))
+      warnings.push(label + '：形状图表刻度未知，保留原生值，不按固定角度或圆度猜测。');
+    const stylus = !!(raw.shapeControl || raw.shapeAzimuth);
+    const follows = !stylus && raw.shapeRotation === 100;
+    if (stylus || (raw.shapeRotation && raw.shapeRotation !== 100))
+      warnings.push(label + '：方位、侧旋或部分/反向旋转只在原格式保留，跨格式不当作完整路径跟随。');
+    return { angle, roundness, dynamicsControlAngle: follows ? 6 : undefined, bruRotationMode: follows ? 1 : 0 };
+  }
+
+  // 平铺周期以画布像素计；主、副笔的比例要分别除以各自的纹理图宽度。
+  // 真机标定 5/25/50 → 14.4/360/1440 px（300dpi），并非 7/180/720 的半周期。
+  function grainFields(params, grain) {
+    return {
+      hasTexture: (params.textureDepth || 0) > 0,
+      textureDepth: params.textureDepth || 0,
+      textureBrightness: params.textureBrightness,
+      textureContrast: params.textureContrast,
+      grainDepthMinimum: params.grainDepthMinimum,
+      grainDepthJitter: params.grainDepthJitter,
+      textureOffsetJitter: params.textureOffsetJitter,
+      gopaintGrainScale: params.grainScale,
+      textureScale: (grain && grain.w > 0 && params.grainScale > 0)
+        ? Math.round(GOPAINT_TILE_K * params.grainScale * params.grainScale / grain.w * 10000) / 10000 : undefined
+    };
+  }
+
   function parseOne(bytes, fileName) {
     const warnings = [];
     const entries = zip.read(bytes);
@@ -498,7 +552,7 @@
     }
     let name = infoFile ? nameFromInfo(infoFile) : '';
     if (!name) name = (fileName || 'gobrush').replace(/\.[^.]+$/, '');
-    const params = infoFile ? extractParams(infoFile) : { size: 0, spacing: 0 };
+    const params = infoFile ? extractParams(infoFile) : { size: 0 };
     const pressureCurves = infoFile ? extractPressureCurves(infoFile) : {global:null,parameters:{}};
     /* 属性/参数块的原始快照：写侧只能「透传它没有专门映射的属性」，没有这份快照就只能
        整块用模板（真实导出「调色刀」）的值覆盖掉源笔刷（原生样本 22~34/119 项被改）。 */
@@ -517,7 +571,7 @@
     const minSizePct = params.minSizePct || 0;
     const sizePx = params.size >= 0 && params.size <= 100
       ? (minSizePct + (maxSizePct - minSizePct) * params.size / 100) * 2.3 : 100;
-    let spacingPct = params.spacing >= 1 && params.spacing <= 1000 ? params.spacing : 25;
+    const spacingPct = spacingFromProps(props);
     let opacity = params.opacity === undefined ? 1 : Math.max(0, Math.min(1, params.opacity / 100));
     const brush = {
       name: name,
@@ -528,9 +582,8 @@
       gopaintMaxSizePct: params.maxSizePct,
       spacingPct: spacingPct,
       opacity: opacity,
-      hardness: 1,
-      angle: 0,
-      roundness: 100,
+      // 原始素材决定边缘；未发现独立硬度，不能把所有位图都标成 100% 硬度。
+      ...shapeGeometry(props, warnings, '天生会画'),
       ...axes,
       minSizeRatio: (params.minSizeRatio !== undefined ? params.minSizeRatio : 1),
       minOpacityRatio: (params.minOpacityRatio !== undefined ? params.minOpacityRatio : 1),
@@ -571,20 +624,7 @@
       scatterBothAxes: true,
       gopaintPressureCurve: pressureCurves.global || undefined,
       gopaintPressureCurves: pressureCurves.parameters,
-      hasTexture: (params.textureDepth || 0) > 0,
-      textureDepth: params.textureDepth || 0,
-      textureBrightness: params.textureBrightness,
-      textureContrast: params.textureContrast,
-      grainDepthMinimum: params.grainDepthMinimum,
-      grainDepthJitter: params.grainDepthJitter,
-      textureOffsetJitter: params.textureOffsetJitter,
-      gopaintGrainScale: params.grainScale,
-      /* 第206轮 R204-01（作者：Claude）：天生会画纹理整张平铺的画布尺寸与 grain 图分辨率无关（32/64/128 px 三张
-         同周期），只由 grainScale 决定：MatePad Pro 12.2 实测平铺边长 ≈ 0.576 × grainScale² 像素
-         （5/25/50 → 周期 7/180/720 px，图内 2 个周期）。通用模型的 textureScale = 平铺画布像素 / 纹理像素宽
-         （PS、画世界口径），据此反推；仅在有 grain 图与 grainScale 时给出。 */
-      textureScale: (grain && grain.w > 0 && params.grainScale > 0)
-        ? Math.round(GOPAINT_TILE_K * params.grainScale * params.grainScale / grain.w * 10000) / 10000 : undefined,
+      ...grainFields(params, grain),
       /* 属性块全量（119 条自描述记录）。写侧 gobrushWrite 用它做「只透传未知、不覆盖已知」：
          gopaintProps   = {属性 key: 0x18 当前值}
          gopaintPropMeta= {属性 key: {type, group, min, max}}
@@ -653,12 +693,14 @@
         const subTip = (subRes.shape || subRes.grayShape) ? decodePng(subRes.shape || subRes.grayShape, 'lum') : null;
         const subGrain = subRes.grain ? decodePng(subRes.grain, false) : null;
         const subParams = extractParams(subEntry.data);
-        const subProps = extractProps(subEntry.data).values;
+        const subRecords = extractProps(subEntry.data);
+        const subProps = subRecords.values;
+        const subGeometry = shapeGeometry(subRecords, warnings, '天生会画副笔');
         const subMax = subParams.maxSizePct > 0 ? subParams.maxSizePct : 262;
         const subMin = subParams.minSizePct || 0;
         const subSizePx = subParams.size >= 0 && subParams.size <= 100
           ? (subMin + (subMax - subMin) * subParams.size / 100) * 2.3 : sizePx;
-        const subSpacing = subParams.spacing >= 1 && subParams.spacing <= 1000 ? subParams.spacing : 25;
+        const subSpacing = spacingFromProps(subRecords);
         const subOpacity = subParams.opacity === undefined ? 1 : Math.max(0, Math.min(1, subParams.opacity / 100));
         const subScatter = subParams.scatter || 0;
         const subName = nameFromInfo(subEntry.data) || (name + '-副');
@@ -668,6 +710,7 @@
           source: 'gopaint',
           _gopaintSubUuid: subEntry.uuid,
           gopaintProps: {
+            strokeSpacing: subProps.strokeSpacing,
             pencilPressureSize: subProps.pencilPressureSize,
             pencilPressureAlpha: subProps.pencilPressureAlpha,
             pencilPressureFlow: subProps.pencilPressureFlow
@@ -681,22 +724,21 @@
           spacingPct: subSpacing,
           opacity: subOpacity,
           flowPct: subParams.flowPct !== undefined ? subParams.flowPct : 1,
-          hardness: 1,
-          roundness: 100,
-          angle: 0,
+          ...subGeometry,
+          gopaintPropBase: {...subGeometry, spacingPct:subSpacing},
+          gopaintPropMeta: {strokeSpacing:subRecords.meta.strokeSpacing},
           scatterOn: subScatter > 0,
           scatterPct: subScatter,
-          hasTexture: (subParams.textureDepth || 0) > 0,
-          textureDepth: subParams.textureDepth || 0
+          // 原生副笔拥有独立的纹理值与资源，不能把主笔比例或模板的 1 套过来。
+          ...grainFields(subParams, subGrain),
+          jitterPct: subParams.jitter === undefined ? 0 : subParams.jitter
         };
         brush.dualBrush = {
           enabled: true,
           diameter: Math.max(1, Math.round(subSizePx)),
           spacing: subSpacing,
           opacity: subOpacity,
-          hardness: 1,
-          roundness: 100,
-          angle: 0,
+          ...subGeometry,
           useScatter: subScatter > 0,
           scatterPct: subScatter,
           scatter: subScatter,
@@ -706,10 +748,10 @@
     }
     // 原生基线记录的是刚解析的统一模型，不是另造的默认值。只有对应通道
     // 真被修改，写侧才覆盖 C018；否则保留原始强度（含负值）。
-    ['pressure', 'pressureSize', 'pressureOpacity', 'dynamicsControlFlow', 'angle', 'roundness',
+    ['pressure', 'pressureSize', 'pressureOpacity', 'dynamicsControlFlow', 'angle', 'roundness', 'dynamicsControlAngle', 'bruRotationMode',
       'taperOn', 'taperSize', 'taperOpacity', 'taperStartLength', 'taperEndLength',
       'smudgeOn', 'smudgeAmount', 'smudgeSize', 'smudgeOpacity',
-      'wetEdgesOn', 'wetEdgesAmount', 'burntEdgesAmount', 'smoothingStrength'
+      'wetEdgesOn', 'wetEdgesAmount', 'burntEdgesAmount', 'smoothingStrength', 'textureScale'
     ].forEach(function (k) { brush.gopaintPropBase[k] = brush[k]; });
     // 第303轮：记录原始笔尖/纹理指纹，供写侧判断参数改动时是否可原位改写 .info（保住 0xd0 原生资源与 UUID）
     brush._rawTipState = util.brushFingerprint({ tip: brush.tip });
@@ -799,7 +841,48 @@
     return { brushes: brushes, warnings: warnings, snapshot: snapshot, groupName: groupName };
   }
 
-  const api = { isGobrush, isGobrushSet, parse, extractProps, extractParamTags };
+  // 只认证实际观察到的双笔容器：外层素材属于主笔，副笔的素材在自己的 D0 记录，
+  // B001 与文件名一致，而且主笔 B022 明确指向副笔。不能凭“有两份 info”猜关联。
+  function verifiedNativeDual(entries, primary, secondary, maxShape, maxGrain) {
+    const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+    if (!uuid.test(primary || '') || !uuid.test(secondary || '') || primary.toLowerCase() === secondary.toLowerCase()) return false;
+    const keyed = new Map();
+    for (const entry of entries) {
+      const key = entry.name.toLowerCase();
+      if (keyed.has(key) || /[\\/]/.test(key)) return false;
+      keyed.set(key, entry);
+    }
+    primary = primary.toLowerCase();
+    secondary = secondary.toLowerCase();
+    const infoFiles = [...keyed.keys()].filter(k => /^brush_.*\.info$/i.test(k));
+    const outerShape = keyed.get('shape_' + primary + '.png');
+    const outerGrain = keyed.get('grain_' + primary + '.png');
+    if (infoFiles.length !== 2 || !outerShape || !outerGrain ||
+        [...keyed.keys()].filter(k => /^(shape|grain)_.*\.png$/i.test(k)).length !== 2) return false;
+    const m = keyed.get('brush_' + primary + '.info'), s = keyed.get('brush_' + secondary + '.info');
+    if (!m || !s) return false;
+    function fits(data, cap) {
+      if (!data || data.length < 33 || !png.isPng(data) || textAt(data, 12, 16) !== 'IHDR') return false;
+      const read = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      const w = read.getUint32(16), h = read.getUint32(20);
+      return !!(w && h && Math.max(w, h) <= cap);
+    }
+    function layer(info, name, child) {
+      const tags = extractParamTags(info);
+      if (!tags[1] || textAt(tags[1], 0, tags[1].length).toLowerCase() !== name ||
+          !tags[34] || textAt(tags[34], 0, tags[34].length).toLowerCase() !== child) return false;
+      const props = extractProps(info);
+      const mode = props.meta.doubleBrushSwitch;
+      if (!props.block || (child ? props.values.doubleBrushSwitch !== 1 || mode?.type !== 'TITLE_SWITCH' || mode?.group !== 'doubleBrush'
+        : props.values.doubleBrushSwitch === 1)) return false;
+      const res = extractResourcePngs(info, name);
+      return fits(res.shape, maxShape) && fits(res.grayShape, maxShape) && fits(res.grain, maxGrain);
+    }
+    return fits(outerShape.data(), maxShape) && fits(outerGrain.data(), maxGrain) &&
+      layer(m.data(), primary, secondary) && layer(s.data(), secondary, '');
+  }
+
+  const api = { isGobrush, isGobrushSet, parse, extractProps, extractParamTags, verifiedNativeDual };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { gobrush: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

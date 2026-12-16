@@ -23,6 +23,14 @@
     const t = String(v === undefined || v === null ? '' : v).trim();
     return PAINTOPS.indexOf(t) >= 0 ? t : 'paintbrush';
   }
+  // Krita may keep ColorRate while the user has switched engines. Pixel
+  // and Spray do not consume the Color Smudge engine's Color Rate option.
+  function dormantSmudgeEngine(id) { return id === 'paintbrush' || id === 'spraybrush'; }
+  function colorRateForKritaWrite(brush) {
+    const stored = brush._rawParsedFlags?.dormantColorRate;
+    if (brush.source === 'krita' && !brush.smudgeOn && dormantSmudgeEngine(brush.paintop) && Number.isFinite(stored)) return stored;
+    return Math.max(0, Math.min(1, brush.smudgeOn ? (brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount) : 0));
+  }
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
   const util = isNode ? require('./util.js') : root.BC.util;
   const ir = isNode ? require('./ir.js') : (root.BC && root.BC.ir);
@@ -111,6 +119,72 @@
 
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
+  // Krita's neutral Subtract mask (bd6e8d0): 11/16/5 luma over
+  // white, then cutoff=2 at [0,254]. Model full ink only; never
+  // use this for the opacity at partial brush strength.
+  function fullSubtractLevel(rgba, i) {
+    const alpha = Math.fround(rgba[i+3] / 255);
+    const gray = (11 * rgba[i] + 16 * rgba[i+1] + 5 * rgba[i+2]) >> 5;
+    const mask = Math.fround(gray / 255 * alpha + Math.fround(1 - alpha));
+    return mask > (254 / 255) ? 0 : 255 - Math.round(255 * mask);
+  }
+
+  // Only verified unit-scale, neutral Krita subtract controls. The BRU
+  // fallback uses a single static mask, so do not take over other textures.
+  function staticBruSubtractEligible(b, opts) {
+    const g = b._grainRgba, flags = b._rawParsedFlags;
+    return b.source === 'krita' && b.hasTexture && b.textureScale === 1 && b.textureDepth === 1 &&
+      !b.textureInverted && (b.textureRotation === undefined || b.textureRotation === 0) &&
+      !b.dualOn && !b.dualTip && !opts?.noTextureBake && opts?.grainBake !== false &&
+      (!opts?.bruTexAsset || opts.bruTexAsset === 'off') &&
+      !!(flags?.neutralSubtractTexture || flags?.gradedSubtractAlpha) &&
+      g?.w > 0 && g.h > 0 && g.rgba?.length === g.w * g.h * 4;
+  }
+
+  function staticBruSubtractMask(b, opts) {
+    if (!staticBruSubtractEligible(b, opts)) return null;
+    const g = b._grainRgba, graded = b._rawParsedFlags.gradedSubtractAlpha === true;
+    const mask = new Uint8Array(g.w * g.h);
+    for (let i = 0; i < mask.length; i++) {
+      const at = i * 4, a = g.rgba[at+3];
+      if (a && ((!graded && a !== 255) || g.rgba[at] || g.rgba[at+1] || g.rgba[at+2])) return null;
+      mask[i] = 255 - (graded ? fullSubtractLevel(g.rgba, at) : a);
+    }
+    return {w:g.w, h:g.h, mask};
+  }
+
+  function tiledSubtractSide(g) {
+    if (!g || !(g.w > 0) || !(g.h > 0) || g.w === g.h || g.rgba?.length !== g.w * g.h * 4) return 0;
+    const side = Math.max(g.w, g.h);
+    if (side > 2048 || side % Math.min(g.w, g.h) !== 0) return 0;
+    let hasAlpha = false, varies = false;
+    const first = fullSubtractLevel(g.rgba, 0);
+    for (let i = 0; i < g.rgba.length; i += 4) {
+      hasAlpha = hasAlpha || g.rgba[i+3] !== 255;
+      varies = varies || fullSubtractLevel(g.rgba, i) !== first;
+      if (hasAlpha && varies) return side;
+    }
+    return 0;
+  }
+
+  // A whole number of repeated source tiles fits the square asset. Padding
+  // or interpolation would create a different pattern and visible seams.
+  function tiledSubtractGrain(g) {
+    const side = tiledSubtractSide(g);
+    if (!side) return null;
+    const levels = new Uint8Array(g.w * g.h);
+    for (let i = 0; i < levels.length; i++) levels[i] = fullSubtractLevel(g.rgba, i * 4);
+    const rgba = new Uint8Array(side * side * 4);
+    for (let y = 0; y < side; y++) {
+      for (let x = 0; x < side; x++) {
+        const o = 4 * (y * side + x);
+        rgba[o] = rgba[o+1] = rgba[o+2] = levels[(y % g.h) * g.w + (x % g.w)];
+        rgba[o+3] = 255;
+      }
+    }
+    return {w:side, h:side, rgba};
+  }
+
   // Read or replace an existing spacing attribute, keeping its quotes and whitespace.
   // Consume complete quoted values so lookalike text in filenames is never edited.
   function spacingAttr(tag, key, replacement) {
@@ -144,15 +218,34 @@
       density: attr(attrs, 'density'),
       randomness: attr(attrs, 'randomness'),
       type: attr(maskAttrs, 'type') || attr(attrs, 'type'),
-      brushType: attr(attrs, 'type'),
+      brushType: spacingAttr(attrs, 'type'),
       diameter: attr(maskAttrs, 'diameter'),
-      ratio: attr(maskAttrs, 'ratio'),
-      hfade: attr(maskAttrs, 'hfade'),
-      vfade: attr(maskAttrs, 'vfade'),
+      ratio: spacingAttr(maskAttrs, 'ratio'),
+      hfade: spacingAttr(maskAttrs, 'hfade'),
+      vfade: spacingAttr(maskAttrs, 'vfade'),
       filename: attr(attrs, 'filename') || attr(maskAttrs, 'filename'),
       scale: attr(attrs, 'scale'),
       version: attr(attrs, 'BrushVersion')
     };
+  }
+
+  // Krita 的采样笔尖用图像本身做蒙版。KDE/krita libs/brush/kis_brush.cpp
+  // 的图像分支忽略 softnessFactor；Sharpness 是另一道阈值，不是边缘硬度。
+  // 只有主笔的过程蒙版才用 hfade；不能拿传感器或副蒙版的值补它。
+  function definitionHardnessMode(bd) {
+    if (!bd) return 'unmapped';
+    if (bd.brushType && bd.brushType !== 'auto_brush') {
+      return bd.filename || /^(?:png|gbr|gih|svg|abr)_brush$/.test(bd.brushType) ? 'image' : 'unmapped';
+    }
+    return bd.hfade && bd.hfade.trim() && Number.isFinite(Number(bd.hfade)) ? 'mask' : 'unmapped';
+  }
+
+  function bundleHardnessMode(brush, opts) {
+    if (brush._rawXml && (!opts || (opts.fidelity !== false && !opts.forceRebuild))) {
+      return definitionHardnessMode(parseBrushDefinition(paramOf(brush._rawXml, 'brush_definition')));
+    }
+    // makeKritaBundle 会先把带副笔尖的双笔合成图像，哪怕主笔没有采样图。
+    return brush.tip || (brush.dualOn && brush.dualTip) ? 'image' : 'mask';
   }
 
   // 只把可逆的单传感器、两个端点还原成标量。复合/非线性曲线留给原始 XML，
@@ -327,7 +420,7 @@
     let spacingPct = bd && bd.spacing ? parseFloat(bd.spacing) * 100 : NaN;
     let angle = bd && bd.angle !== null && isFinite(parseFloat(bd.angle)) ? parseFloat(bd.angle) * 180 / Math.PI : NaN;
     let roundnessPct = bd && bd.ratio ? parseFloat(bd.ratio) * 100 : NaN;
-    let hardness = bd && bd.hfade !== null && isFinite(parseFloat(bd.hfade)) ? parseFloat(bd.hfade) : NaN;
+    const hardness = definitionHardnessMode(bd) === 'mask' ? clamp(Number(bd.hfade), 0, 1) : undefined;
 
     if (!isFinite(sizePx) || !sizePx) {
       const radiusHit = pick(params, [/brush.*radius/i, /^radius$/i, /diameter/i, /size/i]);
@@ -353,15 +446,6 @@
     if (flowPct > 1.5) flowPct /= 100;
     flowPct = clamp(flowPct, 0, 1);
 
-    if (!isFinite(hardness)) {
-      const softHit = pick(params, [/softness/i, /sharpness/i]);
-      hardness = 1;
-      if (softHit && isFinite(softHit.value)) {
-        hardness = /softness/i.test(softHit.key) ? 1 - softHit.value : softHit.value;
-        if (hardness > 1.5) hardness = hardness / 100;
-      }
-    }
-    hardness = clamp(hardness, 0, 1);
     if (!isFinite(angle)) {
       const angleHit = pick(params, [/angle/i, /rotation/i]);
       let v = angleHit && isFinite(angleHit.value) ? angleHit.value : 0;
@@ -376,7 +460,9 @@
       if (r > 1.5) r = r / 100;
       roundnessPct = clamp(r, 0.05, 1) * 100;
     }
-    roundnessPct = clamp(roundnessPct, 5, 100);
+    // 原生 auto_brush 可低至 1%。把 2% 读成 5% 会使后续显式改成 5% 被误判成未编辑。
+    const isAutoBrush = !!(bd && bd.brushType === 'auto_brush');
+    roundnessPct = clamp(roundnessPct, isAutoBrush && roundnessPct > 0 ? 1 : 5, 100);
 
     function pressureEnabled(flag, useCurve, sensor) {
       const explicit=params[flag];
@@ -407,18 +493,52 @@
     const scatterPctVal = scatterFlag ? clamp(scatterVal * 100, 0, 1000) : 0;
     const scatterBothVal = params['Scatter/Y'] ? !/^(false|0)$/i.test(params['Scatter/Y'].text.trim()) : true;
     const scatterCountVal = scatterFlag && params['Scatter/Count'] && isFinite(params['Scatter/Count'].value) ? Math.max(1, Math.min(16, Math.round(params['Scatter/Count'].value))) : 1;
+    const dormantColorRate = dormantSmudgeEngine(paintop && paintop[1]);
     const colorRateVal = params.ColorRateValue && isFinite(params.ColorRateValue.value) ? clamp(params.ColorRateValue.value, 0, 1) : 0;
 
     const textureOn = !!(params['Texture/Pattern/Enabled'] && /^(true|1)$/i.test(params['Texture/Pattern/Enabled'].text));
     const textureInvert = !!(params['Texture/Pattern/Invert'] && /^(true|1)$/i.test(params['Texture/Pattern/Invert'].text));
     const strength = params['Texture/Strength/Value'], textureScale = params['Texture/Pattern/Scale'];
+    const texN = (key, value) => !params['Texture/Pattern/' + key] || Number(params['Texture/Pattern/' + key].text) === value;
+    const texOff = key => !params[key] || /^(?:false|0)$/i.test(params[key].text);
+    const offsetRandom = axis => {
+      const raw = params['Texture/Pattern/isRandomOffset' + axis]?.text;
+      return /^(?:true|1)$/i.test(raw) ? true : /^(?:false|0)$/i.test(raw) ? false : undefined;
+    };
+    const rx = offsetRandom('X'), ry = offsetRandom('Y');
+    const fixedOffset = (axis, random) => {
+      const v = Number(params['Texture/Pattern/Offset' + axis]?.text);
+      return random === false && Number.isSafeInteger(v) && v !== 0;
+    };
+    const textureOffset = textureOn && (rx !== undefined || ry !== undefined) ?
+      {x:rx, y:ry, fixed:fixedOffset('X',rx) || fixedOffset('Y',ry)} : undefined;
+    const neutralSubtract = textureOn && Number(params['Texture/Pattern/TexturingMode']?.text) === 1 &&
+      Number(strength?.text) === 1 && texN('Brightness',0) && texN('Contrast',1) && texN('NeutralPoint',0.5) &&
+      texN('OffsetX',0) && texN('OffsetY',0) && ['AutoInvertOnErase','UseSoftTexturing','isRandomOffsetX','isRandomOffsetY']
+        .every(key => texOff('Texture/Pattern/' + key));
+    // PixelArt_Dithering：只转换中性且固定的二值覆盖率。
+    const neutralSubtractTexture = neutralSubtract && texN('Scale',1) && texN('CutoffPolicy',0) &&
+      texOff('Texture/Strength/UseCurve');
+    // 有原生压感曲线的灰阶减法纹理：仅转换全强度的静态蒙版，不写作动态等价。
+    const texOn = key => /^(?:true|1)$/i.test(params[key]?.text || '');
+    const strengthCurve = params['Texture/Strength/commonCurve']?.text;
+    const strengthSensor = params['Texture/Strength/Sensor']?.raw;
+    const gradedSubtract = neutralSubtract && texOff('Texture/Pattern/Invert') &&
+      Number(params['Texture/Pattern/CutoffPolicy']?.text) === 2 && texN('CutoffLeft',0) &&
+      Number(params['Texture/Pattern/CutoffRight']?.text) === 254 &&
+      (textureScale === undefined || (Number.isFinite(textureScale.value) && textureScale.value > 0)) &&
+      texOn('Texture/Strength/UseCurve') && texOn('Texture/Strength/UseSameCurve') &&
+      /<params\s+id=["']pressure["'](?:[\s/>])/.test(strengthSensor || '') &&
+      /(?:^|;)\s*1(?:\.0+)?\s*,\s*1(?:\.0+)?\s*;?\s*$/.test(strengthCurve || '');
+    let gradedSubtractAlpha = false, tiledSubtractAlpha = false;
     let grain = null;
     if (textureOn) {
       const embedded = params['Texture/Pattern/Pattern'], filename = params['Texture/Pattern/PatternFileName'];
       const candidates = [];
       if (embedded) {
         const outer = b64ToBytes(embedded.text);
-        if (outer) candidates.push(b64ToBytes(util.utf8Decode(outer)));
+        // 原生 KPP 有单层 PNG（Krita 3 Screentones）和双层 Base64 两种写法。
+        if (outer) candidates.push(png.isPng(outer) ? outer : b64ToBytes(util.utf8Decode(outer)));
       }
       if (filename && resourceMap) candidates.push(resourceMap['patterns/' + filename.text] || resourceMap[filename.text]);
       for (const bytes of candidates) {
@@ -427,6 +547,20 @@
         catch (e) { /* try the paired resource */ }
       }
       if (!grain) warnings.push('Krita纹理已启用但缺少可解码原图，跨格式不能恢复该纹理');
+      if (grain && gradedSubtract && grain.w === grain.h) {
+        let before;
+        let varies = false, black = true;
+        for (let i = 0; i < grain.rgba.length; i += 4) {
+          const a = grain.rgba[i+3];
+          if (a && (grain.rgba[i] || grain.rgba[i+1] || grain.rgba[i+2])) { black = false; break; }
+          const level = a > 1 ? a : 0;
+          if (before === undefined) before = level;
+          else if (before !== level) varies = true;
+        }
+        gradedSubtractAlpha = black && varies;
+      } else if (grain && gradedSubtract) {
+        tiledSubtractAlpha = tiledSubtractSide(grain) > 0;
+      }
       const brightness = params['Texture/Pattern/Brightness'], contrast = params['Texture/Pattern/Contrast'];
       if ((brightness && brightness.value !== 0) || (contrast && contrast.value !== 1))
         warnings.push('Krita纹理亮度/对比度采用原生刻度，跨格式暂不映射其调色效果');
@@ -503,7 +637,6 @@
         if (t) { tip = t; break; }
       } catch (e) { /* try next */ }
     }
-    const isAutoBrush = !!(bd && bd.brushType === 'auto_brush');
     const nativeTips = mainName || maskName ? {
       mainName, maskName, maskOn: !!(params['MaskingBrush/Enabled'] && /^(true|1)$/i.test(params['MaskingBrush/Enabled'].text))
     } : null;
@@ -600,6 +733,10 @@
       _rawKppName: (fileName || 'brush.kpp'),
       brushes: [Object.assign({
         _rawKritaTips: nativeTips,
+        // Keep an immutable input snapshot separate from cross-format clamps.
+        // Other Krita controls remain editable without rewriting raw geometry.
+        _rawKritaGeometry: {sizePx, spacingPct, angle, roundness:roundnessPct, hardness,
+          maskVFade: bd && Number.isFinite(parseFloat(bd.vfade)) ? parseFloat(bd.vfade) : undefined},
         _rawXml: rawXml,
         _rawKppName: (fileName || 'brush.kpp'),
         /* 解析出来的开关原值：写回时用来判断「这个布尔是源里本来就有的，还是用户改的」。
@@ -607,6 +744,10 @@
            源文件常常没有这两个 param；凭空补一条会让「源有/写有」清单失真。 */
         _rawParsedFlags: {
           nativeAutoTip: isAutoBrush,
+          dormantColorRate: dormantColorRate && params.ColorRateValue && Number.isFinite(params.ColorRateValue.value) ? colorRateVal : undefined,
+          neutralSubtractTexture: neutralSubtractTexture || undefined,
+          ...(gradedSubtractAlpha ? {gradedSubtractAlpha:true} : {}),
+          ...(tiledSubtractAlpha ? {tiledSubtractAlpha:true} : {}),
           pixelFlow: pixelFlow ? {
             other: pixelFlow.other, curve: pixelFlow.pts && curvePointsText(pixelFlow.pts)
           } : undefined,
@@ -638,6 +779,7 @@
         textureScale: textureScale && isFinite(textureScale.value) ? textureScale.value : 1,
         textureInverted: textureInvert,
         _grainRgba: grain,
+        ...(textureOffset ? {_kritaTextureOffset:textureOffset} : {}),
         pressure: !!(sizeDyn || opDyn),
         /* 【第409轮】Krita 原生压力曲线（0..1 点集）；没有就留 undefined，不伪造 */
         pressureCurve: pressureCurve,
@@ -652,8 +794,8 @@
         scatterPct: scatterPctVal,
         scatterBothAxes: scatterBothVal,
         scatterCount: scatterCountVal,
-        smudgeOn: colorRateVal > 0.001,
-        smudgeAmount: colorRateVal,
+        smudgeOn: !dormantColorRate && colorRateVal > 0.001,
+        smudgeAmount: dormantColorRate ? 0 : colorRateVal,
         source: 'krita',
         eraser: !!(params.EraserMode && /^(true|1)$/i.test(params.EraserMode.text.trim())),
         paintop: paintop ? paintop[1] : ''
@@ -748,7 +890,7 @@
   function trimNum(v) { return String(Number(Number(v).toFixed(6))); }
   function patchAttrNum(tagHtml, attr, want) {
     if (!isFinite(want)) return tagHtml;
-    if (attr === 'spacing') {
+    if (attr === 'spacing' || attr === 'ratio' || attr === 'hfade' || attr === 'vfade') {
       const old = spacingAttr(tagHtml, attr);
       if (!old || !/^[0-9.eE+-]+$/.test(old) || nearNum(Number(old), want)) return tagHtml;
       return spacingAttr(tagHtml, attr, trimNum(want));
@@ -904,37 +1046,57 @@
     const defParam = paramOf(xml, 'brush_definition');
     if (defParam) {
       const defBody = paramText(defParam);
-      const bodyStart = defParam.indexOf('?>');
+      const geometry = brush._rawKritaGeometry;
+      function edited(key) {
+        const value = brush[key];
+        if (!Number.isFinite(value)) return false;
+        if (!geometry || !Number.isFinite(geometry[key])) return true;
+        const delta = value - geometry[key];
+        // The general exporter wraps angles beyond one turn. Equivalent
+        // orientations must not turn that operation into a native XML edit.
+        return key === 'angle' ? Math.abs(delta - Math.round(delta / 360) * 360) > 1e-9 : Math.abs(delta) > 1e-9;
+      }
       const isResource = /\btype="(png_brush|gbr_brush)"/.test(defBody) && !/<MaskGenerator\b/.test(defBody);
+      // 原生单笔编辑和资源包的全局间距选项均支持 1000%，不套用重建模板的 500% 上限。
+      const spacing = Math.max(0.001, Math.min(10, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
+      function patchSpacing(tag) {
+        if (!edited('spacingPct') || !/^<Brush\b/.test(tag)) return tag;
+        const old = spacingAttr(tag, 'spacing');
+        if (!old || !/^[0-9.eE+-]+$/.test(old)) return tag;
+        // 单支修改同样属于手动间距；只改数值却保留自动间距，设置不会生效。
+        return spacingAttr(patchAttrNum(tag, 'spacing', spacing), 'useAutoSpacing', '0');
+      }
       if (!isResource) {
         const pixel = brush._rawParsedFlags && brush._rawParsedFlags.pixelSize;
         const diameter = Math.max(1, Math.min(5000, (brush.sizePx || 40) / ((pixel && pixel.strength) || 1)));
         let ratio = brush.roundness === undefined ? 1 : brush.roundness / 100;
-        ratio = Math.max(0.05, Math.min(1, ratio));
+        const nativeAuto = brush._rawParsedFlags && brush._rawParsedFlags.nativeAutoTip;
+        ratio = Math.max(nativeAuto ? 0.01 : 0.05, Math.min(1, ratio));
         const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 1 : brush.hardness));
         const angleRad = (isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180;
-        const spacing = Math.max(0.001, Math.min(5, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
         let inner = defParam;
         inner = inner.replace(/<(?:Brush|MaskGenerator)\b[^>]*>/g, function (tag) {
           let t = tag;
-          if (!skipDiameter && (!pixel || pixel.sizePx !== brush.sizePx) && /<MaskGenerator\b/.test(t)) t = patchAttrNum(t, 'diameter', diameter);
-          t = patchAttrNum(t, 'hfade', hardness);
-          t = patchAttrNum(t, 'vfade', brush.maskVFade === undefined ? hardness : brush.maskVFade);
-          t = patchAttrNum(t, 'ratio', ratio);
-          t = patchAttrNum(t, 'angle', angleRad);
-          t = patchAttrNum(t, 'spacing', spacing);
+          if (!skipDiameter && edited('sizePx') && (!pixel || pixel.sizePx !== brush.sizePx) && /<MaskGenerator\b/.test(t)) t = patchAttrNum(t, 'diameter', diameter);
+          if (/<MaskGenerator\b/.test(t)) {
+            if (edited('hardness')) t = patchAttrNum(t, 'hfade', hardness);
+            if (edited('maskVFade') || (edited('hardness') && brush.maskVFade === undefined))
+              t = patchAttrNum(t, 'vfade', brush.maskVFade === undefined ? hardness : brush.maskVFade);
+          }
+          if (edited('roundness')) t = patchAttrNum(t, 'ratio', ratio);
+          if (edited('angle')) t = patchAttrNum(t, 'angle', angleRad);
+          t = patchSpacing(t);
           return t;
         });
         if (inner !== defParam) {
           xml = xml.replace(defParam, function () { return inner; });
         }
-      } else if (brush.spacingPct !== undefined || isFinite(brush.angle)) {
+      } else if (edited('spacingPct') || edited('angle')) {
         const angleRad = (isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180;
-        const spacing = Math.max(0.001, Math.min(5, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
         const inner = defParam.replace(/<Brush\b[^>]*>/g, function (tag) {
           let t = tag;
-          if (brush.spacingPct !== undefined) t = patchAttrNum(t, 'spacing', spacing);
-          if (isFinite(brush.angle)) t = patchAttrNum(t, 'angle', angleRad);
+          t = patchSpacing(t);
+          if (edited('angle')) t = patchAttrNum(t, 'angle', angleRad);
           return t;
         });
         if (inner !== defParam) {
@@ -947,7 +1109,7 @@
     const smudge = Math.max(0, Math.min(1, brush.smudgeOn ? (brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount) : 0));
     xml = upsertNum(xml, 'OpacityValue', opacity, 1, 3);
     xml = upsertNum(xml, 'FlowValue', flow, 1, 3);
-    xml = upsertNum(xml, 'ColorRateValue', smudge, 0, 3);
+    if (!Number.isFinite(brush._rawParsedFlags?.dormantColorRate)) xml = upsertNum(xml, 'ColorRateValue', smudge, 0, 3);
     const pressureSize = brush.pressureSize === undefined ? !!brush.pressure : !!brush.pressureSize;
     const pressureOpacity = !!brush.pressureOpacity;
     const was = brush._rawParsedFlags || {};
@@ -1026,7 +1188,7 @@
       ['EraserMode', 'string', cdata(brush.eraser ? 'true' : 'false')],
       ['OpacityValue', 'string', cdata(num(opacity, 1))],
       ['FlowValue', 'string', cdata(num(brush.flowPct === undefined ? 1 : brush.flowPct, 1))],
-      ['ColorRateValue', 'string', cdata(num(brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount)) : 0, 0))],
+      ['ColorRateValue', 'string', cdata(num(colorRateForKritaWrite(brush), 0))],
       ['ScatterValue', 'string', cdata(num(brush.scatterOn ? Math.max(0, Math.min(10, (brush.scatterPct || 0) / 100)) : 0, 0))],
       ['Scatter/Enabled', 'string', cdata(brush.scatterOn ? 'true' : 'false')],
       ['Scatter/X', 'string', cdata('1')],
@@ -1353,7 +1515,7 @@
       ['EraserMode', 'string', cdata(brush.eraser ? 'true' : 'false')],
       ['OpacityValue', 'string', cdata(opacity.toFixed(3))],
       ['FlowValue', 'string', cdata(Math.max(0, Math.min(1, brush.flowPct === undefined ? 1 : brush.flowPct)).toFixed(3))],
-      ['ColorRateValue', 'string', cdata(Math.max(0, Math.min(1, brush.smudgeOn ? (brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount) : 0)).toFixed(3))],
+      ['ColorRateValue', 'string', cdata(colorRateForKritaWrite(brush).toFixed(3))],
       ['ScatterValue', 'string', cdata((brush.scatterOn ? Math.max(0, Math.min(1, (brush.scatterPct || 0) / 100)) : 0).toFixed(3))],
       ['PaintOpSettings/ignoreSpacing', 'string', cdata('false')],
       ['PressureSize', 'string', cdata(pressureSize ? 'true' : 'false')],
@@ -1515,7 +1677,7 @@
       xml = setParam(xml, prefix + 'UseSameCurve', 'true');
       xml = setParam(xml, prefix + 'curveMode', '0');
     }
-    xml = setParam(xml,'ColorRateValue',Math.max(0, Math.min(1, brush.smudgeOn ? (brush.smudgeAmount === undefined ? 0.3 : brush.smudgeAmount) : 0)).toFixed(3));
+    xml = setParam(xml,'ColorRateValue',colorRateForKritaWrite(brush).toFixed(3));
     if (brush.scatterOn) {
       xml = setParam(xml, 'ScatterValue', Math.max(0, Math.min(10, (brush.scatterPct || 0) / 100)).toFixed(3));
       xml = setParam(xml, 'Scatter/Enabled', 'true');
@@ -1699,7 +1861,7 @@
       if (opts.fidelity !== false && !opts.forceRebuild && brush._rawXml) {
         const scaleOverride=Number.isFinite(opts.sizeScale) && opts.sizeScale>0 && opts.sizeScale!==1;
         let xml = rawPresetXml(brush, { skipDiameter: scaleOverride }) || brush._rawXml;
-        if (brush.eraser !== undefined) xml = setParam(xml, 'EraserMode', brush.eraser ? 'true' : 'false');
+        // rawPresetXml 已处理显式橡皮编辑。旧预设可能仅有 CompositeOp，不能再补一条 EraserMode=false。
         if (opts.noTextureBake === true) xml = setParam(xml, 'Texture/Pattern/Enabled', 'false');
         // Apply only explicit export overrides; retain other native XML fields.
         /* 第201轮（第189轮审查 P2-#12）：原生 XML 透传乘倍数后也守 5000px 上限（与 convert.js GUARD_RULES 一致）。
@@ -1799,7 +1961,7 @@
     return { bytes: bytes, count: list.length, files: all.length, warnings: warnings };
   }
 
-  const api = { isKpp, parseKpp, brushResourcePool, writeKpp, writeBundle, sensorPointsFor, colorJitterSensors };
+  const api = { isKpp, parseKpp, brushResourcePool, writeKpp, writeBundle, bundleHardnessMode, sensorPointsFor, colorJitterSensors, tiledSubtractGrain, staticBruSubtractEligible, staticBruSubtractMask };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { krita: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

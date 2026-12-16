@@ -428,10 +428,11 @@
     const s = Number(sizePx);
     if (!(sp > 0) || !(s > 0)) return spacingPct;
     const k = m.SPACING_KNEE;
+    if (sp >= k.capPct) return spacingPct;                    // 上限只限制补偿，不能压低原间距
     const target = k.acceptRatio * 0.84 * s;                 // 想要的落点直径
     const need = Math.pow(target / k.stampAtOnePercent, 1 / k.exponent);
     if (!(need > sp)) return spacingPct;                     // 现有间距已经够
-    return Math.round(Math.min(k.capPct, need) * 100) / 100;
+    return Math.max(sp, Math.round(Math.min(k.capPct, need) * 100) / 100);
   };
 
   m.depthToF123 = function (uiDepth) {
@@ -611,6 +612,11 @@
     return baseFlow;
   };
 
+  // 5% 下限只保护已有的淡墨；显式关闭的通道不能凭空产生墨量。
+  function lowLoadGlaze(value) {
+    return value === 0 ? 0 : Math.max(0.05, value * 0.65);
+  }
+
   m.OPACITY_RULES = [
     {
       id: 'low-load-glaze',
@@ -624,7 +630,7 @@
           Number(p.dynamicsLoad) <= 0.15 && Number(p.dynamicsPressureOpacity) > 0.1 &&
           !(match && match.grainLayer);
       },
-      apply: function (b, baseOp) { return Math.max(0.05, baseOp * 0.65); }
+      apply: function (b, baseOp) { return lowLoadGlaze(baseOp); }
     },
     {
       id: 'dense-light-glaze-grain',
@@ -861,8 +867,8 @@
           c.mainLoad > 0 && c.mainLoad <= 0.15 && Number(c.p.dynamicsPressureOpacity) > 0.1;
       },
       apply: function (c, out) {
-        out.secOpacity = Math.max(0.05, c.secOpacityBase * 0.65);
-        out.secFlow = Math.max(0.05, c.secFlowBase * 0.65);
+        out.secOpacity = lowLoadGlaze(c.secOpacityBase);
+        out.secFlow = lowLoadGlaze(c.secFlowBase);
       }
     },
     {
@@ -875,10 +881,14 @@
           !(c.brush.tip && c.brush.tip.rgba) && c.mainLoad > 0 && c.mainLoad < 0.85;
       },
       apply: function (c, out) {
-        out.secOpacity = Math.max(0.25, Math.round(c.secOpacityBase * 0.88 * 1000) / 1000);
-        out.secFlow = Math.max(0.2, Math.round(c.secFlowBase * Math.min(0.65, (c.subLoad > 0 ? c.subLoad : 0.5) * 1.1) * 1000) / 1000);
-        out.priOpacity = Math.max(0.4, Math.round(c.priOpacityBase * 0.90 * 1000) / 1000);
-        out.priFlow = Math.max(0.2, Math.round(c.priFlowBase * Math.min(0.6, c.mainLoad * 0.8) * 1000) / 1000);
+        // 合成圆头仅需减墨。原来的下限用于限制减幅，不能让 1% 反升到 20%～40%。
+        function reduceInk(value, scale, floor) {
+          return Math.min(value, Math.max(floor, Math.round(value * scale * 1000) / 1000));
+        }
+        out.secOpacity = reduceInk(c.secOpacityBase, 0.88, 0.25);
+        out.secFlow = reduceInk(c.secFlowBase, Math.min(0.65, (c.subLoad > 0 ? c.subLoad : 0.5) * 1.1), 0.2);
+        out.priOpacity = reduceInk(c.priOpacityBase, 0.90, 0.4);
+        out.priFlow = reduceInk(c.priFlowBase, Math.min(0.6, c.mainLoad * 0.8), 0.2);
       }
     },
     {
