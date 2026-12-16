@@ -56,18 +56,18 @@
 <main>
   <div id="conversionWorkspace">
   <section id="step1" class="step">
-    <section id="dropzone" class="dropzone" aria-label="导入笔刷">
+    <div class="step-head">
+      <div class="step-title"><h2 id="brushImportTitle">导入笔刷</h2></div>
+    </div>
+    <section id="dropzone" class="dropzone" aria-labelledby="brushImportTitle">
       <div class="dz-inner">
         <div class="dz-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </div>
-        <div class="dz-copy">
-          <h2 class="dz-title">导入笔刷<span>或拖入文件</span></h2>
-          <div class="dz-formats">
-            <span>Procreate、画世界Pro、Photoshop、CSP</span><span>、天生会画、Krita、SAI2、GIMP</span> 等
-          </div>
+        <p class="dz-title dz-sub">拖到窗口任意位置，或<button id="btnPickBrush" type="button" class="btn ghost" aria-label="选择笔刷文件">点击选择</button></p>
+        <div class="dz-formats" aria-label="常见支持格式">
+          <span>Procreate</span><span>画世界Pro</span><span>Photoshop</span><span>CSP / 优动漫</span><span>天生会画</span><span>Krita</span><span>SAI2</span><span>GIMP</span>
         </div>
-        <button id="btnPickBrush" type="button" class="btn ghost">选择文件</button>
         <button id="btnPickFolder" type="button" class="btn ghost dz-folder-btn">选择文件夹</button>
         <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
         <!-- Do not restrict accept: iOS document pickers can gray out custom brush types. The parser validates selected files. -->
