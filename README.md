@@ -2,7 +2,7 @@
 
 在浏览器里转换 Photoshop、Procreate、画世界 Pro 等绘画软件的笔刷。转换在本机完成，不上传笔刷文件。
 
-**[打开在线转换器](https://lostintianyi0712.github.io/brush-converter/)** · [版本信息](./version.json)
+**[打开在线转换器](https://lostintianyi0712.github.io/brush-converter/)** · [下载 Windows / Android 版](https://github.com/LostinTianyi0712/brush-converter/releases/latest) · [版本信息](./version.json)
 
 ## 三步上手
 
