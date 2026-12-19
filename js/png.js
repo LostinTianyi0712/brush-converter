@@ -6,6 +6,9 @@
   const zlib = isNode ? require('./zlib.js') : root.BC.zlib;
 
   const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  /* 文本块只用 zlib 压缩文本（Krita preset JSON/XML 等）；解压前设上限，
+     防止几十 KB 的 zTXt/iTXt 炸弹在 readTextChunks 阶段撑爆内存。 */
+  const MAX_TEXT_INFLATE = 16 * 1024 * 1024;
 
   function isPng(b) {
     if (b.length < 8) return false;
@@ -60,8 +63,11 @@
     const bitsPerPixel = channels * bd;
     const stride = Math.ceil((w * bitsPerPixel) / 8);
     const bpp = Math.max(1, Math.ceil(bitsPerPixel / 8));
-    const raw = zlib.inflate(util.concat(idat));
-    if (!raw || raw.length !== (stride + 1) * h) throw new Error('PNG 扫描行数据长度异常');
+    const expectedRaw = (stride + 1) * h;
+    let raw;
+    try { raw = zlib.inflateLimited(util.concat(idat), expectedRaw); }
+    catch (e) { throw new Error('PNG 扫描行数据解压失败：' + (e && e.message ? e.message : e)); }
+    if (!raw || raw.length !== expectedRaw) throw new Error('PNG 扫描行数据长度异常');
     const out = new Uint8Array(w * h * 4);
     const prev = new Uint8Array(stride);
     const line = new Uint8Array(stride);
@@ -357,7 +363,7 @@
         let z = 0;
         while (z < data.length && data[z] !== 0) z++;
         const key = util.utf8Decode(data.subarray(0, z));
-        try { out[key] = util.utf8Decode(zlib.inflate(data.subarray(z + 2))); } catch (e) { /* ignore */ }
+        try { out[key] = util.utf8Decode(zlib.inflateLimited(data.subarray(z + 2), MAX_TEXT_INFLATE)); } catch (e) { /* ignore */ }
       } else if (type === 'iTXt') {
         let z = 0;
         while (z < data.length && data[z] !== 0) z++;
@@ -374,7 +380,7 @@
           const translated = data.subarray(q, a);
           const body = data.subarray(a + 1);
           try {
-            out[key] = util.utf8Decode(compressed ? zlib.inflate(body) : body);
+            out[key] = util.utf8Decode(compressed ? zlib.inflateLimited(body, MAX_TEXT_INFLATE) : body);
           } catch (e) { /* ignore */ }
         }
       } else if (type === 'IEND') {

@@ -103,6 +103,10 @@
     'AllDirScattering', 'GaussianDistribution', 'AbsoluteSize', 'IntegerPosition',
     'HighQualitySampling', 'ColJitter', 'HueJitter', 'SaturationJitter', 'BrightnessJitter',
     'ApplyToEachShape', 'Opacity', 'EdgeHardness'];
+  const TOOL_KEYS = new Set(['id', 'name', 'desc', 'brpat_vsbpos', 'brwav', 'drawmode',
+    'brsize', 'brsizesc', 'depth', 'f_prs2sz', 'f_prs2dp', 'f_prs2bl', 'prsfeel', 'szmin',
+    'dpmin', 'dpmax', 'quality', 'blend', 'water', 'stretch', 'bfval', 'txval', 'texscl',
+    'texinvf', 'brfnam', 'texnam', 'smooth', 'edgehdns', 'f_keepopac']);
 
   function sameVal(a, b) {
     return a === b || (typeof a === 'number' && typeof b === 'number' && a !== a && b !== b);
@@ -276,6 +280,28 @@
      这里只产出「拖进去就生效」的目录结构，不生成任何 exe/自解压包。 */
   const DROP_IN_ROOT = 'SAIv2/settings/';
 
+  /* 写端专属上限或会改变语义的合并（不在共享数值卫生里）要明确告知用户。 */
+  function writerWarnings(brush) {
+    const warnings = [];
+    const label = brush.name || '未命名';
+    if (brush.scatterOn !== false && brush.scatterCount !== undefined && brush.scatterCount !== null &&
+        Number.isFinite(Number(brush.scatterCount))) {
+      const raw = Number(brush.scatterCount);
+      const written = Math.max(1, Math.min(20, Math.round(raw || 1)));
+      if (written !== Math.round(raw)) warnings.push(label + '：散布数量 ' + raw + ' 超出 SAI2 范围 1–20，已写为 ' + written);
+    }
+    if (brush.sai2Scaling !== undefined && brush.sai2Scaling !== null && Number.isFinite(Number(brush.sai2Scaling))) {
+      const raw = Number(brush.sai2Scaling);
+      const written = Math.max(0, Math.min(200, Math.round(raw)));
+      if (written !== Math.round(raw)) warnings.push(label + '：缩放 ' + raw + ' 超出 SAI2 范围 0–200，已写为 ' + written);
+    }
+    if (brush.smudgeOn === true && !(Number(brush.smudgeAmount) > 0))
+      warnings.push(label + '：混色/涂抹已开启但强度为 0，SAI2 只能写 blend=0（回读为关闭）');
+    if (brush.wetEdgesOn === true && !(Number(brush.wetEdgesAmount) > 0))
+      warnings.push(label + '：湿边已开启但强度为 0，SAI2 只能写 water=0（回读为关闭）');
+    return warnings;
+  }
+
   function makeSai2Files(brushList, opts) {
     const files = [];
     const used = new Set();
@@ -286,6 +312,7 @@
       let made;
       try { made = makeSai2Brush(brush, opts); }
       catch (e) { warnings.push((brush.name || '未命名') + '：' + e.message); continue; }
+      for (const w of writerWarnings(brush)) warnings.push(w);
       let base = made.name, i = 2;
       while (used.has(base.toLowerCase())) { base = made.name + '_' + i; i++; }
       used.add(base.toLowerCase());
@@ -376,7 +403,7 @@
       const szmin = Math.max(0, Math.min(100, Math.round((b.minSizeRatio === undefined ? 0 : b.minSizeRatio) * 100)));
       const bfval = b.flowPct !== undefined && Number.isFinite(Number(b.flowPct))
         ? Math.max(0, Math.min(100, Math.round(Number(b.flowPct) * 100)))
-        : (rawTool.bfval !== undefined ? Number(rawTool.bfval) : 50);
+        : (rawTool.bfval !== undefined ? Number(rawTool.bfval) : null);
       const stretch = b.colorStretch !== undefined && Number.isFinite(Number(b.colorStretch))
         ? Math.max(0, Math.min(100, Math.round(Number(b.colorStretch) * 100)))
         : (rawTool.stretch !== undefined ? Number(rawTool.stretch) : 90);
@@ -407,8 +434,13 @@
       put('blend', Math.round((b.smudgeAmount === undefined ? 0 : b.smudgeAmount) * 100), ['smudgeAmount']);
       put('water', Math.round((b.wetEdgesAmount === undefined ? 0 : b.wetEdgesAmount) * 100), ['wetEdgesAmount']);
       put('stretch', stretch, ['colorStretch']);
-      put('bfval', bfval, ['flowPct']);
-      put('txval', Math.max(0, Math.min(100, Math.round((b.textureDepth === undefined ? 1 : b.textureDepth) * 100))), ['textureDepth']);
+      /* 未定义 flowPct 时不伪造默认 bfval=50：否则成对包回读会把 50 当真实流量，
+         再导出凭空多出 Density（第157轮既有口径，也避免 SAI2-07 修复后回环震荡）。 */
+      if (bfval !== null) put('bfval', bfval, ['flowPct']);
+      {
+        const tdRaw = b.textureDepth === undefined ? 1 : Number(b.textureDepth);
+        put('txval', Math.max(0, Math.min(100, Math.round((Number.isFinite(tdRaw) ? tdRaw : 1) * 100))), ['textureDepth']);
+      }
       if (b.textureScale !== undefined && Number.isFinite(Number(b.textureScale))) {
         put('texscl', Math.max(1, Math.min(1000, Math.round(Number(b.textureScale) * 100))), ['textureScale']);
       } else if (rawTool.texscl !== undefined) {
@@ -424,6 +456,14 @@
       put('smooth', Math.round((b.smoothingStrength === undefined ? 0 : b.smoothingStrength) * 100), ['smoothingStrength']);
       put('edgehdns', Math.round((b.hardness === undefined ? 1 : b.hardness) * 100), ['hardness']);
       put('f_keepopac', keepopac, ['keepOpacity']);
+      /* 与 buildIni 相同的回声纪律：本工具不认识的 toolnrm 键（含 bri 等历史字段）
+         在原生来源里原样透传，不能因为没映射就静默丢掉。 */
+      if (nativeSource) {
+        for (const k of Object.keys(rawTool)) {
+          if (k === '__section' || TOOL_KEYS.has(k)) continue;
+          out.push(k + '=' + (rawText && rawText[k] !== undefined ? rawText[k] : rawTool[k]));
+        }
+      }
       out.push('');
     });
     return util.utf8Encode(out.join(NL));

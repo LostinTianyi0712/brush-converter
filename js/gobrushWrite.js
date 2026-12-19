@@ -223,7 +223,6 @@
        · 源里有、模板里没有的（手信 hover* 11 项）→ 连源记录的元数据追加到属性块末尾。
      「动没动」用 gobrush.js 解析时留下的 gopaintPropBase 快照逐字段比，不用全量快照覆盖
      已知字段（第227轮那种做法一次红了 21 项）。 */
-  const TAPER_DEPS = ['taperOn', 'taperSize', 'taperOpacity', 'taperStartLength', 'taperEndLength'];
   const PROP_DEPS = {
     strokeSpacing: ['spacingPct'],
     propertiesMaxSize: ['sizePx', 'minSizeRatio', 'gopaintMaxSizePct'],
@@ -243,8 +242,10 @@
     doubleBrushOutline: ['dualOutline'],
     dynamicsJitterSize: ['sizeJitterPct', 'jitterSizePct'],
     dynamicsJitterAlpha: ['opacityJitterPct', 'jitterOpacityPct'],
-    dynamicsSpeedSize: ['speedSizePct'],
-    dynamicsSpeedAlpha: ['speedOpacityPct'],
+    dynamicsSpeedSize: ['speedSizePct', 'speedSizeDyn'],
+    dynamicsSpeedAlpha: ['speedOpacityPct', 'speedOpacityDyn'],
+    pencilTiltSize: ['tiltSizeDyn'],
+    pencilTiltAlpha: ['tiltOpacityDyn'],
     shapeRoundnessJitter: ['roundnessJitterPct'],
     grainBrightness: ['textureBrightness'],
     grainContrast: ['textureContrast'],
@@ -264,19 +265,24 @@
     pencilPressureSize: ['pressureSize', 'pressure'],
     pencilPressureAlpha: ['pressureOpacity'],
     pencilPressureFlow: ['dynamicsControlFlow'],
-    taperPressureHead: TAPER_DEPS,
-    taperPressureTail: TAPER_DEPS,
-    taperPressureSize: TAPER_DEPS,
-    taperPressureAlpha: TAPER_DEPS,
-    taperPressurePressure: TAPER_DEPS,
+    taperPressureHead: ['taperOn', 'taperStartLength'],
+    taperPressureTail: ['taperOn', 'taperEndLength'],
+    taperPressureSize: ['taperOn', 'taperSize'],
+    taperPressureAlpha: ['taperOn', 'taperOpacity'],
+    taperPressurePressure: ['taperOn'],
     shapeRotationAngle: ['angle'],
     shapeCompression: ['roundness'],
     shapeRotation: ['dynamicsControlAngle', 'bruRotationMode'],
+    shapeFlipX: ['flipY'],
+    shapeFlipY: ['flipX'],
     /* ── 第3步：混色 / 湿边（量纲待真机标定，见 SMUDGE_ANCHOR 注释） ─────── */
     propertiesSmudge: ['smudgeOn', 'smudgeAmount'],
-    wetMixDilution: ['wetEdgesOn', 'wetEdgesAmount'],
+    /* wetMixDilution 是 subWetMix 组的「稀释」，不是 renderingBlend 的湿边强度：
+       不随湿边改写，未标定前由 buildPropPlan 原样保留 raw。 */
     renderingWetEdges: ['wetEdgesOn', 'wetEdgesAmount'],
-    renderingBurntEdges: ['burntEdgesAmount']
+    renderingBurntEdges: ['burntEdgesAmount'],
+    renderingAlphaThreshold: ['alphaThreshold'],
+    renderingThresholdAmount: ['alphaThresholdAmount', 'alphaThreshold'],
   };
   /* 混色「关」的锚点：原生 5 支独立样本（楷书×4 + 调色刀）都是 75，手信是 86。
      没有真机标定前，只把「有混色的笔刷」按 0..1 强度从锚点推到 100，关掉时写回锚点——
@@ -287,6 +293,33 @@
 
   function nativePropSource(brush) {
     return (brush && brush.source === 'gopaint' && brush.gopaintProps && brush.gopaintPropBase) ? brush : null;
+  }
+  // 「全部开启」使未启用的尺寸压感开始响应，不是把已生效的
+  // 滑块拉到满档。负的原生值是反向响应，和 0（关闭）不同。
+  function enableNativeSizePressure(value, axis) {
+    return axis?.type === 'VALUE' && axis.group === 'pencilPressure' && axis.min === -100 && axis.max === 100 &&
+      Number.isInteger(value) && value !== 0 && value >= -100 && value <= 100 ? value : 100;
+  }
+  // GoPaint's stylus-pressure Bleed (渗流) is distinct from Tilt Bleed and wet edges.
+  function activeNativePressureBleed(values, meta) {
+    const axis = meta?.pencilPressureBleed, value = values?.pencilPressureBleed;
+    return axis?.type === 'VALUE' && axis.group === 'pencilPressure' && axis.min === 0 && axis.max === 100 &&
+      Number.isInteger(value) && value > 0 && value <= 100;
+  }
+  // Taper geometry can remain enabled without its optional pressure response.
+  function activeTaperGeometry(head, tail, size, alpha) {
+    const positive = n => Number.isInteger(n) && n > 0 && n <= 100;
+    return (positive(head) || positive(tail)) && (positive(size) || positive(alpha));
+  }
+  function knownNativeTaperPressure(values, meta) {
+    const axis = meta?.taperPressurePressure, value = values?.taperPressurePressure;
+    return axis?.type === 'VALUE' && axis.group === 'taperPressure' && axis.min === 0 && axis.max === 100 &&
+      Number.isInteger(value) && value >= 0 && value <= 100;
+  }
+  function explicitProcreateTaperPressureZero(brush) {
+    const archive = brush._rawArchive;
+    return brush.source === 'procreate' && !brush.dualOn && !brush.dualSubBrush && !brush.dualBrush && !brush.dualTip &&
+      archive?.length && util.ascii(archive, 0, 8) === 'bplist00' && brush._params?.taperPressure === 0;
   }
   // 只有已确认的原生间距刻度可显式写入 0。外来笔刷仍使用原来的下限。
   function nativeSpacingAxis(brush) {
@@ -304,7 +337,7 @@
 
   function originalSizeLimit(brush, tip, flags) {
     if (!nativePropSource(brush) || !brush._rawGobrush?.length || !brush._rawTipState ||
-        flags.sizeTouched || brush.dualOn || brush.flipX || brush.flipY ||
+        flags.sizeTouched || brush.dualOn ||
         tip.w !== brush.tip?.w || tip.h !== brush.tip?.h ||
         (flags.prop18 && SIZE_BOUND_PROPS.some(key => Object.prototype.hasOwnProperty.call(flags.prop18, key)))) return undefined;
     const [high, low] = SIZE_BOUND_PROPS.map(key => brush.gopaintPropMeta?.[key]);
@@ -353,6 +386,35 @@
         values.shapeRotation !== (base.bruRotationMode === 1 ? 100 : 0)) return undefined;
     return follow ? 100 : 0;
   }
+  // Procreate path jitter is positional; the GoPaint Shape Scatter axis
+  // rotates each stamp. Do not infer that axis from a purely positional source.
+  function knownProcreatePositionOnly(brush) {
+    const archive = brush._rawArchive, pc = brush._params;
+    if (brush.source !== 'procreate' || !archive?.length || util.ascii(archive, 0, 8) !== 'bplist00' ||
+        brush.dualOn || brush.dualSubBrush || brush.dualBrush || brush.dualTip ||
+        pc?.shapeScatter !== 0 || brush.angleJitterDeg !== 0 ||
+        (brush.procreateRotationScatterPct !== undefined && brush.procreateRotationScatterPct !== 0) ||
+        (pc.shapeRandomise !== undefined && pc.shapeRandomise !== false) ||
+        (pc.shapeScatterRoll !== undefined && pc.shapeScatterRoll !== false)) return false;
+    return [pc.plotJitter, pc.plotJitterLongitudinal].some(value => Number.isFinite(value) && value > 0 && value <= 10);
+  }
+
+  // BRU f58 controls positional scatter, while f21 controls random stamp angles.
+  // Existing dual baking cannot distinguish angle jitter within a composite tip.
+  // Only suppress the inherited shape-axis fallback if all contributing layers
+  // are proven to have their own angular randomizer off.
+  function knownBruPositionOnly(brush, opts) {
+    if (brush.source !== 'bru' || !brush._rawMeta?.length || brush._bruNativePositionScatterOnly !== true ||
+        brush.angleJitterDeg !== 0 || brush.scatterOn !== true ||
+        !Number.isFinite(brush.scatterPct) || brush.scatterPct <= 0) return false;
+    if (brush.dualOn && brush.dualTip && opts.dualBake !== false && opts.noDualBake !== true) {
+      const sub = brush.dualSubBrush;
+      return sub?.source === 'bru' && sub._bruNativeRandomAngleOff === true && sub.angleJitterDeg === 0 &&
+        (brush.dualBrush?.angleJitterDeg === undefined || brush.dualBrush.angleJitterDeg === 0);
+    }
+    return true;
+  }
+
   // Both native editors use a signed path-rotation slider, distinct from a
   // fixed angle and from stylus or mirror controls. Only map the documented
   // scalar from a parsed, ordinary Procreate single; don't infer other axes.
@@ -360,7 +422,7 @@
     if (brush?.source !== 'procreate' || !brush._rawArchive?.length ||
         util.ascii(brush._rawArchive, 0, 8) !== 'bplist00' ||
         brush.dualOn || brush.dualBrush || brush.dualSubBrush || brush.dualTip ||
-        brush.flipX || brush.flipY || brush.flipXJitter || brush.flipYJitter ||
+        brush.flipX || brush.flipY || brush._gopaintBakedFlipSource || brush.flipXJitter || brush.flipYJitter ||
         brush._procreateDualBridge || brush._nativeArchiveBackup || brush._bruExtra ||
         opts?.grainMode === 'tip' || opts?.prop18?.shapeRotation !== undefined) return undefined;
     const native = brush._params, before = brush._rawNormalized;
@@ -658,6 +720,38 @@
     return out;
   }
 
+  function constrainNativeSize(info, size, extra, label, warnings) {
+    const [hiKey, loKey] = SIZE_BOUND_PROPS;
+    const own = (obj, name) => obj && Object.prototype.hasOwnProperty.call(obj, name);
+    if (!extra.sizeTouched && !SIZE_BOUND_PROPS.some(key => own(extra.prop18, key))) return {size, extra};
+    const {meta, values} = gobrush.extractProps(info);
+    const hi = meta[hiKey], lo = meta[loKey];
+    const valid = bound => bound && bound.type === 'VALUE' && bound.group === 'propertiesAction' &&
+      bound.min === 0 && Number.isInteger(bound.max) && bound.max >= 1 && bound.max <= 1600;
+    if (!valid(hi) || !valid(lo)) return {size, extra};
+    const plan = Object.assign({}, extra.propPlan, extra.prop18);
+    const requestedHi = own(plan, hiKey) ? plan[hiKey] : values[hiKey];
+    const requestedLo = own(plan, loKey) ? plan[loKey] : values[loKey];
+    if (!Number.isInteger(requestedHi) || !Number.isInteger(requestedLo)) return {size, extra};
+    const nextHi = Math.max(0, Math.min(hi.max, requestedHi));
+    const nextLo = Math.max(0, Math.min(lo.max, nextHi, requestedLo));
+    if (nextHi === requestedHi && nextLo === requestedLo) return {size, extra};
+    plan[hiKey] = nextHi;
+    plan[loKey] = nextLo;
+    if (extra.sizeTouched && Number.isFinite(size)) {
+      // Convert the already planned toolbar position to diameter units,
+      // then express it inside the original slider range without widening it.
+      const diameter = requestedLo + (requestedHi - requestedLo) * size / 100;
+      size = nextHi === nextLo ? 100 :
+        Math.max(0, Math.min(100, Math.round((diameter - nextLo) * 100 / (nextHi - nextLo))));
+    }
+    const changes = [];
+    if (nextHi !== requestedHi) changes.push('最大值 ' + requestedHi + '→' + nextHi);
+    if (nextLo !== requestedLo) changes.push('最小值 ' + requestedLo + '→' + nextLo);
+    warnings.push(label + '：尺寸超出原生滑块范围，已限制（' + changes.join('，') + '），未扩大滑块范围；双笔的原比例可能改变。');
+    return {size, extra:{...extra, propPlan:plan, prop18:undefined}};
+  }
+
   function patchGobrushContainer(rawBytes, nativeUuid, name, size, opacity, extra, brush) {
     if (!rawBytes || !rawBytes.length || !zip.isZip(rawBytes)) return null;
     let entries;
@@ -691,7 +785,10 @@
     const targetUuid = wantUuid || entries[primaryIdx].name.replace(/^brush_/i, '').replace(/\.info$/i, '');
     // 解析名会 trim，写回未改名的笔刷不能顺带裁掉 B002 原始字节。
     const keepName = brush.gopaintPropBase && brush.gopaintPropBase.name === brush.name;
-    const patchedInfo = patchInfoInPlace(entries[primaryIdx].data(), targetUuid, keepName ? null : name, size, opacity, extra);
+    const warnings = [];
+    const mainInfo = entries[primaryIdx].data();
+    const constrained = constrainNativeSize(mainInfo, size, extra, '天生会画「' + name + '」主笔', warnings);
+    const patchedInfo = patchInfoInPlace(mainInfo, targetUuid, keepName ? null : name, constrained.size, opacity, constrained.extra);
     if (!patchedInfo) return null;
     const outFiles = entries.map(function (e, i) {
       let data = i === primaryIdx ? patchedInfo : e.data();
@@ -706,9 +803,21 @@
           else if (active !== undefined && active !== (sub.gopaintProps[key] > 0)) plan[key] = active ? 100 : 0;
         }
         const off = extra.pressure === false ? false : undefined;
-        update('pencilPressureSize', sub.pressureSize, extra.pressure);
+        if (extra.pressure === true) {
+          const cur = gobrush.extractProps(data);
+          plan.pencilPressureSize = enableNativeSizePressure(cur.values.pencilPressureSize, cur.meta.pencilPressureSize);
+        } else update('pencilPressureSize', sub.pressureSize, extra.pressure);
         update('pencilPressureAlpha', sub.pressureOpacity, off);
         update('pencilPressureFlow', sub.dynamicsControlFlow === 2, off);
+        if (off === false) {
+          const cur = gobrush.extractProps(data);
+          if (activeNativePressureBleed(cur.values, cur.meta)) plan.pencilPressureBleed = 0;
+          const v = cur.values;
+          if (knownNativeTaperPressure(v, cur.meta) &&
+              activeTaperGeometry(v.taperPressureHead, v.taperPressureTail, v.taperPressureSize, v.taperPressureAlpha)) {
+            plan.taperPressurePressure = 0;
+          }
+        }
         const base = sub.gopaintPropBase;
         if (base) {
           // 两个编辑入口都指向同一支原生副笔；仅写回实际改动的图表轴。
@@ -729,8 +838,35 @@
             if (rotation !== undefined) plan.shapeRotation = rotation;
           }
         }
+        // 整体尺寸倍数必须同样作用到原生副笔，保持主副比例。
+        let subSize = null;
+        const scale = Number(extra.sizeScale);
+        if (Number.isFinite(scale) && scale > 0 && scale !== 1 && Number(sub.sizePx) > 0) {
+          const cur = gobrush.extractProps(data);
+          const hi = cur.meta.propertiesMaxSize, lo = cur.meta.propertiesMinSize;
+          const curMax = cur.values.propertiesMaxSize, curMin = cur.values.propertiesMinSize;
+          if (hi && hi.type === 'VALUE' && hi.group === 'propertiesAction' &&
+              lo && lo.type === 'VALUE' && lo.group === 'propertiesAction' &&
+              Number.isInteger(curMax) && Number.isInteger(curMin) && curMin >= 0 && curMax >= curMin &&
+              Number.isInteger(hi.max) && hi.max >= 1 && hi.max === lo.max) {
+            const dpiRaw = Number(extra.canvasDpi === undefined ? 300 : extra.canvasDpi);
+            const dpi = Number.isFinite(dpiRaw) && dpiRaw > 0 ? dpiRaw : 300;
+            const px = Number(sub.sizePx) * scale;
+            const diameterPct = px / 2.3 * 300 / dpi;
+            const maxSizePct = Math.max(1, Math.ceil(diameterPct), curMax);
+            const ratio = Number.isFinite(sub.minSizeRatio) ? Math.max(0, Math.min(1, sub.minSizeRatio)) : 0.1;
+            const minSizePct = Math.min(maxSizePct, Math.round(diameterPct * ratio));
+            subSize = maxSizePct === minSizePct ? 100 :
+              Math.max(0, Math.min(100, Math.round((diameterPct - minSizePct) / (maxSizePct - minSizePct) * 100)));
+            plan.propertiesMaxSize = maxSizePct;
+            plan.propertiesMinSize = minSizePct;
+          }
+        }
         if (Object.keys(plan).length) {
-          data = patchInfoInPlace(data, null, null, null, null, {propPlan:plan}) || data;
+          const subExtra = {propPlan:plan};
+          if (subSize !== null) subExtra.sizeTouched = true;
+          const constrained = constrainNativeSize(data, subSize, subExtra, '天生会画「' + name + '」副笔', warnings);
+          data = patchInfoInPlace(data, null, null, constrained.size, null, constrained.extra) || data;
         }
       }
       const old = brush && brush.gopaintPropBase && brush.gopaintPropBase.opacity;
@@ -758,7 +894,8 @@
       }
       return { name: e.name, data };
     });
-    return { bytes: zip.writeGopaint(outFiles, targetUuid), name: name, uuid: targetUuid, nativePatched: true };
+    return { bytes: zip.writeGopaint(outFiles, targetUuid), name: name, uuid: targetUuid, nativePatched: true,
+      ...(warnings.length ? {warnings} : {}) };
   }
 
   function extractGroupInfoFromRaw(rawGroupBytes) {
@@ -796,18 +933,58 @@
     return null;
   }
 
+  // Keep both random-color clocks from a mixed native Procreate preset.
+  // This uses the existing approximate percentage/brightness conversion,
+  // and does not reinterpret pressure, tilt, or roll as a random clock.
+  function mixedProcreateRandomColors(brush) {
+    const pc = brush._params, before = brush._rawNormalized, archive = brush._rawArchive;
+    if (brush.source !== 'procreate' || !pc || !before || !archive || util.ascii(archive, 0, 8) !== 'bplist00' ||
+        brush.colorDynamicsOn !== true || before.colorDynamicsOn !== true || brush.colorPerTip !== before.colorPerTip)
+      return null;
+    const rows = [
+      ['Hue', 'colorJitterHue', ['dynamicsJitterHue'], ['dynamicsJitterStrokeHue']],
+      ['Saturation', 'colorJitterSat', ['dynamicsJitterSaturation'], ['dynamicsJitterStrokeSaturation']],
+      ['Lightness', 'colorJitterVal', ['dynamicsJitterLightness', 'dynamicsJitterDarkness'],
+        ['dynamicsJitterStrokeLightness', 'dynamicsJitterStrokeDarkness']],
+      ['SecondaryColor', 'colorJitterFgBg', ['jitterSecondary'], ['jitterStrokeSecondary']]
+    ];
+    function percent(fields) {
+      const values = fields.map(k => pc[k]).filter(v => v !== undefined);
+      if (!values.every(v => Number.isFinite(v) && v >= 0 && v <= 1)) return undefined;
+      return Math.round(100 * Math.max(0, ...values));
+    }
+    const clocks = rows.map(([key, field, stamp, stroke]) => [key, field, percent(stamp), percent(stroke)]);
+    if (!clocks.some(c => c[2] > 0) || !clocks.some(c => c[3] > 0)) return null;
+    const out = {};
+    for (const [key, field, stamp, stroke] of clocks) {
+      if (stamp === undefined || stroke === undefined || !samePropValue(brush[field], before[field])) continue;
+      out[key] = {stamp, stroke};
+    }
+    return out;
+  }
+
   function populatePropPlan(brush, USER, spacing, opacity, singleLayer, foreignGraph) {
     const minAlphaRatio = (EXTRA.minOpacityRatio !== undefined) ? Math.max(0, Math.min(1, EXTRA.minOpacityRatio)) : 1;
     const flow = (EXTRA.flowPct !== undefined) ? Math.round(EXTRA.flowPct * 100) : 100;
     const depth = EXTRA.hasTexture
       ? Math.round((EXTRA.textureDepth === undefined ? 0.5 : EXTRA.textureDepth) * 100) : 0;
+    // 原生 GoPaint 的 shapeScatter 元数据为 0..200；只在原生证据匹配时放开到 200，其它来源仍夹到 100。
+    const scatterMeta = nativePropSource(brush) && brush.gopaintPropMeta && brush.gopaintPropMeta.shapeScatter;
+    const scatterMax = scatterMeta && scatterMeta.type === 'VALUE' && scatterMeta.group === 'shapeAction' &&
+      scatterMeta.min === 0 && scatterMeta.max === 200 ? scatterMeta.max : 100;
     const scatter = (EXTRA.scatter !== undefined && EXTRA.scatter !== null)
-      ? Math.max(0, Math.min(100, Math.round(EXTRA.scatter))) : 0;
+      ? Math.max(0, Math.min(scatterMax, Math.round(EXTRA.scatter))) : 0;
     const clamp01 = function (v, def) {
       const n = Number(v);
       return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : def;
     };
     const pctOf = function (v, def) { return Math.round(clamp01(v, def) * 100); };
+    // 湿边开关可单独修改：关闭写显式 0（不能因 undefined 回退到旧 raw），打开但强度为 0/缺省按界面默认 40%。
+    const wetEdgePct = function (b) {
+      if (b.wetEdgesOn === undefined) return undefined;
+      if (!b.wetEdgesOn) return 0;
+      return (b.wetEdgesAmount !== undefined && Number(b.wetEdgesAmount) > 0) ? pctOf(b.wetEdgesAmount, 0.4) : 40;
+    };
     const taperAny = [brush.taperOn, brush.taperSize, brush.taperOpacity, brush.taperStartLength, brush.taperEndLength]
       .some(function (v) { return v !== undefined; });
     const taperOn = !!brush.taperOn;
@@ -816,6 +993,12 @@
     const smudgeKnown = brush.smudgeOn !== undefined;
     const sizeJitVal = brush.sizeJitterPct !== undefined ? brush.sizeJitterPct : brush.jitterSizePct;
     const opJitVal = brush.opacityJitterPct !== undefined ? brush.opacityJitterPct : brush.jitterOpacityPct;
+    // GoPaint has one random grain-offset switch, while Krita stores X/Y separately.
+    // Carry their shared value only when both source axes agree; a fixed source
+    // must not inherit the GoPaint template's enabled random displacement.
+    const kritaOffset = brush.source === 'krita' && brush.hasTexture && brush._kritaTextureOffset;
+    const grainOffset = brush.textureOffsetJitter !== undefined ? brush.textureOffsetJitter :
+      kritaOffset && typeof kritaOffset.x === 'boolean' && kritaOffset.x === kritaOffset.y ? kritaOffset.x : undefined;
     const texBrightGo = brush.textureBrightness === undefined ? undefined : (
       brush.source === 'bru'
         ? (brush.textureBrightness === 51 ? 0 : Math.max(-75, Math.min(75, Math.round((Number(brush.textureBrightness) - 51) * 1.5))))
@@ -826,16 +1009,44 @@
         ? (brush.textureContrast === 100 ? 0 : Math.max(-100, Math.min(100, Math.round(Number(brush.textureContrast) || 0))))
         : Math.max(-100, Math.min(100, Math.round(Number(brush.textureContrast) || 0)))
     );
-    const hasColorDyn = !!(brush.colorDynamicsOn || (brush.colorJitterHue || 0) > 0 || (brush.colorJitterSat || 0) > 0 || (brush.colorJitterVal || 0) > 0 || (brush.colorJitterFgBg || 0) > 0);
-    const colorKnown = brush.colorDynamicsOn !== undefined || hasColorDyn;
-    const colorPerTipOn = brush.colorPerTip !== false;
+    const colorOff = brush.colorDynamicsOn === false;
+    const hasColorDyn = !colorOff && !!(brush.colorDynamicsOn || (brush.colorJitterHue || 0) > 0 || (brush.colorJitterSat || 0) > 0 || (brush.colorJitterVal || 0) > 0 || (brush.colorJitterFgBg || 0) > 0);
+    const colorKnown = colorOff || brush.colorDynamicsOn !== undefined || hasColorDyn;
+    const colorPerTipOn = !colorOff && brush.colorPerTip !== false;
     const cH = hasColorDyn ? pctOf(brush.colorJitterHue, 0) : 0;
     const cS = hasColorDyn ? pctOf(brush.colorJitterSat, 0) : 0;
     const cL = hasColorDyn ? pctOf(brush.colorJitterVal, 0) : 0;
     const c2 = hasColorDyn ? pctOf(brush.colorJitterFgBg, 0) : 0;
+    const pcClocks = hasColorDyn && mixedProcreateRandomColors(brush);
+    const colorAt = function (key, clock, value) {
+      if (!colorKnown) return undefined;
+      const explicit = pcClocks && pcClocks[key];
+      return explicit ? explicit[clock] : ((clock === 'stamp') === colorPerTipOn ? value : 0);
+    };
     // 源没有该控制时须显式关闭，不能继承模板的尺寸 55、流量 100。
     // 原生未改的轴由 buildPropPlan 保留 C018 原值，而不是回写 0/100。
     const nativeBase = nativePropSource(brush) ? brush.gopaintPropBase : null;
+    const taperPercent = function (value) {
+      if (!taperAny) return undefined;
+      if (!taperOn) return 0;
+      return nativeBase && !Number.isFinite(value) ? undefined : pctOf(value, 1);
+    };
+    const taperHeadOut = taperPercent(nativeBase ? brush.taperStartLength : taperHead);
+    const taperTailOut = taperPercent(nativeBase ? brush.taperEndLength : taperTail);
+    const taperSizeOut = taperPercent(brush.taperSize), taperAlphaOut = taperPercent(brush.taperOpacity);
+    const originalTaper = nativeBase ? brush.gopaintProps : {};
+    const activeTaper = taperOn && activeTaperGeometry(taperHeadOut ?? originalTaper.taperPressureHead,
+      taperTailOut ?? originalTaper.taperPressureTail, taperSizeOut ?? originalTaper.taperPressureSize,
+      taperAlphaOut ?? originalTaper.taperPressureAlpha);
+    const disableTaperPressure = USER.pressure === false && activeTaper;
+    let taperPressure;
+    if (disableTaperPressure) {
+      // A rebuild uses a template with this slot; keep it neutral if the
+      // original lacked the axis. Do not add a slot during an in-place edit.
+      if (!nativeBase || knownNativeTaperPressure(originalTaper, brush.gopaintPropMeta) ||
+          (singleLayer && !Object.prototype.hasOwnProperty.call(originalTaper, 'taperPressurePressure'))) taperPressure = 0;
+    } else if (activeTaper && explicitProcreateTaperPressureZero(brush)) taperPressure = 0;
+    else if (taperAny && (!nativeBase || !samePropValue(nativeBase.taperOn, brush.taperOn))) taperPressure = taperOn ? 100 : 0;
     const pressureAliasEdited = !!(nativeBase &&
       samePropValue(nativeBase.pressureSize, brush.pressureSize) &&
       !samePropValue(nativeBase.pressure, brush.pressure));
@@ -850,13 +1061,26 @@
       return n > 0 && n <= 1 ? Math.max(1, Math.round(100 * n)) : 100;
     }
     // 仅原生速度轴确认了带符号的 VALUE 范围；其他来源仍沿用非负百分比。
-    function speedPercent(name, value) {
+    const speedPercent = function (name, value) {
       if (value === undefined) return undefined;
       const meta = nativeBase && brush.gopaintPropMeta && brush.gopaintPropMeta[name];
       const signed = meta && meta.type === 'VALUE' && meta.group === 'dynamicsSpeed' &&
         meta.min === -100 && meta.max === 100 && Number.isFinite(brush.gopaintProps[name]);
       return Math.max(signed ? -100 : 0, Math.min(100, Math.round(Number(value) || 0)));
-    }
+    };
+    // Speed dynamics are stored as a signed -100..100 percent in GoPaint and
+    // as a nonnegative 0..1 influence in the shared model. Prefer whichever
+    // side was edited on a native GoPaint brush; foreign brushes only have the
+    // shared field.
+    const speedInput = function (key, signedKey) {
+      const edited = brush[key];
+      // A negative native value has no nonnegative common-model baseline.
+      // Supplying an explicit 0 or positive value is still an edit.
+      const commonValid = Number.isFinite(edited) && (!nativeBase || (edited >= 0 && edited <= 1));
+      if (nativeBase && commonValid && !samePropValue(nativeBase[key], edited)) return edited * 100;
+      if (Number.isFinite(brush[signedKey])) return brush[signedKey];
+      return commonValid ? edited * 100 : undefined;
+    };
     const explicitProps = {
       strokeSpacing: spacing,
       propertiesMaxSize: EXTRA.maxSizePct,
@@ -870,42 +1094,54 @@
       grainContrast: texContrastGo,
       grainDepthMin: brush.grainDepthMinimum === undefined ? undefined : pctOf(brush.grainDepthMinimum, 0),
       grainDepthJitter: brush.grainDepthJitter === undefined ? undefined : pctOf(brush.grainDepthJitter, 0),
-      grainOffsetJitterSwitch: brush.textureOffsetJitter === undefined ? undefined : (brush.textureOffsetJitter ? 1 : 0),
+      grainOffsetJitterSwitch: grainOffset === undefined ? undefined : (grainOffset ? 1 : 0),
       shapeScatter: scatter,
       shapeRoundnessJitter: brush.roundnessJitterPct === undefined ? undefined : Math.max(0, Math.min(100, Math.round(Number(brush.roundnessJitterPct) || 0))),
       dynamicsJitterSize: sizeJitVal === undefined ? undefined : Math.max(0, Math.min(100, Math.round(Number(sizeJitVal) || 0))),
       dynamicsJitterAlpha: opJitVal === undefined ? undefined : Math.max(0, Math.min(100, Math.round(Number(opJitVal) || 0))),
-      dynamicsSpeedSize: speedPercent('dynamicsSpeedSize', brush.speedSizePct),
-      dynamicsSpeedAlpha: speedPercent('dynamicsSpeedAlpha', brush.speedOpacityPct),
+      dynamicsSpeedSize: speedPercent('dynamicsSpeedSize', speedInput('speedSizeDyn', 'speedSizePct')),
+      dynamicsSpeedAlpha: speedPercent('dynamicsSpeedAlpha', speedInput('speedOpacityDyn', 'speedOpacityPct')),
+      pencilTiltSize: brush.tiltSizeDyn === undefined ? undefined : pctOf(brush.tiltSizeDyn, 0),
+      pencilTiltAlpha: brush.tiltOpacityDyn === undefined ? undefined : pctOf(brush.tiltOpacityDyn, 0),
       stabilizationNumber: brush.smoothingStrength === undefined ? undefined : pctOf(brush.smoothingStrength, 0),
-      colorDynamicsStampHue: colorKnown ? (colorPerTipOn ? cH : 0) : undefined,
-      colorDynamicsStampSaturation: colorKnown ? (colorPerTipOn ? cS : 0) : undefined,
-      colorDynamicsStampLightness: colorKnown ? (colorPerTipOn ? cL : 0) : undefined,
-      colorDynamicsStampSecondaryColor: colorKnown ? (colorPerTipOn ? c2 : 0) : undefined,
-      colorDynamicsStrokeHue: colorKnown ? (colorPerTipOn ? 0 : cH) : undefined,
-      colorDynamicsStrokeSaturation: colorKnown ? (colorPerTipOn ? 0 : cS) : undefined,
-      colorDynamicsStrokeLightness: colorKnown ? (colorPerTipOn ? 0 : cL) : undefined,
-      colorDynamicsStrokeSecondaryColor: colorKnown ? (colorPerTipOn ? 0 : c2) : undefined,
+      colorDynamicsStampHue: colorAt('Hue', 'stamp', cH),
+      colorDynamicsStampSaturation: colorAt('Saturation', 'stamp', cS),
+      colorDynamicsStampLightness: colorAt('Lightness', 'stamp', cL),
+      colorDynamicsStampSecondaryColor: colorAt('SecondaryColor', 'stamp', c2),
+      colorDynamicsStrokeHue: colorAt('Hue', 'stroke', cH),
+      colorDynamicsStrokeSaturation: colorAt('Saturation', 'stroke', cS),
+      colorDynamicsStrokeLightness: colorAt('Lightness', 'stroke', cL),
+      colorDynamicsStrokeSecondaryColor: colorAt('SecondaryColor', 'stroke', c2),
       strokeJitter: Math.max(0, Math.min(200, Math.round(EXTRA.jitterPct || 0))),
       strokeFallOff: Math.max(0, Math.min(100, Math.round(EXTRA.falloffPct || 0))),
-      pencilPressureSize: strength(pressureSize, 'dynamicsPressureSize'),
+      pencilPressureSize: nativeBase && USER.pressure === true
+        ? enableNativeSizePressure(brush.gopaintProps.pencilPressureSize, brush.gopaintPropMeta?.pencilPressureSize)
+        : strength(pressureSize, 'dynamicsPressureSize'),
       pencilPressureAlpha: strength(USER.pressure !== false && brush.pressureOpacity, 'dynamicsPressureOpacity'),
       pencilPressureFlow: USER.pressure !== false && brush.dynamicsControlFlow === 2 ? 100 : 0,
-      taperPressureHead: taperAny ? (taperOn ? pctOf(taperHead, 1) : 0) : undefined,
-      taperPressureTail: taperAny ? (taperOn ? pctOf(taperTail, 1) : 0) : undefined,
-      taperPressureSize: taperAny ? (taperOn ? pctOf(brush.taperSize, 1) : 0) : undefined,
-      taperPressureAlpha: taperAny ? (taperOn ? pctOf(brush.taperOpacity, 1) : 0) : undefined,
-      taperPressurePressure: taperAny ? (taperOn ? 100 : 0) : undefined,
+      pencilPressureBleed: nativeBase && USER.pressure === false &&
+        activeNativePressureBleed(brush.gopaintProps, brush.gopaintPropMeta) ? 0 : undefined,
+      taperPressureHead: taperHeadOut,
+      taperPressureTail: taperTailOut,
+      taperPressureSize: taperSizeOut,
+      taperPressureAlpha: taperAlphaOut,
+      taperPressurePressure: taperPressure,
       // 外部素材只有调用方明确保留了几何独立的像素时才写图表，避免再次变换。
       shapeRotationAngle: foreignGraph ? graphAngle(brush.angle ?? 0) : nativeBase ? graphAngle(brush.angle) : undefined,
       shapeCompression: foreignGraph ? graphCompression(brush.roundness ?? 100) : nativeBase ? graphCompression(brush.roundness) : undefined,
       shapeRotation: sourcePathRotationPct(brush, USER) ?? (followsPath(brush, nativeBase) ? 100 : 0),
+      // 统一 flipX=水平翻转→shapeFlipY；flipY=垂直翻转→shapeFlipX。未定义（外来源无 flip 概念）不写。
+      shapeFlipX: brush.flipY === undefined ? undefined : (brush.flipY ? 1 : 0),
+      shapeFlipY: brush.flipX === undefined ? undefined : (brush.flipX ? 1 : 0),
       propertiesSmudge: smudgeKnown
         ? (brush.smudgeOn ? Math.round(SMUDGE_ANCHOR + (100 - SMUDGE_ANCHOR) * clamp01(brush.smudgeAmount, 0.5)) : SMUDGE_ANCHOR)
         : undefined,
-      wetMixDilution: brush.wetEdgesOn && brush.wetEdgesAmount !== undefined ? pctOf(brush.wetEdgesAmount, 0.4) : undefined,
-      renderingWetEdges: brush.wetEdgesOn && brush.wetEdgesAmount !== undefined ? pctOf(brush.wetEdgesAmount, 0.4) : undefined,
-      renderingBurntEdges: Number(brush.burntEdgesAmount) > 0 ? pctOf(brush.burntEdgesAmount, 0) : undefined
+      renderingWetEdges: wetEdgePct(brush),
+      // 烧边强度设回 0 也要显式写 0，不能因 undefined 回退成旧 raw 值。
+      renderingBurntEdges: brush.burntEdgesAmount === undefined ? undefined
+        : (Number(brush.burntEdgesAmount) > 0 ? pctOf(brush.burntEdgesAmount, 0) : 0),
+      renderingAlphaThreshold: brush.alphaThreshold === undefined ? undefined : (brush.alphaThreshold ? 1 : 0),
+      renderingThresholdAmount: brush.alphaThresholdAmount === undefined ? undefined : pctOf(brush.alphaThresholdAmount, 0)
     };
     const sizeFlag = (USER.sizeScale !== undefined && Number(USER.sizeScale) !== 1) ||
       USER.maxSizePct !== undefined || USER.minSizeRatio !== undefined ||
@@ -914,6 +1150,8 @@
       pencilPressureSize: USER.pressure !== undefined,
       pencilPressureAlpha: USER.pressure === false,
       pencilPressureFlow: USER.pressure === false,
+      pencilPressureBleed: USER.pressure === false,
+      taperPressurePressure: disableTaperPressure,
       strokeSpacing: USER.spacingOverride > 0,
       propertiesMaxSize: sizeFlag,
       propertiesMinSize: sizeFlag,
@@ -955,8 +1193,11 @@
     // 这些键一旦出现，就说明「这一项是用户改的」，不能再照抄源属性。
     const USER = Object.assign({}, opts);
     if (EXTRA.maxSizePct === undefined && brush.source === 'gopaint') EXTRA.maxSizePct = brush.gopaintMaxSizePct;
-    if (EXTRA.scatter === undefined) EXTRA.scatter = brush.scatterOn === false ? 0 : (brush.scatterPct === undefined ? 0 : brush.scatterPct);
-    // 抖动：原生来源沿用自身值；其它来源把「散播」按同一百分比映射过来（GoPaint 的抖动也是位置抖动，量纲未标定，先按 1:1）
+    if (EXTRA.scatter === undefined) {
+      EXTRA.scatter = brush.scatterOn === false || knownProcreatePositionOnly(brush) || knownBruPositionOnly(brush, USER) ? 0 :
+        (brush.scatterPct === undefined ? 0 : brush.scatterPct);
+    }
+    // 位置抖动仍独立写入：原生沿用源值；其它来源使用已标定的转换。
     if (EXTRA.jitterPct === undefined) {
       EXTRA.jitterPct = brush.source === 'gopaint'
         ? (brush.jitterPct === undefined ? 0 : brush.jitterPct)

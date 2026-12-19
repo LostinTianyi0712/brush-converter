@@ -54,10 +54,11 @@
     }
 
     for (const e of entries) {
+      if (e.dir) continue;
       const name = e.name || '';
       if (name === 'settings2.ssd') { layout = true; continue; }
       const top = name.split('/')[0];
-      if (MATERIAL_ROOTS[top]) { materials[top]++; continue; }
+      if (Object.prototype.hasOwnProperty.call(MATERIAL_ROOTS, top)) { materials[top]++; continue; }
 
       let m;
       if ((m = TOOL_RE.exec(name))) {

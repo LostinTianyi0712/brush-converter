@@ -258,8 +258,9 @@
 
   // Patch root scalar values without flattening NSKeyedArchiver's object graph.
   // Opaque primitive encodings, class objects, UIDs and unknown fields survive.
-  function patchKeyedArchive(bytes, changes) {
-    if(!Object.keys(changes).length)return new Uint8Array(bytes);
+  // Omit only the named root keys, not their potentially shared UID objects.
+  function patchKeyedArchive(bytes, changes, omitRootKeys = []) {
+    if(!Object.keys(changes).length && !omitRootKeys.length)return new Uint8Array(bytes);
     if(util.ascii(bytes,0,8)!=='bplist00' || bytes.length<40)throw Error('不能修改非二进制archive');
     const t=bytes.length-32, os=bytes[t+6], rs=bytes[t+7];
     function uint(at,n){let v=0;for(let i=0;i<n;i++)v=v*256+bytes[at+i];return v;}
@@ -286,15 +287,22 @@
     function add(value){objects.push(value);return objects.length-1;}
     for(const key of Object.keys(changes)){
       const value=changes[key];
-      if(typeof value!=='number'&&typeof value!=='boolean'&&typeof value!=='string')throw Error('archive只支持局部修改标量');
+      if(value!==null&&typeof value!=='number'&&typeof value!=='boolean'&&typeof value!=='string')throw Error('archive只支持局部修改标量');
       let ref;
-      if(typeof value==='string'){
+      if(value===null){
+        if(textAt(archived.__array[0])!=='$null')throw Error('archive缺少空值引用');
+        ref=add(new Uid(0));
+      }else if(typeof value==='string'){
         archived.__array.push(add(value));ref=add(new Uid(archived.__array.length-1));
       }else if(typeof value==='number'){
         ref=add(wrapKeyedNumber(key,value));
       }else ref=add(value);
       const pair=root.__dict.find(e=>textAt(e[0])===key);
       if(pair)pair[1]=ref;else root.__dict.push([add(key),ref]);
+    }
+    if(omitRootKeys.length){
+      const omit=new Set(omitRootKeys);
+      root.__dict=root.__dict.filter(([key])=>!omit.has(textAt(key)));
     }
     return serialize(objects,top);
   }

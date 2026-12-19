@@ -25,6 +25,21 @@
     return m ? m[1] : undefined;
   }
   function num(v, d) { const n = Number(v); return isFinite(n) ? n : d; }
+  function flowPctOf(v) {
+    const n = Number(v);
+    if (!isFinite(n)) return NaN;
+    return Math.max(0, Math.min(1, n > 1 ? n / 400 : n));
+  }
+
+  // Values through 1 are read as fractions. Keep that form when the
+  // 400-point scale would overlap it, and avoid rounding back across 1.
+  function encodeFlow(flowPct) {
+    const fraction = flowPct === undefined ? 1 : Math.max(0, Math.min(1, flowPct));
+    const scaled = fraction * 400;
+    if (scaled <= 1) return String(fraction);
+    const rounded = scaled.toFixed(1);
+    return Number(rounded) === scaled ? rounded : String(scaled);
+  }
 
   function nibAlpha(bytes) {
     let img;
@@ -73,7 +88,7 @@
       sizePx: Math.round(sizePx),
       spacingPct: Math.max(1, Math.min(1000, Math.round(advance * 100 * 10) / 10)),
       opacity: Math.max(0, Math.min(1, opacity)),
-      flowPct: Math.max(0.01, Math.min(1, flow > 1 ? flow / 400 : flow)),
+      flowPct: flowPctOf(flow),
       minSizeRatio: Math.max(0, Math.min(1, minFrac)),
       minOpacityRatio: 0,
       angle: angle,
@@ -147,7 +162,7 @@
     const minFrac = brush.minSizeRatio === undefined ? 1 : brush.minSizeRatio;
     const advance = Math.max(0.01, (brush.spacingPct === undefined ? 25 : brush.spacingPct) / 100);
     const opacity = brush.opacity === undefined ? 1 : brush.opacity;
-    const flow = (brush.flowPct === undefined ? 1 : brush.flowPct) * 400;
+    const flow = encodeFlow(brush.flowPct);
     const angle = brush.angle || 0;
     const thin = (brush.roundness === undefined ? 100 : brush.roundness) / 100;
     const hardness = brush.hardness === undefined ? 1 : brush.hardness;
@@ -187,7 +202,7 @@
       '	</dab-application-parameters>',
       '	<stroke-path-parameters',
       '		advance="' + advance.toFixed(3) + '"',
-      '		flow="' + flow.toFixed(1) + '"',
+      '		flow="' + flow + '"',
       '		jitter="' + jitter.toFixed(2) + '"',
       '		damping="0.5">',
       '	</stroke-path-parameters>',
@@ -219,6 +234,27 @@
     return xml.slice(0, m.index) + '<' + element + attrs + '>' + xml.slice(m.index + m[0].length);
   }
 
+  /* Painter 的 flow 属性有两种历史写法（0–1 小数或 0–400 刻度），解析侧按 >1 区分；
+     这里比较时也按同一口径换算，避免只改 size 时把未动的 flow 重写成另一刻度。 */
+  function patchFlowAttr(xml, flowPct) {
+    const re = /<stroke-path-parameters\b([^>]*)>/;
+    const m = re.exec(xml);
+    if (!m) return xml;
+    let attrs = m[1];
+    const ar = /(^|[\s])flow="([^"]*)"/;
+    const am = ar.exec(attrs);
+    const wanted = flowPct === undefined ? 1 : Math.max(0, Math.min(1, flowPct));
+    const encoded = encodeFlow(wanted);
+    if (am) {
+      const was = flowPctOf(am[2]);
+      if (isFinite(was) && Math.abs(was - wanted) <= Math.max(1e-9, Math.abs(wanted) * 1e-9)) return xml;
+      attrs = attrs.slice(0, am.index) + am[1] + 'flow="' + encoded + '"' + attrs.slice(am.index + am[0].length);
+    } else {
+      attrs = attrs + ' flow="' + encoded + '"';
+    }
+    return xml.slice(0, m.index) + '<stroke-path-parameters' + attrs + '>' + xml.slice(m.index + m[0].length);
+  }
+
   /* 把通用笔刷模型「回写」进原始 Painter XML：
      只动本工具真正映射的属性，控件/引擎私有属性与子元素原样保留；
      某个属性在源 XML 里不存在时补在对应元素上，不新建元素。 */
@@ -234,7 +270,6 @@
     const jitter = (brush.scatterPct || 0) / 100;
     const opacity = brush.opacity === undefined ? 1 : brush.opacity;
     const advance = Math.max(0.01, (brush.spacingPct === undefined ? 25 : brush.spacingPct) / 100);
-    const flow = (brush.flowPct === undefined ? 1 : brush.flowPct) * 400;
     /* variant-name 是 Painter 的「变体/分类名」，不是笔刷名（笔刷名就是文件名）。
        原 XML 里它多半是 Airbrushes 这类分类值，patch 它会平白改掉源语义，
        所以这里不动它；画笔改名的落点是文件名（writeLibrary 的 dir/nm）。 */
@@ -247,7 +282,8 @@
     xml = patchAttr(xml, 'dab-application-parameters', 'opacity', opacity, opacity.toFixed(2));
     xml = patchAttr(xml, 'dab-application-parameters', 'grain', grain, grain.toFixed(2));
     xml = patchAttr(xml, 'stroke-path-parameters', 'advance', advance, advance.toFixed(3));
-    xml = patchAttr(xml, 'stroke-path-parameters', 'flow', brush.flowPct === undefined ? null : flow / 400, flow.toFixed(1));
+    /* 只改确实变了的 flow；解析侧把 0–1 与 0–400 两种存法视为同一语义。 */
+    xml = patchFlowAttr(xml, brush.flowPct === undefined ? undefined : brush.flowPct);
     xml = patchAttr(xml, 'stroke-path-parameters', 'jitter', jitter, jitter.toFixed(2));
     return xml;
   }
@@ -276,12 +312,15 @@
   function writeLibrary(brushes, categoryName) {
     const zipMod = isNode ? require('./zip.js') : root.BC.zip;
     const pngMod = isNode ? require('./png.js') : root.BC.png;
-    const cat = String(categoryName || 'BrushConv').replace(/[\/:*?"<>|]/g, '_');
+    /* ZIP 成员名按落盘基名清洗：反斜杠/斜杠/控制字符/保留设备名在这里都是
+       路径或解压安全问题（Painter 库是整包导入，不能出现 ..\..\ 或 CON.xml）。 */
+    const cat = util.fileBase(String(categoryName || 'BrushConv'), { illegal: '_', maxLen: 120, collapse: false, fallback: 'BrushConv' });
     const files = [];
     const readme = ['Corel Painter 笔刷分类（brushconv 生成）', '', '把整个 zip 改名为 .brushcategory 后拖进 Painter 窗口导入。', '说明：本包内每支笔刷都带 .xml 和 .nib（JPEG 笔尖），来自 Painter 的笔刷会原样复用原始 nib（无损）。', ''].join(String.fromCharCode(13, 10));
     files.push({ name: '说明.txt', data: util.utf8Encode(readme) });
     brushes.forEach(function (b, i) {
-      const nm = String(b.name || ('brush' + (i + 1))).replace(/[\/:*?"<>|]/g, '_');
+      const fallbackName = 'brush' + (i + 1);
+      const nm = util.fileBase(String(b.name || fallbackName), { illegal: '_', maxLen: 120, collapse: false, fallback: fallbackName });
       const dir = (i + 1) + ' ' + cat;
       const raw = b._painterRaw;
       /* 源 XML 有三个来源，优先级从高到低：

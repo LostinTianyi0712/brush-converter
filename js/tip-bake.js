@@ -388,7 +388,9 @@
       const scale = Math.max(0.02, Math.min(20, brush && brush.textureScale ? brush.textureScale : 1));
       const useScale = Math.abs(scale - 1) > 0.001;
       /* 原生 Procreate 存弧度，采样向量要作反向旋转；其它来源沿用旧输入单位。 */
-      const rotRaw = brush && brush.textureRotation ? Number(brush.textureRotation) : 0;
+      // Procreate's textureRotation=-1 is the Follow Stroke sentinel, not a
+      // fixed angle; baking must not rotate the texture by "minus one radian".
+      const rotRaw = brush && !brush.grainRotationFollow && brush.textureRotation ? Number(brush.textureRotation) : 0;
       const rotRad = brush && brush.textureRotationIsRadians ? -rotRaw
         : (Math.abs(rotRaw) <= 1 ? rotRaw * Math.PI * 2 : rotRaw * Math.PI / 180);
       const useRot = Math.abs(rotRad) > 1e-4;

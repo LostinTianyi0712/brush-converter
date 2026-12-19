@@ -313,6 +313,8 @@
     // 没有笔尖（shape）图的笔刷在预检里也要说清楚：转出后是参数生成的圆形/椭圆笔尖。
     try {
       const opts = getOpts();
+      const tipResolutionNotice = importTipResolutionNotice(brushes, opts.tipSize);
+      if (tipResolutionNotice && el.style.display !== 'none') el.textContent += '；' + tipResolutionNotice;
       const list = opts.target === 'abr' ? abrTipAuditList(brushes, opts) : brushes;
       const audit = BC.convert.tipSourceAudit ? BC.convert.tipSourceAudit(list, opts) : null;
       /* 【第271轮】预检只提「需要用户动手」的项：
@@ -333,7 +335,7 @@
     } catch (e) { /* ignore */ }
   }
   let cardInputsLocked = false;
-  function updateConvertButton() {
+  function updateConvertButton(refreshCards) {
     let count = 0, total = 0;
     for (const rec of state.files) {
       if (!rec.brushes) continue;
@@ -353,12 +355,10 @@
     // data-dep-off：由设置分组按其它选项暂时禁用的项（如「按来源分文件夹」只在单独文件模式可用），转换结束后不能被这里重新放开
     document.querySelectorAll('#options input, #options select').forEach(function (el) { el.disabled = busy || el.dataset.depOff === '1'; });
     filesEl.classList.toggle('locked', busy);
-    // 转换/保存期间卡片内的勾选框也要禁用：pointer-events 只挡鼠标，Tab+空格仍能改状态，
-    // 会让输出结果随按键漂移（#259）。
-    // 新建的勾选框在 makeBrushItem 中初始化，只有忙闲切换才需要同步旧卡片。
-    if (cardInputsLocked !== busy) {
+    // 按键也能触发卡片操作；忙中重绘后重新锁住新卡片上的控件。
+    if (cardInputsLocked !== busy || (busy && refreshCards)) {
       cardInputsLocked = busy;
-      filesEl.querySelectorAll('input').forEach(function (el) { el.disabled = busy; });
+      filesEl.querySelectorAll('input, .file-head button').forEach(function (el) { el.disabled = busy; });
     }
     dz.setAttribute('aria-disabled', String(busy));
     btnConvert.textContent = total ? outText + ' · ' + total + ' 支' : (count ? '请勾选笔刷' : outText);
@@ -445,6 +445,7 @@
         ui.item.classList.toggle('off', !on);
       });
     }
+    syncOutputMode();
     updateConvertButton();
     schedulePrecheck();
   }
@@ -492,6 +493,7 @@
       b.enabled = checked;
       inputEl.checked = checked;
       item.classList.toggle('off', !checked);
+      syncOutputMode();
       updateConvertButton();
       schedulePrecheck();
     };
@@ -591,7 +593,7 @@
   function refreshFileSummary() {
     syncOutputMode();
     emptyEl.style.display = state.files.length ? 'none' : 'block';
-    updateConvertButton();
+    updateConvertButton(true);
     schedulePrecheck();
   }
 
@@ -928,8 +930,12 @@
       while (index < list.length) {
         const b = list[index++];
         if (!b) continue;
-        b.tip = shrink(b.tip);
-        b.dualTip = shrink(b.dualTip);
+        const sourceTip = b.tip, sourceDual = b.dualTip;
+        b.tip = shrink(sourceTip);
+        b.dualTip = shrink(sourceDual);
+        if (b.tip !== sourceTip || (b.dualOn && b.dualTip !== sourceDual)) {
+          b._importTipLimit = Math.min(cap, b._importTipLimit || cap);
+        }
         if (b.embeddedTips && b.embeddedTips.length) b.embeddedTips = b.embeddedTips.map(function (t) {
           const small = shrink(t);
           // BRU 的 f121 仍按原图 MD5 寻址。预览缩图共用原始压缩字节，不拷贝大图。
@@ -1700,6 +1706,7 @@
       return 0;
     }
     let added = 0;
+    let shownArchiveWarnings = false;
     for (const inner of res.files) {
       if (token !== state.importToken) break;
       // 只采集实际成员目录；外层 ZIP 名不是分组。嵌套压缩包按包名作为一层。
@@ -1718,6 +1725,11 @@
       if (token !== state.importToken) break;
       rec.parsing = false;
       rec.fromZip = name;
+      // Reports about a whole ZIP belong on one readable member, not in the failure count.
+      if (!shownArchiveWarnings && res.warnings?.length && rec.brushes?.length) {
+        rec.warnings = [...new Set(res.warnings.concat(rec.warnings || []))];
+        shownArchiveWarnings = true;
+      }
       added++;
       render(rec);
       await sleep(0);
@@ -1875,6 +1887,11 @@
     const nativeAbr = opts.mode === 'pack' && opts.textureMode === 'pattern' && opts.fidelity !== false;
     return nativeAbr ? brushes.filter(b => !(b && b.source === 'abr' && b._abrComputedMain &&
       b._rawPreset && !b._rawSample && !b.tip)) : brushes;
+  }
+
+  function importTipResolutionNotice(brushes, limit) {
+    return brushes.some(b => b && b._importTipLimit > 0 && b._importTipLimit < limit)
+      ? '所选笔刷有笔尖在导入时已经缩小。提高上限不会恢复缩掉的像素；要保留原图，请先调高上限再重新导入。原样保留的素材不受影响。' : '';
   }
 
   function getOpts() {
@@ -2054,6 +2071,9 @@
     const outFiles = [];
     const failed = [];
     const warnings = (opts.initialWarnings || []).slice();
+    const tipResolutionNotice = importTipResolutionNotice(
+      records.flatMap(r => r.brushes.filter(b => b.enabled !== false)), opts.tipSize);
+    if (tipResolutionNotice) warnings.push(tipResolutionNotice);
     const singleDual = b => BC.convert.bruCompactSource(b, opts);
     const bruOutcomes = new Map(), bruInkOutcomes = new Map(), goPaintOutcomes = new Map();
     function noteGoPaint(format, list, made) {
@@ -2099,7 +2119,11 @@
     // ABR 目标：真实纹理按「来源笔刷组」各出一批 PAT，命名「组名-纹理.pat」（同组多张加 #2），
     // 与笔刷同包/同目录，不散出 PNG。烘焙模式仅附纹理备用；图案模式才把 PAT 的引用传给 ABR。
     let commonPatRefs = null;
-    if (opts.target === 'abr' || opts.target === 'all') {
+    // Explicit texture off wins over Photoshop's PAT/bake sub-option.
+    const includeAbrPatterns = opts.grainBake !== false && (opts.target === 'abr' || opts.target === 'all');
+    // 独立 TPL 的图案模式内嵌纹理；仅选了烘焙＋备用合集才另附 PAT。
+    const includeTplBackup = opts.grainBake !== false && opts.target === 'tpl' && opts.textureMode === 'bake';
+    if (includeAbrPatterns || includeTplBackup) {
       try {
         const groups = new Map(); // 组名 -> 本组里还没出过 PAT 的纹理笔刷
         const seenTexture = new Set();
@@ -2136,15 +2160,17 @@
         if (missingTextures) warnings.push(missingTextures + ' 支笔刷缺少原纹理图片，未收入本次 PAT');
       } catch (e) { warnings.push('纹理 PAT 生成失败：' + e.message); }
     }
-    // 原样保留的 ABR 仍引用原图案；附备用 PAT 不会静默替换源引用。
-    if ((opts.target === 'abr' || opts.target === 'all') && opts.textureMode !== 'pattern') {
+    // 保真下不能悄悄把原生可调纹理替成像素。明确报告烘焙没有执行，
+    // TPL 和 ABR 同走原生描述符；关闭保真时不再误报保留了原引用。
+    if (opts.grainBake !== false && opts.textureMode === 'bake' && opts.fidelity !== false &&
+        (opts.target === 'abr' || opts.target === 'tpl' || opts.target === 'all')) {
       let refCount = 0;
       for (const rec of records) {
         for (const b of rec.brushes) {
-          if (b && b.enabled !== false && b.hasTexture && (b.source === 'abr' || b._rawPreset)) refCount++;
+          if (b && b.enabled !== false && b.hasTexture && b._rawPreset) refCount++;
         }
       }
-      if (refCount > 0) warnings.push('ABR 里保留了 ' + refCount + ' 支笔刷的原纹理引用；如目标 PS 缺少原图案，可改「纹理处理=图案文件」，让笔刷引用本次 PAT 合集后重新导出');
+      if (refCount > 0) warnings.push('还原优先：' + refCount + ' 支原生笔刷保留原纹理设置，未烘焙进笔尖；有原纹理图时，请关闭「还原优先」再导出即可烘焙');
     }
     /* 【第190轮审批】texture_png **故意不放进 ALL_FORMATS**：它是「把某支笔刷的纹理图导出来看」
        的辅助目标，不是一种笔刷格式。放进批量清单会让用户点「全部格式」时每支笔刷多产一个
@@ -2369,20 +2395,27 @@
     function pressureOpt() {
       return opts.pressureMode === 'on' ? true : opts.pressureMode === 'off' ? false : undefined;
     }
-    function commonOpts(rec) {
+    function commonOpts(rec, format) {
+      // This setting is visible only for GoPaint. A hidden saved value must
+      // not force a native brush in another format through its rebuild path.
+      const goPaint = format === 'gopaint' || format === 'gopaint_set' || format === 'gopaint_abr';
+      const scatter = goPaint && opts.goScatter !== 'auto' ? Number(opts.goScatter) : NaN;
+      // "全部格式" 中的优动漫兼容包也用 .abr 扩展名，但不读 Photoshop 的 PAT 设置。
+      const photoshop = format === 'abr' || format === 'tpl';
       return {
         maxTipSize: opts.tipSize,
         sizeScale: opts.sizeScale,
         spacingOverride: opts.spacingOverride,
         pressure: pressureOpt(),
         pkgId: rec.pkgId,
-        scatter: opts.goScatter === 'auto' ? undefined : Number(opts.goScatter),
+        scatter: Number.isFinite(scatter) ? scatter : undefined,
         scatterScale: opts.scatterScale,
         dualBake: opts.dualBake,
+        bruStaticForeignDual: opts.dualPair === false,
         noTextureBake: opts.grainBake === false,
-        patternRefs: commonPatRefs,
+        patternRefs: photoshop ? commonPatRefs : null,
         fidelity: opts.fidelity === false ? false : undefined,
-        textureMode: (opts.target === 'abr' || opts.target === 'all' || opts.target === 'tpl') ? opts.textureMode : undefined,
+        textureMode: photoshop ? opts.textureMode : undefined,
         bruTexAsset: opts.bruTexAsset && opts.bruTexAsset !== 'off' ? opts.bruTexAsset : undefined,
         /* 第293轮（作者：Claude）R292-01：以前选「实验浓度归一」传的是 undefined，内核按 off 处理，选了等于没选 */
         bruDensity: opts.bruDensity === 'auto' ? 'auto' : 'off',
@@ -2694,7 +2727,10 @@
                  不是 N 支笔刷。改成逐支输出（同名自动加 _2 后缀）。
                  单支笔刷若开了散布，makeGih 内部会做成「N 个偏移副本 + sel0:random」。 */
               const made = BC.convert.makeGihFiles(list, commonOpts(rec));
-              for (const f of made.files) outFiles.push({ name: uniqueFile(f.name, '.gih'), data: f.bytes });
+              for (const f of made.files) {
+                const name = opts.prefix ? BC.convert.sanitizeName(opts.prefix + f.name, 0, true) : f.name;
+                outFiles.push({ name: uniqueFile(name, '.gih'), data: f.bytes });
+              }
               if (made.warnings && made.warnings.length) warnings.push(...made.warnings);
             } else if (fmt === 'painter') {
               const made = BC.convert.makePainter(list, commonOpts(rec), sourceName);
@@ -2730,17 +2766,17 @@
               const groupName = job.setName ? goGroupName(job.setName, false)
                 : rec.batchSubset ? goGroupName(label, true)
                 : !knownNative ? goGroupName(label, false) : label;
-              const made = BC.convert.makeGoPaintGroup(list, Object.assign({}, commonOpts(rec), { groupName }));
+              const made = BC.convert.makeGoPaintGroup(list, Object.assign({}, commonOpts(rec, fmt), { groupName }));
               outFiles.push({ name: uniqueFile(base, '.gobrushes'), data: made.bytes });
               noteGoPaint(fmt, list, made);
             } else if (fmt === 'gopaint') {
               for (const b of list) {
-                const made = BC.convert.makeGoPaintBrush(b, commonOpts(rec));
+                const made = BC.convert.makeGoPaintBrush(b, commonOpts(rec, fmt));
                 outFiles.push({ name: uniqueFile(BC.convert.sanitizeName(opts.prefix + (b.name || 'gopaint'), 0, true), '.gobrush'), data: made.bytes });
                 noteGoPaint(fmt, [b], made);
               }
             } else if (fmt === 'gopaint_abr') {
-              const made = BC.convert.makeGoPaintAbr(list, commonOpts(rec));
+              const made = BC.convert.makeGoPaintAbr(list, commonOpts(rec, fmt));
               outFiles.push({ name: uniqueFile(base, '.abr'), data: made.bytes });
             } else if (fmt === 'udongman') {
               const made = BC.convert.makeUdongmanPack(list, commonOpts(rec));
@@ -2769,7 +2805,7 @@
               outFiles.push({ name: uniqueFile(base + '_优动漫MTD导入说明', '.txt'), data: BC.util.utf8Encode(made.importGuide) });
               warnings.push(...made.warnings);
             } else if (fmt === 'tpl') {
-              const made=BC.convert.makeTplPack(list,commonOpts(rec));
+              const made=BC.convert.makeTplPack(list,commonOpts(rec, fmt));
               outFiles.push({name:uniqueFile(base,'.tpl'),data:made.bytes});
               warnings.push(...made.warnings);
             } else if (fmt === 'abr') {
@@ -2778,9 +2814,16 @@
               const allSelected = !rec.batchSubset && rec.brushes && list.length === rec.brushes.length;
               const rebindTextures = opts.textureMode === 'pattern' && commonPatRefs &&
                 list.some(function (b) { return b.hasTexture && commonPatRefs.has(BC.convert.textureKey(b)); });
-              const unchangedSettings=opts.sizeScale===1 && !(opts.spacingOverride>0) && opts.pressureMode==='auto' && opts.fidelity!==false;
+              const disableActiveTexture = opts.grainBake === false && list.some(b => b.hasTexture);
+              const unchangedSettings = opts.sizeScale === 1 && !(opts.spacingOverride > 0) &&
+                opts.pressureMode === 'auto' && opts.fidelity !== false && !disableActiveTexture;
               const unchangedBrushes=list.every(function(b){return b._rawBrushState && b._rawBrushState===BC.util.brushFingerprint(b);});
-              if (!rec.abrGroupPrefixes && !folderFallback && isAbrSource && allSelected && unchangedSettings && unchangedBrushes && !rebindTextures) {
+              // An explicit bake layout still needs a brush file. The
+              // unchanged-source skip applies only to the default layout.
+              const exportBakeLayout = opts.textureMode === 'bake' && (opts.target === 'abr' ||
+                (opts.target === 'all' && opts.grainBake !== false && list.some(b => b.hasTexture)));
+              if (!rec.abrGroupPrefixes && !folderFallback && isAbrSource && allSelected && unchangedSettings &&
+                  unchangedBrushes && !rebindTextures && !exportBakeLayout) {
                 // 明确选择 ABR 时，原样也是有效输出。需确认同一原包的每支都在原位，
                 // 且仍是解析时的指纹；不能只看文件名和当前列表长度。
                 const pack = list[0]._rawAbrPack;
@@ -2804,7 +2847,7 @@
               } else {
                 /* 【第285轮】ABR 整包同样改走逐支 await 的异步版：容器仍是一次写出，
                    但每支之间让出线程 —— 503 支的大包以前点取消要等整包算完才轮得到事件循环。 */
-                const abrOpts = commonOpts(rec);
+                const abrOpts = commonOpts(rec, fmt);
                 if (rec.abrGroupPrefixes) {
                   abrOpts.abrGroupPrefixes = rec.abrGroupPrefixes;
                   abrOpts.abrGroupSourceIds = rec.abrGroupSourceIds;
@@ -2821,6 +2864,9 @@
                   });
                 } else {
                   made = BC.convert.makeAbrPack(list, abrOpts);
+                }
+                if (exportBakeLayout && (!(made?.count > 0) || !made.bytes?.length)) {
+                  throw new Error('没有生成可导出的 ABR 笔刷');
                 }
                 outFiles.push({ name: uniqueFile(base, '.abr'), data: made.bytes });
                 if (rec.abrGroupPrefixes && list.some((b, i) => rec.abrGroupPrefixes[i].length || groupPath(b).length)) {
@@ -2930,6 +2976,12 @@
                 if (!warnings.includes(message)) warnings.unshift(message);
               }
               noteBruTexture(list, made);
+              if (opts.dualPair === false && packList === list && made.count === list.length &&
+                  Array.isArray(made.meta) && made.meta.length === list.length) {
+                made.meta.forEach((row, i) => {
+                  if (row?.bruStaticDualOutcome) noteBruFallback(list[i], row.bruStaticDualOutcome, row);
+                });
+              }
               // 仅为附带的参数对比页记录最终湿边/混色开关，不保留图像或重新解码。
               // 内嵌时校验两层 UUID；拆对、回退、透传或输出顺序不明时继续按预检说明。
               if (opts.compareReport && opts.target === 'bru' && !pairNote && !fallbackBrushes.size &&
@@ -2967,12 +3019,14 @@
                 warnings.push('画世界原文件中的双笔关联按原结构保留，不会自动删除已有的辅助条目。');
               }
               if (pairNote) warnings.push('画世界双笔刷：主笔旁的「原笔刷名_副笔尖」是关联辅助笔尖，请选择主笔使用；辅助条目并非重复笔刷，删除会影响双笔效果');
-              else if (!opts.bruSingleEntry && opts.bruEmbed !== false && list.some(function (b) { return b.dualOn && b.dualTip; })) {
+              else if (!opts.bruSingleEntry && opts.bruEmbed !== false &&
+                  list.some(b => b.dualOn && b.dualTip && !bruOutcomes.has(b))) {
                 /* 【第274轮】这句以前对所有双笔刷都说「已内嵌副笔尖」，但非 BRU 源（Procreate/ABR）
                    走的是**烘焙**：第181轮真机实测，把 Procreate 副笔直接内嵌成画世界双笔会「重影」
                    （Procreate 副笔是与主笔混合，画世界双笔是各落一次），所以非 BRU 源一律烘进笔尖 + 关 f119。
                    提示必须说实话，否则用户以为拿到了原生双笔。 */
-                const proDual = list.filter(function (b) { return b.dualOn && b.dualTip && b.source !== 'bru' && !b._nativeDualFromBru; }).length;
+                const proDual = list.filter(b => b.dualOn && b.dualTip && b.source !== 'bru' &&
+                  !b._nativeDualFromBru && !bruOutcomes.has(b)).length;
                 if (proDual) {
                   warnings.push('画世界：' + proDual + (opts.dualPair && !opts.dualBake
                     ? ' 支双笔刷已关闭合成，仅保留主笔。'
@@ -3027,7 +3081,7 @@
           if (folder) hasFolders = true;
           try {
             if (fmt === 'texture_png') { emitTexturePng(b, folder + base); continue; }
-            const co = commonOpts(rec);
+            const co = commonOpts(rec, fmt);
             if (fmt === 'bru' && !opts.dualPair) co.dualBake = true;
             const compact = fmt === 'bru' && singleDual(b);
             const fallback = compact ? BC.convert.bruCompactFallback(b, co) : null;
@@ -3054,7 +3108,8 @@
               const made = BC.convert.makeBru(b, Object.assign({}, co, { embedSubTip: true }));
               outFiles.push({ name: uniqueFile(folder + base, '.bru'), data: made.bytes });
               noteBruTexture([b], made);
-              if (b.source !== 'bru' && !b._nativeDualFromBru) warnings.push('副笔已合成进单一笔尖，不再是独立双层。');
+              if (made.meta?.bruStaticDualOutcome) noteBruFallback(b, made.meta.bruStaticDualOutcome, made.meta);
+              else if (b.source !== 'bru' && !b._nativeDualFromBru) warnings.push('副笔已合成进单一笔尖，不再是独立双层。');
               else warnings.push(b.dualOn ? '双笔刷已按画世界原生 3.0 单支内嵌副笔尖写出（一个文件=一支笔刷）' : '已内嵌缓存副笔尖，双笔刷保持关闭');
               continue;
             }
@@ -3098,6 +3153,7 @@
             outFiles.push({ name: uniqueFile(folder + base, extOut), data: made.bytes });
             if (fmt === 'bru') {
               noteBruTexture([b], made);
+              if (made.meta?.bruStaticDualOutcome) noteBruFallback(b, made.meta.bruStaticDualOutcome, made.meta);
               noteBurntOutline([b], co);
             }
             if (fmt === 'sai2') autoSaveSai2ToFolder([b], co).catch(function () { /* 已在内部记日志 */ });
@@ -3118,10 +3174,15 @@
               made.warnings.forEach(w => { if (warnings.indexOf(w) < 0) warnings.push(w); });
             }
             if (fmt === 'png') {
-              // PNG 笔尖旁边同时输出该笔刷的参数，方便在目标软件里手动还原设置
+              // 说明用本次导出的实际画幅和建议参数，不把画笔直径误当成 PNG 尺寸。
+              const manual = { ...b, tip: { w: made.w, h: made.h },
+                sizePx: made.meta.sizePx, spacingPct: made.meta.spacingPct,
+                pressureSize: co.pressure ?? (b.pressureSize === undefined ? !!b.pressure : !!b.pressureSize),
+                pressureOpacity: co.pressure === false ? false : b.pressureOpacity };
+              const guide = 'PNG 只保存笔尖图像；画笔尺寸、间距和压感需在目标软件中手动设置。\n\n';
               outFiles.push({
                 name: uniqueFile(folder + base + '_参数', '.txt'),
-                data: BC.util.utf8Encode(BC.convert.brushParamText([b]))
+                data: BC.util.utf8Encode(guide + BC.convert.brushParamText([manual]))
               });
             }
           } catch (e) {
@@ -3160,9 +3221,7 @@
         outFiles.unshift({ name: '参数对比.html', data: new TextEncoder().encode(cmpHtml) });
       }
     } catch (e) { /* 对比页失败不影响转换 */ }
-    if (opts.target === 'all' && avoidGoPaintFolderConflicts(outFiles)) {
-      warnings.push('天生会画：与输出文件夹同名的 .gobrushes 文件已加编号，目录未改名。');
-    }
+    if (!force) avoidOutputFolderConflicts(outFiles, warnings);
     setProgress(0.99, opts.packOut === false ? '正在保存文件…' : '正在准备输出文件…');
     await sleep(10);
     const onlyAux = outFiles.length > 0 && outFiles.every(function (f) { return isAuxOutFile(f.name); });
@@ -3173,20 +3232,21 @@
         sink.push({ payload: [], warnings, doneCount, skippedTexture, skippedAbr, failed, fileCount: 0 });
         return;
       }
-      if (state.cancelRequested) {
-        if (cancelled) warnings.unshift(cancelled);
-        state.lastWarnings = warnings.slice();
-        renderWarnings();
-        if (cancelled) { toast(cancelled); return; }
-      }
-      // 没有任何真实输出：区分「真的失败」与「被合理跳过/未勾选」，并把已收集的
-      // warnings 当作原因展示，而不是笼统的「未知错误」（#257）。
+      // No downloadable report exists for an empty result. Replace the previous
+      // batch's notes, and retain this batch's reasons after the toast goes away.
+      const reason = failed[0] || warnings[0] || '请勾选至少一支笔刷，或确认源文件没有被全部跳过';
+      const message = (failed.length ? '转换失败：' : '没有产生输出文件：') + reason;
+      const notes = failed.map(failure => '转换失败：' + failure).concat(warnings);
+      if (cancelled) notes.unshift(cancelled);
+      else if (!notes.length) notes.push(message);
+      state.lastWarnings = [...new Set(notes)];
+      renderWarnings(false);
+      if (cancelled) { toast(cancelled); return; }
       state.converting = false;
       try { if (typeof btnCancel !== 'undefined' && btnCancel) btnCancel.style.display = 'none'; } catch (e) { /* ignore */ }
       setProgress(null);
       render();
-      const reason = failed.length ? failed[0] : (warnings.length ? warnings[0] : '请勾选至少一支笔刷，或确认源文件没有被全部跳过');
-      toast((failed.length ? '转换失败：' : '没有产生输出文件：') + reason, 8000);
+      toast(message, 8000);
       return;
     }
     if (onlyAux) {
@@ -3301,7 +3361,8 @@
       return;
     }
     if (goPaintSaved && !cancelled) state.lastGoPaintCompare = goPaintSaved;
-    let msg = '完成：' + outFiles.length + ' 个文件（共 ' + doneCount + ' 支笔刷）';
+    let msg = onlyAux ? '仅保存了 ' + outFiles.length + ' 个辅助文件，未生成笔刷' :
+      '完成：' + outFiles.length + ' 个文件（共 ' + doneCount + ' 支笔刷）';
     if (cancelled) msg = cancelled;
     if (failed.length) msg += '，' + failed.length + ' 支失败';
     if (!cancelled && warnings.length) msg += '｜' + warnings[0] + (warnings.length > 1 ? ' 等 ' + warnings.length + ' 条提示' : '');
@@ -3315,34 +3376,36 @@
     return JSON.stringify([opts, batch?.value || '0']);
   }
 
-  // “全部格式”由多个写出器共用目录。只移开同名的 GoPaint 组包文件，
-  // 不把其它格式的原路径一起改名；分批汇总后再检查不同批之间的冲突。
-  function avoidGoPaintFolderConflicts(files) {
-    const ext = '.gobrushes';
+  // An output file must not occupy the same path as a retained source folder.
+  // Name conflicts are resolved once, after gathering the whole export (all batches).
+  function avoidOutputFolderConflicts(files, warnings) {
     const key = name => name.normalize('NFC').toLowerCase();
     const dirs = new Set(), reserved = new Set();
     for (const file of files) {
       const name = key(file.name);
       reserved.add(name);
-      for (let slash = name.lastIndexOf('/'); slash >= 0; slash = name.lastIndexOf('/', slash - 1)) {
+      for (let slash = name.lastIndexOf('/'); slash > 0; slash = name.lastIndexOf('/', slash - 1)) {
         dirs.add(name.slice(0, slash));
-        if (slash === 0) break;
       }
     }
     for (const dir of dirs) reserved.add(dir);
     const next = BC.util.createOutputFileNamer(reserved);
-    let changed = false;
+    let changed = 0, changedGoGroups = 0;
     for (const file of files) {
       const name = key(file.name);
-      if (!name.endsWith(ext) || !dirs.has(name)) continue;
-      const base = file.name.slice(0, -ext.length);
+      if (!dirs.has(name)) continue;
+      const match = file.name.match(/^(.*?)(\.[^./]+)$/);
+      const base = match ? match[1] : file.name, ext = match ? match[2] : '';
       let candidate;
       do { candidate = next(base, ext); } while (reserved.has(key(candidate)));
       file.name = candidate;
       reserved.add(key(candidate));
-      changed = true;
+      if (ext.toLowerCase() === '.gobrushes') changedGoGroups++;
+      else changed++;
     }
-    return changed;
+    if (changed) warnings.push('有 ' + changed + ' 个输出文件与文件夹同名，文件已加编号，目录未改名。');
+    if (changedGoGroups) warnings.push('天生会画：与输出文件夹同名的 .gobrushes 文件已加编号，目录未改名。');
+    return !!(changed || changedGoGroups);
   }
 
   /* 每 N 支一个包 */
@@ -3493,10 +3556,7 @@
       failedCount += (r.failed || []).length;
       if (!firstFailure && r.failed && r.failed.length) firstFailure = r.failed[0];
     });
-    if (batchTarget === 'all' && avoidGoPaintFolderConflicts(all)) {
-      const note = '天生会画：与输出文件夹同名的 .gobrushes 文件已加编号，目录未改名。';
-      if (!warns.includes(note)) warns.push(note);
-    }
+    avoidOutputFolderConflicts(all, warns);
     // 只数去重后的实际文件（含说明等附件），一支多格式可能对应多项失败。
     const files = all.length;
     const issues = [];
@@ -3514,10 +3574,10 @@
     render();
     try {
       const folderZip = sink.some(batch => batch.folderZip);
-      if (cancelled || folderZip || issues.length || !files || goPaintOutput || ($('#optMode') && ['native', 'library', 'gogroups'].includes($('#optMode').value))) {
-        state.lastWarnings = Array.from(new Set(warns));
-        renderWarnings();
-      }
+      // Each child batch previews its own notes. The final panel must show
+      // the complete set, even when a normal batch saved every brush.
+      state.lastWarnings = Array.from(new Set(warns));
+      renderWarnings(!!files);
       if (!all.length) return;
       const packOutMode = folderZip || !$('#optPack') || $('#optPack').value !== 'files';
       let outAll = all;
@@ -3553,7 +3613,9 @@
       }
       let msg = cancelled;
       if (!cancelled) {
-        msg = sink.length + ' 批，输入 ' + done + ' 支笔刷，生成 ' + files + ' 个文件';
+        msg = all.every(f => isAuxOutFile(f.name))
+          ? sink.length + ' 批仅生成 ' + files + ' 个辅助文件，未生成笔刷'
+          : sink.length + ' 批，输入 ' + done + ' 支笔刷，生成 ' + files + ' 个文件';
         if (combinedZip) msg += '（已打成 1 个 ZIP）';
         else {
           const archives = all.reduce((n, f) => n + (/\.zip$/i.test(f.name) ? 1 : 0), 0);
@@ -3628,7 +3690,7 @@
     return (n / 1048576).toFixed(1) + ' MB';
   }
   /* #264 转换提示常驻面板：警告/失败原因不再一闪而过 */
-  function renderWarnings() {
+  function renderWarnings(hasOutput = true) {
     const panel = $('#warnPanel');
     const list = $('#warnList');
     const head = $('#warnHead');
@@ -3652,12 +3714,23 @@
       list.appendChild(row);
     });
     if (items.length > 30) {
-      const more = document.createElement('div');
-      more.className = 'result-item';
-      const span = document.createElement('span');
-      span.className = 'result-name';
-      span.textContent = '另有 ' + (items.length - 30) + ' 条提示（完整列表见输出里的「转换报告.txt」）';
-      more.appendChild(span);
+      // A conversion can have warnings without producing a report. Keep
+      // the remaining notes in the panel, with native keyboard disclosure.
+      const more = document.createElement('details');
+      more.className = 'result-item result-warn';
+      more.style.display = 'block';
+      const summary = document.createElement('summary');
+      summary.className = 'result-name';
+      summary.style.cursor = 'pointer';
+      summary.textContent = '另有 ' + (items.length - 30) + ' 条提示' +
+        (hasOutput ? '（展开查看）' : '（本次没有输出文件，展开查看）');
+      const rest = document.createElement('div');
+      rest.className = 'result-name';
+      rest.style.whiteSpace = 'pre-wrap';
+      rest.style.marginTop = '6px';
+      rest.textContent = items.slice(30).join('\n');
+      more.appendChild(summary);
+      more.appendChild(rest);
       list.appendChild(more);
     }
   }
@@ -3719,7 +3792,7 @@
       if (!iosWebKit) {
         const appLink = document.createElement('a');
         appLink.className = 'btn primary';
-        appLink.href = 'https://pan.quark.cn/s/a455643c9aed';
+        appLink.href = PAN_URLS.quark;
         appLink.target = '_blank';
         appLink.rel = 'noopener';
         appLink.textContent = '安卓版 App（夸克网盘）';
@@ -3849,7 +3922,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.179';
+const APP_VERSION = '2.8.180';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
@@ -3860,7 +3933,8 @@ const UPDATE_ENABLED = false;
   function noticeHtml() {
     return '<h2>公告</h2>' +
       '<div class="modal-body">本工具<b>免费发布</b>，获取地址：<br>' +
-      '<a href="https://xhslink.cn/o/3oISiVWckx3" target="_blank" rel="noopener">https://xhslink.cn/o/3oISiVWckx3</a><br>' +
+      '<a href="https://xhslink.cn/o/3oISiVWckx3" target="_blank" rel="noopener">小红书发布页</a>　' +
+      '<a href="https://pan.quark.cn/s/378cf688a86b" target="_blank" rel="noopener">夸克网盘下载</a><br>' +
       'QQ：<b>941034827</b><br>' +
       '如付费获取，请联系商家退款。</div>' +
       '<div class="modal-thanks">特别感谢：<a href="https://github.com/tohsakarat/Brush-Converter" target="_blank" rel="noopener">tohsakarat / Brush-Converter</a>（提供了 PS6 文件格式规范与 ABR 参数解析参考，本项目仅参考其公开规范与思路，未使用其代码）</div>' +
@@ -4889,8 +4963,7 @@ const UPDATE_ENABLED = false;
   const PAN_URLS = {
     baidu: 'https://pan.baidu.com/s/1E2cK7Dj3xeIZzEDhV7RidQ?pwd=i782',
     baiduCode: 'i782',
-    quark: 'https://pan.quark.cn/s/a455643c9aed',
-    quarkCode: '/~eaf43bwbgU~:/'
+    quark: 'https://pan.quark.cn/s/378cf688a86b'
   };
   function openExternal(url) {
     try {
@@ -4899,20 +4972,20 @@ const UPDATE_ENABLED = false;
     } catch (e) { /* 落到 window.open */ }
     try { window.open(url, '_blank'); } catch (e) { /* 忽略 */ }
   }
-  async function copyQuarkCode() {
-    const code = PAN_URLS.quarkCode;
+  async function copyQuarkLink() {
+    const link = PAN_URLS.quark;
     const hint = document.getElementById('ulHint');
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(code);
-        if (hint) hint.textContent = '已复制夸克口令：' + code + '（打开夸克 App 会自动识别）';
-        toast('夸克口令已复制', 3000);
+        await navigator.clipboard.writeText(link);
+        if (hint) hint.textContent = '已复制夸克链接：' + link;
+        toast('夸克链接已复制', 3000);
         return;
       }
       throw new Error('no clipboard');
     } catch (e) {
-      if (hint) hint.textContent = '口令：' + code + '（长按复制）';
-      toast('口令：' + code, 6000);
+      if (hint) hint.textContent = '夸克链接：' + link + '（长按复制）';
+      toast('夸克链接：' + link, 6000);
     }
   }
   function renderUpdateLinks(newer, info) {
@@ -4923,7 +4996,7 @@ const UPDATE_ENABLED = false;
     const ver = document.getElementById('ulVer');
     if (ver) ver.textContent = 'v' + (info && info.version ? info.version : '');
     const hint = document.getElementById('ulHint');
-    if (hint) hint.textContent = '百度网盘提取码：' + PAN_URLS.baiduCode + '；夸克可直接点开，也可复制口令用 App 打开';
+    if (hint) hint.textContent = '百度网盘提取码：' + PAN_URLS.baiduCode + '；夸克可直接打开，也可复制链接';
   }
   (function initUpdateLinks() {
     const bind = function (id, fn) {
@@ -4933,7 +5006,7 @@ const UPDATE_ENABLED = false;
     bind('ulSite', function () { openDownloadPage(); });
     bind('ulBaidu', function () { openExternal(PAN_URLS.baidu); });
     bind('ulQuark', function () { openExternal(PAN_URLS.quark); });
-    bind('ulQuarkCode', function () { copyQuarkCode(); });
+    bind('ulQuarkCopy', copyQuarkLink);
   })();
   function renderUpdate(state, info, err) {
     const el = updateEls();
@@ -6950,8 +7023,13 @@ const UPDATE_ENABLED = false;
         outputKind = kind;
       }
       if (kind === 'library') {
-        const nested = state.files.some(rec => !rec.parsing && rec.brushes && rec.brushes.length &&
-          (rec.hasSourceSubfolders || rec.hasNativeSubfolders));
+        const nested = state.files.some(rec => {
+          if (rec.parsing || !(rec.hasSourceSubfolders || rec.hasNativeSubfolders)) return false;
+          const sourceFolders = rec.hasSourceSubfolders ||
+            (rec.kind === 'procreate' && /\.brushlibrary$/i.test(rec.parseName));
+          return rec.brushes?.some(b => b && b.enabled !== false &&
+            (sourceFolders || b.groupPath?.length > 1));
+        });
         const nextDefault = nested ? 'library' : 'pack';
         if (!kindChanged && procreateDefault === nextDefault && mode.value === (manualProcreate || nextDefault)) return;
         procreateDefault = nextDefault;

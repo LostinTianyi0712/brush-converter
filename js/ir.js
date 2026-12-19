@@ -237,6 +237,8 @@
     'normal', 'darken', 'multiply', 'colorBurn', 'linearBurn', 'lighten',
     'screen', 'hardMix', 'overlay', 'softLight', 'hardLight', 'difference'
   ]);
+  // Photoshop 原生双笔的 BlnM 长名不是跨格式回退码。只有读取到的原值未改时才保留。
+  const DUAL_BLEND_ABR_NATIVE_IDS = new Set(['hardMix', 'linearBurn', 'linearHeight', 'CDdg']);
   const DUAL_BLEND_ABR_ENUMS = Object.freeze({
     normal: 'Nrml', darken: 'Drkn', multiply: 'Mltp', colorburn: 'CBrn', linearburn: 'lBrn',
     lighten: 'Lghn', screen: 'Scrn', colordodge: 'Cldg', lineardodge: 'Lddg', hardmix: 'hMix',
@@ -309,8 +311,15 @@
       }
       return value || dflt;
     },
-    toAbrEnum: function (value, fallback) {
+    hasNativeAbrEnum: function (value) {
+      return DUAL_BLEND_ABR_NATIVE_IDS.has(value);
+    },
+    toAbrEnum: function (value, fallback, nativeValue, adobeTarget) {
+      if (nativeValue === value && DUAL_BLEND_ABR_NATIVE_IDS.has(nativeValue)) return nativeValue;
       const canon = canonicalDualBlendName(value === undefined || value === null || value === '' ? (fallback || 'hardMix') : value);
+      // Adobe Action Manager's Color Dodge is CDdg. Old compatibility
+      // ABR consumers and original native descriptors keep their existing IDs.
+      if (adobeTarget === true && canon === 'colordodge') return 'CDdg';
       return DUAL_BLEND_ABR_ENUMS[canon] || fallback || 'hMix';
     },
     toBakeFamily: function (m, source, legacy) {

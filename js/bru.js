@@ -332,8 +332,20 @@
       parts.push(u8arr(fVarint(100, 1)));
       const strength = Math.max(0, Math.min(1, 1 - (b.wetEdgesAmount === undefined ? 0.4 : b.wetEdgesAmount)));
       const depth = Math.max(0, Math.min(1, 1 - (b.wetEdgesDepth === undefined ? 0.4 : b.wetEdgesDepth)));
-      if (strength !== 1 || (!omitted.has(101) && !absent.has(101))) parts.push(u8arr(fF32(101, strength)));
-      if (depth !== 1 || (!omitted.has(129) && !absent.has(129))) parts.push(u8arr(fF32(129, depth)));
+      // Calibrated native wet controls omit wire zero at the 100% slider
+      // position. Keep each original omission unless that value was edited.
+      const nativeWet = b._bruNativeWetOmission || (b.source === 'bru' && b._rawMeta && b._rawState?.wetEdgesOn === true
+        ? { strength: b._bruWetStrengthField === false, depth: b._bruWetDepthField === false }
+        : null);
+      const writeWet = (field, value, nativeMissing) => {
+        // Older BRU↔Procreate bridges stored a missing slider as 0% while
+        // keeping absence metadata. New bridges correctly carry 100%.
+        const knownMissing = omitted.has(field) || absent.has(field);
+        if (value === 0 && (nativeMissing || knownMissing)) return;
+        if (value !== 1 || nativeMissing || !knownMissing) parts.push(u8arr(fF32(field, value)));
+      };
+      writeWet(101, strength, nativeWet?.strength === true);
+      writeWet(129, depth, nativeWet?.depth === true);
     } else {
       if (b._bruWetStrengthField) {
         parts.push(u8arr(fF32(101, Math.max(0, Math.min(1, 1 - (b.wetEdgesAmount === undefined ? 0.4 : b.wetEdgesAmount))))));
@@ -450,7 +462,11 @@
     parts.push(u8arr(fF32(81, Number.isFinite(b._bruHollowAlpha) ? b._bruHollowAlpha : 1))); // HOLLOWALPHA
     parts.push(u8arr(fVarint(82, b.hollowColor === undefined ? -1 : b.hollowColor))); // HOLLOWCOLOR（源有就写源）
     if (!absent.has(83)) parts.push(u8arr(fVarint(83, 1)));     // HOLALPIND
-    parts.push(u8arr(fVarint(90, 1)));                          // NEWSPACECALTYPE
+    // Retain BRU's native spacing-calculation flag without giving it a
+    // cross-format meaning. null is a proven omission, not the default.
+    if (b._bruNativeSpacingFormula !== null) {
+      parts.push(u8arr(fVarint(90, b._bruNativeSpacingFormula === 0 ? 0 : 1))); // NEWSPACECALTYPE
+    }
     // Write each field once, including when the effect is disabled: its stored
     // settings must survive toggling it back on. Zero is an explicit value.
     parts.push(u8arr(fF32(93, b.borderBrightness === undefined ? 1 : Math.max(0, Math.min(1, b.borderBrightness / 100)))));
@@ -543,6 +559,100 @@
     return buildMetadata(Object.assign({}, brush, { pkgId: brush.pkgId || opts.pkgId, texId: texId }));
   }
 
+  function disablePressureSwitches(meta, brush, pressure) {
+    if (pressure !== false) return meta;
+    function fullFields(raw) {
+      const fields = readFields(raw, 0, raw.length);
+      const last = fields[fields.length - 1];
+      return last && last.raw.byteOffset + last.raw.length === raw.byteOffset + raw.length ? fields : null;
+    }
+    function uniqueEnabled(fields, id) {
+      const found = fields.filter(f => f.f === id);
+      return found.length === 1 && found[0].w === 0 && found[0].v === 1 ? found[0] : null;
+    }
+    const fields = fullFields(meta);
+    if (!fields) return meta;
+    // Native f110 can bypass the generic pressure mapping in either layer.
+    // Keep the stored colour sliders, random colour and other independent flags.
+    const mainColor = uniqueEnabled(fields, 110);
+    const links = fields.filter(f => f.f === 121);
+    const link = links.length === 1 && links[0].w === 2 && uniqueEnabled(fields, 119) ? links[0] : null;
+    const sub = link && fullFields(link.v);
+    const remove = sub ? [uniqueEnabled(sub, 110)] : [];
+    const retained = brush.bruLinkTemplate && brush.bruLinkTemplate.length && !brush.bruDualSubBrush;
+    if (sub && retained) {
+      // An active native linked layer bypasses the regular secondary writer.
+      for (const id of [36, 47]) remove.push(uniqueEnabled(sub, id));
+    }
+    const rewriteSub = remove.some(f => f !== null);
+    if (!mainColor && !rewriteSub) return meta;
+    return encodeFields(fields.filter(f => f !== mainColor).map(f => {
+      if (f !== link || !rewriteSub) return f;
+      return { f: 121, w: 2, v: encodeFields(sub.filter(item => !remove.includes(item))) };
+    }));
+  }
+
+  function retainModernRotationOffInV7(meta, off) {
+    if (!off) return meta;
+    function exactFields(raw) {
+      const fields = readFields(raw, 0, raw.length), last = fields[fields.length - 1];
+      return last && last.raw.byteOffset + last.raw.length === raw.byteOffset + raw.length ? fields : null;
+    }
+    function only(fields, id) {
+      const hits = fields.filter(field => field.f === id);
+      return hits.length === 1 ? hits[0] : null;
+    }
+    function addOff(fields) {
+      if (!fields) return false;
+      const proto = only(fields, 37), legacy = only(fields, 19);
+      if (proto?.w !== 0 || proto.v !== 31 || legacy?.w !== 0 || legacy.v !== 1 ||
+          fields.some(field => field.f === 115)) return false;
+      // v8 native omission means off. v7 readers otherwise fall back to f19.
+      fields.push({ f: 115, w: 0, v: 0 });
+      return true;
+    }
+    const fields = exactFields(meta);
+    if (!fields) return meta;
+    let changed = off.main && addOff(fields);
+    if (off.sub) {
+      const active = only(fields, 119), link = only(fields, 121);
+      const sub = active?.w === 0 && active.v === 1 && link?.w === 2 ? exactFields(link.v) : null;
+      if (addOff(sub)) {
+        fields[fields.indexOf(link)] = { f: 121, w: 2, v: encodeFields(sub) };
+        changed = true;
+      }
+    }
+    return changed ? encodeFields(fields) : meta;
+  }
+
+  function disableTextureSwitches(meta, off) {
+    if (off !== true) return meta;
+    function scan(raw) {
+      const fields = readFields(raw, 0, raw.length), last = fields[fields.length - 1];
+      return last && last.raw.byteOffset + last.raw.length === raw.byteOffset + raw.length ? fields : null;
+    }
+    function one(fields, id, wire) {
+      const matches = fields.filter(f => f.f === id);
+      return matches.length === 1 && matches[0].w === wire ? matches[0] : null;
+    }
+    const fields = scan(meta);
+    if (!fields) return meta;
+    const top = one(fields, 28, 0);
+    const link = one(fields, 119, 0)?.v === 1 ? one(fields, 121, 2) : null;
+    const child = link && scan(link.v);
+    const nested = child && one(child, 28, 0);
+    // Do not remove dormant values, material references or attached imagery.
+    if (top?.v !== 1 && nested?.v !== 1) return meta;
+    return encodeFields(fields.filter(f => f !== top || top.v !== 1).map(f =>
+      f === link && nested?.v === 1
+        ? { f: 121, w: 2, v: encodeFields(child.filter(f => f !== nested)) } : f));
+  }
+
+  function exportMetadata(brush, opts) {
+    const meta = disablePressureSwitches(metadataFor(brush, opts), brush, opts.pressure);
+    return withDualSpacing(disableTextureSwitches(meta, opts.noTextureBake), opts.spacingOverride);
+  }
+
   function withDualSpacing(meta, spacingPct) {
     if (!(spacingPct > 0)) return meta;
     const fields = readFields(meta, 0, meta.length);
@@ -569,6 +679,33 @@
        算 md5 覆盖 DB 的副笔 maskTexPath，且因 +0x29=0 不解出副笔纹理；
      - 副笔用 psN 内置笔尖（如金属勾线01 / 金属亮片04 的 ps22）时，+0x20 置 1、+0x25=0，
        尾部唯一的 PNG 是副笔纹理，长度写进 +0x29。 */
+  function describeRetainedBuiltinSecondary(meta, template) {
+    if (!template || !template.length) return null;
+    function exactFields(raw) {
+      const fields = readFields(raw, 0, raw.length);
+      const tail = fields[fields.length - 1];
+      return tail && tail.raw.byteOffset + tail.raw.length === raw.byteOffset + raw.length ? fields : [];
+    }
+    function exactField(fields, id, wire) {
+      const entries = fields.filter(f => f.f === id);
+      return entries.length === 1 && entries[0].w === wire ? entries[0].v : undefined;
+    }
+    function builtinIds(raw) {
+      const fields = exactFields(raw), shape = exactField(fields, 7, 2), grain = exactField(fields, 6, 2);
+      if (!shape || !grain) return null;
+      const tip = util.utf8Decode(shape).replace(/\u0000+$/, '');
+      const tex = util.utf8Decode(grain).replace(/\u0000+$/, '');
+      return /^ps\d+$/i.test(tip) && /^pt\d+$/i.test(tex) ? { tip, tex } : null;
+    }
+    const top = exactFields(meta), link = exactField(top, 121, 2);
+    if (!link || exactField(top, 119, 0) !== 1) return null;
+    // Native active BRU layers with a builtin tip and texture can have
+    // no trailing PNG at all. The descriptor must still mark both assets.
+    const previous = builtinIds(template), written = builtinIds(link);
+    if (!previous || !written || previous.tip !== written.tip || previous.tex !== written.tex) return null;
+    return { builtinTip: true, builtinTex: true, shapeLen: 0, grainLen: 0 };
+  }
+
   function splitEmbeddedSub(embedded, sub, meta) {
     const len = embedded && embedded.length ? embedded.length : 0;
     let subF6 = sub && sub.texAssetId ? String(sub.texAssetId) : '';
@@ -677,10 +814,12 @@
     const noImage = !!(brush.noShape || brush.bruBuiltinTipRef);
     const img = noImage ? new Uint8Array(0) : brush.png;
     if (!noImage && (!img || !img.length)) throw new Error('缺少笔尖图像数据');
-    const meta = withDualSpacing(metadataFor(brush, opts), opts.spacingOverride);
+    const meta = exportMetadata(brush, opts);
     const embedded = brush.embeddedSubPng && brush.embeddedSubPng.length ? brush.embeddedSubPng : null;
     const sub = brush.bruDualSubBrush;
-    const hasSecondary = !!(embedded || (sub && (sub.noShape || sub.bruBuiltinTipRef)));
+    const hasMaterialSecondary = !!(embedded || (sub && (sub.noShape || sub.bruBuiltinTipRef)));
+    const retainedSecondary = hasMaterialSecondary ? null : describeRetainedBuiltinSecondary(meta, brush.bruLinkTemplate);
+    const hasSecondary = hasMaterialSecondary || !!retainedSecondary;
     /* 【第231轮】noShape 也能带纹理段：楠.bru「眼睛」的原生布局就是「无笔尖图 + f6 纹理像素」
        （rec+0x52=0、imgLen=0、texLen=实长，实测 _probe/verify230）。此前 `!noShape &&`
        把这条布局整个堵死，眼睛类笔刷往返保真无从表达。 */
@@ -700,6 +839,9 @@
     dv.setUint32(rec + 0x5e, img.length, false);             // image length
     dv.setUint32(rec + 0x62, texLength, false);              // separate texture length
     if (noImage) {
+      if (brush.bruBuiltinTipRef && (retainedSecondary || brush._bruNativeBuiltinMain === brush.texId)) {
+        dv.setUint32(rec + 0x52, 1, false);
+      }
       /* 450B 小方块式（rec+0x52=1 + 三个 0xFFFFFFFF）只适用于**无任何附加数据**的记录；
          带纹理段时改用楠.bru「眼睛」式（rec+0x52=0、imgLen=0、texLen=实长），
          两种变体的解析都由 parseBru 覆盖（楠.bru #1 即眼睛式，实测）。 */
@@ -718,7 +860,7 @@
     if (hasSecondary) {
       // Native single-export fixture: trailing 22-byte descriptor starts at 128.
       out[rec + 0x6a] = 1;
-      const s0 = splitEmbeddedSub(embedded, sub, meta);
+      const s0 = retainedSecondary || splitEmbeddedSub(embedded, sub, meta);
       if (s0.builtinTip) out[rec + 0x6e] = 1;
       if (s0.builtinTex) out[rec + 0x72] = 1;
       if (embedded) {
@@ -749,14 +891,22 @@
       const noImage = !!(b.noShape || b.bruBuiltinTipRef);
       const pngBytes = noImage ? new Uint8Array(0) : b.png;
       if (!noImage && (!pngBytes || !pngBytes.length)) throw new Error('缺少笔尖图像数据: ' + (b.name || ''));
-      const meta = withDualSpacing(metadataFor(b, opts), opts.spacingOverride);
+      const meta = exportMetadata(b, opts);
       const embedded = b.embeddedSubPng || new Uint8Array(0);
       const sub = b.bruDualSubBrush || b.dualSubBrush;
-      const hasSecondary = !!(embedded.length || (sub && (sub.noShape || sub.bruBuiltinTipRef)));
+      const hasMaterialSecondary = !!(embedded.length || (sub && (sub.noShape || sub.bruBuiltinTipRef)));
+      const retainedSecondary = hasMaterialSecondary ? null : describeRetainedBuiltinSecondary(meta, b.bruLinkTemplate);
+      const hasSecondary = hasMaterialSecondary || !!retainedSecondary;
       const texture = b.bruTextureBytes || new Uint8Array(0);
       const builtinTexture = b.hasTexture && b.texAssetId && !texture.length;
-      return { meta, img: pngBytes, texture, embedded, sub, hasSecondary, builtinTip: b.bruBuiltinTipRef, builtinTexture };
+      return { meta, img: pngBytes, texture, embedded, sub, hasSecondary, retainedSecondary, builtinTip: b.bruBuiltinTipRef, builtinTexture };
     });
+    const hasTextureBlocks = !!groups || items.some(it => it.texture.length);
+    if (!hasTextureBlocks) {
+      for (let i = 0; i < items.length; i++) {
+        items[i].meta = retainModernRotationOffInV7(items[i].meta, brushes[i]._bruV7DirectionOff);
+      }
+    }
     let total = BODY_START + (groups ? groups.length : 0);
     for (let i = 0; i < items.length; i++) {
       total += items[i].meta.length + items[i].img.length + items[i].texture.length + items[i].embedded.length;
@@ -766,7 +916,6 @@
     const out = new Uint8Array(total);
     const dv = new DataView(out.buffer);
     out.set(util.utf8Encode(MAGIC), 0);
-    const hasTextureBlocks = !!groups || items.some(it => it.texture.length);
     dv.setUint32(6, hasTextureBlocks ? 8 : 7, false);
     dv.setUint32(10, total, false);     // total size
     dv.setUint32(14, items.length, false);
@@ -787,7 +936,7 @@
     out.set(items[0].texture, pos); pos += items[0].texture.length;
     if (items[0].hasSecondary) {
       out[CONTAINER_HEAD + 0x6a] = 1;
-      const s0 = splitEmbeddedSub(items[0].embedded, items[0].sub, items[0].meta);
+      const s0 = items[0].retainedSecondary || splitEmbeddedSub(items[0].embedded, items[0].sub, items[0].meta);
       if (s0.builtinTip) out[CONTAINER_HEAD + 0x6e] = 1;
       if (s0.builtinTex) out[CONTAINER_HEAD + 0x72] = 1;
       dv.setUint32(CONTAINER_HEAD + 0x73, s0.shapeLen, false);
@@ -806,7 +955,7 @@
       dv.setUint32(blockPos + 0x18, groups && i === items.length - 1 ? total : endOff, false);
       if (items[i].hasSecondary) {
         out[blockPos + 0x1c] = 1;
-        const si = splitEmbeddedSub(items[i].embedded, items[i].sub, items[i].meta);
+        const si = items[i].retainedSecondary || splitEmbeddedSub(items[i].embedded, items[i].sub, items[i].meta);
         if (si.builtinTip) out[blockPos + 0x20] = 1;
         if (si.builtinTex) out[blockPos + 0x24] = 1;
         dv.setUint32(blockPos + 0x25, si.shapeLen, false);
@@ -1020,7 +1169,7 @@
       return -1;
     }
 
-    function pushBrush(metaStart, metaEnd, pngStart, pngEnd, embeddedMeta, extraEnd, textureLen, subHeader) {
+    function pushBrush(metaStart, metaEnd, pngStart, pngEnd, embeddedMeta, extraEnd, textureLen, subHeader, builtinMain) {
       const rawMeta = embeddedMeta || bytes.subarray(metaStart, metaEnd);
       const fields = readFields(rawMeta, 0, rawMeta.length);
       const o = fieldsToObj(fields);
@@ -1030,6 +1179,34 @@
       const size = num(o[8], 100);
       const minSizePct = typeof o[50] === 'number' ? o[50] : null;   // 最小直径（f50）
       const spacing = num(o[17], 0.1);                                // 间距（f17）
+      const tailField = fields[fields.length - 1];
+      const completeMeta = tailField && tailField.raw.byteOffset + tailField.raw.length === rawMeta.byteOffset + rawMeta.length;
+      let nativeSpacingFormula, nativeBuiltinMain, nativeRandomAngleOff, nativePositionScatterOnly;
+      if (completeMeta) {
+        // Only a normal physical record with a native no-image header can
+        // prove that its sole psN resource was not an attached bitmap.
+        if (builtinMain) {
+          const ids = fields.filter(f => f.f === 7);
+          const shape = fields.filter(f => f.f === 31);
+          if (ids.length === 1 && ids[0].w === 2 &&
+              (shape.length === 0 || (shape.length === 1 && shape[0].w === 0 && shape[0].v === 1))) {
+            const id = util.utf8Decode(ids[0].v);
+            if (/^ps[1-9][0-9]*$/i.test(id)) nativeBuiltinMain = id;
+          }
+        }
+        // Position scatter and random stamp angle are separate native controls.
+        // Evidence only: a malformed or duplicate axis is not a known-off axis.
+        if (version === 7 || version === 8) {
+          const angle = fields.filter(f => f.f === 21);
+          nativeRandomAngleOff = angle.length === 0 || (angle.length === 1 && angle[0].w === 5 && angle[0].v === 0);
+          const on = fields.filter(f => f.f === 56), spread = fields.filter(f => f.f === 58);
+          nativePositionScatterOnly = nativeRandomAngleOff && on.length === 1 && on[0].w === 0 && on[0].v === 1 &&
+            spread.length === 1 && spread[0].w === 5 && Number.isFinite(spread[0].v) && spread[0].v > 0;
+        }
+        const mode = fields.filter(f => f.f === 90);
+        if (mode.length === 0) nativeSpacingFormula = null;
+        else if (mode.length === 1 && mode[0].w === 0 && (mode[0].v === 0 || mode[0].v === 1)) nativeSpacingFormula = mode[0].v;
+      }
       const alpha = num(o[13], 1);                                    // 不透明度（f13）
       const flowPct = num(o[25], 1);                                  // 流量（f25）
       const smallAlpha = num(o[14], alpha);                           // 最小不透明度（f14）
@@ -1052,8 +1229,10 @@
       const texContrast = num(o[33], 100);                            // 纹理对比度（f33）
       const texDepth = num(o[123], 0);                                // 纹理深度（f123）
       const wetOn = !!o[100];                                         // 湿边开关（f100）
-      const wetStrengthRaw = num(o[101], 1);                          // 湿边强度（反向：1-x）
-      const wetDepthRaw = num(o[129], 1);                             // 湿边深度（反向）
+      // The native 100% settings encode zero by leaving their fields
+      // absent (_calib26). Dormant unset sliders still expose no effect.
+      const wetStrengthRaw = o[101] === undefined ? 0 : num(o[101], 1); // 湿边强度（反向：1-x）
+      const wetDepthRaw = o[129] === undefined ? 0 : num(o[129], 1);    // 湿边深度（反向）
       const mixOn = !!o[103];                                         // 混色开关（f103）
       const mixStrengthRaw = num(o[104], 1);                          // 混色强度（反向）
       const taperOn = !!o[74];                                        // 锥度开关（f74）
@@ -1169,6 +1348,7 @@
         tip,
         sizePx: size,
         spacingPct: spacing * 100,
+        _bruNativeSpacingFormula: nativeSpacingFormula,
         minSizeRatio: Math.max(0, Math.min(1, minSizePct !== null ? minSizePct : legacyMinWidth ? o[9] / size : 1)),
         bruLegacyMinWidth: legacyMinWidth,
         bruSmallFlow: Number.isFinite(o[26]) ? Math.max(0, Math.min(1, o[26])) : undefined,
@@ -1300,6 +1480,8 @@
         colorPressureBrightness: pressureColor(113),
         colorPressureSecondary: pressureColor(114),
         _rawMeta: rawMeta,
+        _bruNativeRandomAngleOff: nativeRandomAngleOff === true ? true : undefined,
+        _bruNativePositionScatterOnly: nativePositionScatterOnly === true ? true : undefined,
         _rawMaxWidth:num(o[12],500),
         /* 【第195轮】f12 同时回填公开字段，否则绕过 convert.makeBru（它用 _rawMaxWidth 兜底）
            直接调 bru.writeBrush 重建时，最大宽度上限会从 800 静默掉到 500，f135/f136 随之失真。 */
@@ -1324,6 +1506,20 @@
       if (!tip && (brush.bruProceduralTip || brush.oldTexId)) {
         brush._bruProceduralOmissions = NATIVE_TIP_DEFAULT_FIELDS.filter(field => o[field] === undefined);
       }
+      // Keep signed native evidence separate from the unsigned conversion model.
+      const exactSwitches = completeMeta ? fields.filter(f => f.f === 110) : [];
+      if (exactSwitches.length === 1 && exactSwitches[0].w === 0 && exactSwitches[0].v === 1) {
+        const negative = ['Hue', 'Saturation', 'Brightness'].filter((axis, i) => {
+          const found = fields.filter(f => f.f === 111 + i);
+          return found.length === 1 && found[0].w === 5 && found[0].v >= -1 && found[0].v < 0;
+        });
+        if (negative.length) brush._bruNegativeColorPressure = negative;
+      }
+      if (nativeBuiltinMain) brush._bruNativeBuiltinMain = nativeBuiltinMain;
+      // The linked layer sheds _rawMeta after parsing. Preserve the native
+      // absence of smoothing instead of baking the reader default into f80.
+      // The same-format writer can still honor an explicit smoothing edit.
+      if (embeddedMeta && completeMeta && !fields.some(f => f.f === 80)) brush._bruAbsentFields = [80];
       if (rawTipPng) brush._rawTipPng = rawTipPng;
       if (textureBytes) brush._rawBruTexture = textureBytes;
       if (grainRgba) brush._grainRgba = grainRgba;
@@ -1416,9 +1612,11 @@
         shapeLen: util.u32(bytes, rec + 0x73),
         grainLen: util.u32(bytes, rec + 0x77)
       };
+      const builtinMain = firstTipSize === 0 && firstEnd >= pos && firstEnd <= bytes.length &&
+        util.u32(bytes, rec + 0x52) === 1;
       pushBrush(BODY_START, BODY_START + firstMetaLen, BODY_START + firstMetaLen,
         Math.min(bytes.length, BODY_START + firstMetaLen + firstTipSize),
-        undefined, Math.min(bytes.length, firstEnd || bytes.length), firstTexSize, firstSubHdr);
+        undefined, Math.min(bytes.length, firstEnd || bytes.length), firstTexSize, firstSubHdr, builtinMain);
       yield { brush: brushes[brushes.length - 1], index: brushes.length, count };
       if (firstEnd && firstEnd > pos && firstEnd <= bytes.length) pos = firstEnd;
     }
@@ -1457,7 +1655,8 @@
         break;
       }
       // A valid end may also cover an embedded sub-tip PNG after the main.
-      if (endOff < expectEnd || endOff > bytes.length) endOff = expectEnd;
+      const validEnd = endOff >= expectEnd && endOff <= bytes.length;
+      if (!validEnd) endOff = expectEnd;
       const subHdr = {
         hasSub: bytes[pos + 0x1c] === 1,
         builtinTip: util.u32(bytes, pos + 0x1d) === 1,
@@ -1465,7 +1664,8 @@
         grainLen: util.u32(bytes, pos + 0x29)
       };
       const pngStart = metaStart + metaLen;
-      pushBrush(metaStart, pngStart, pngStart, Math.min(bytes.length, pngStart + img1Len), undefined, endOff, img2Len, subHdr);
+      const builtinMain = validEnd && img1Len === 0 && util.u32(bytes, pos) === 1;
+      pushBrush(metaStart, pngStart, pngStart, Math.min(bytes.length, pngStart + img1Len), undefined, endOff, img2Len, subHdr, builtinMain);
       yield { brush: brushes[brushes.length - 1], index: brushes.length, count };
       pos = endOff > pos ? endOff : Math.min(bytes.length, pngStart + img1Len + img2Len);
     }

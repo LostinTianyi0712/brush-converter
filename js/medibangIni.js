@@ -1,4 +1,4 @@
-﻿/* MediBang 云笔刷（Brush2.ini + brush_bitmap + brush_script）读写
+/* MediBang 云笔刷（Brush2.ini + brush_bitmap + brush_script）读写
  * 真实格式来自本机云笔刷缓存：Brush2.ini 是 INI 文本，[0]、[1]… 每节一支笔；
  * bitmap 类型用 bitmapFile=xxx.png（放在 brush_bitmap/），program 类型用 script=xxx.bs。
  */
@@ -105,7 +105,9 @@
         hardness: 1,
         angle: 0,
         roundness: 100,
-        hasTexture: !!tip,
+        /* Brush2.ini 的位图是笔尖/图章本身，不是颗粒纹理层；标成 true 会让
+           “纹理”筛选把每支 MediBang 位图笔刷都误报出来。 */
+        hasTexture: false,
         _medibang: {
           index: e.index, type: e.type || 'program', script: e.script || null,
           option: e.option, option2: e.option2, option3: e.option3, option4: e.option4, option5: e.option5,
@@ -156,7 +158,8 @@
   }
 
   function sanitize(name) {
-    return String(name || 'brush').replace(/[\\/:*?"<>|\r\n\t]/g, '_').slice(0, 40) || 'brush';
+    const cleaned = String(name || 'brush').replace(/[\\/:*?"<>|\r\n\t]/g, '_');
+    return util.cutUtf16(cleaned, 40) || 'brush';
   }
 
   /* 写侧自己算的键：其余键（group / cloudId / cloudUuid / option1..5 / iriNuki /
@@ -175,7 +178,38 @@
     const lines = ['[General]', 'activeIndex=0', 'version=1', ''];
     const images = [];
     const warnings = [];
+    /* ZIP 成员名全局占位：先把 Brush2.ini 和 extraImages 全部登记，再分配笔尖/脚本名。
+       这样 extras 不会和 INI 引用或其它 extras 重名；重名者带明确后缀并告警。 */
     const usedNames = Object.create(null);
+    const entryKey = function (name) { return String(name).replace(/\\/g, '/').toLowerCase(); };
+    const isUsed = function (name) { return !!usedNames[entryKey(name)]; };
+    const reserve = function (name) {
+      const key = entryKey(name);
+      if (usedNames[key]) return false;
+      usedNames[key] = true;
+      return true;
+    };
+    reserve('Brush2.ini');
+    const extraFiles = [];
+    if (Array.isArray(opts.extraImages)) {
+      for (const f of opts.extraImages) {
+        if (!f || !f.name || !f.data) continue;
+        const original = String(f.name).replace(/\\/g, '/');
+        let name = original;
+        if (!reserve(name)) {
+          const cut = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+          const dir = name.slice(0, cut + 1), base = name.slice(cut + 1);
+          const dot = base.lastIndexOf('.');
+          const stem = dot > 0 ? base.slice(0, dot) : base;
+          const ext = dot > 0 ? base.slice(dot) : '';
+          let n = 2;
+          do { name = dir + stem + '_' + n + ext; n++; } while (isUsed(name));
+          reserve(name);
+          warnings.push('附加素材重名，已改名：' + original + ' → ' + name);
+        }
+        extraFiles.push({ name: name, data: f.data });
+      }
+    }
     let idx = 0;
     for (const b of (brushList || [])) {
       const srcEntry = b._medibangEntry || null;
@@ -217,9 +251,13 @@
       put('pAlpha', b.pressureOpacity ? 'true' : 'false');
       if (isBitmap) {
         const want = b._medibang && b._medibang.bitmapFile ? sanitizeFile(b._medibang.bitmapFile) : null;
-        let file = want && !usedNames[want] ? want : 'brushconv_' + (idx + 1) + '.png';
-        if (usedNames[file]) file = 'brushconv_' + (idx + 1) + '.png';
-        usedNames[file] = true;
+        let file = want && !isUsed('brush_bitmap/' + want) ? want : null;
+        if (!file) {
+          file = 'brushconv_' + (idx + 1) + '.png';
+          let n = 1;
+          while (isUsed('brush_bitmap/' + file)) file = 'brushconv_' + (idx + 1) + '_' + (++n) + '.png';
+        }
+        reserve('brush_bitmap/' + file);
         put('bitmapFile', file);
         if (b._medibangBitmap && b._medibangTipState === util.brushFingerprint({ tip })) {
           images.push({ name: 'brush_bitmap/' + file, data: new Uint8Array(b._medibangBitmap) });
@@ -230,13 +268,19 @@
         }
       } else if (srcScript) {
         const want = b._medibang && b._medibang.script ? sanitizeFile(b._medibang.script) : null;
-        let file = want && !usedNames[want] ? want : 'brushconv_' + (idx + 1) + '.bs';
-        if (usedNames[file]) file = 'brushconv_' + (idx + 1) + '.bs';
-        usedNames[file] = true;
+        let file = want && !isUsed('brush_script/' + want) ? want : null;
+        if (!file) {
+          file = 'brushconv_' + (idx + 1) + '.bs';
+          let n = 1;
+          while (isUsed('brush_script/' + file)) file = 'brushconv_' + (idx + 1) + '_' + (++n) + '.bs';
+        }
+        reserve('brush_script/' + file);
         put('script', file);
         images.push({ name: 'brush_script/' + file, data: new Uint8Array(srcScript) });
       } else if (srcEntry && srcEntry.script) {
-        put('script', sanitizeFile(srcEntry.script));
+        const missingScript = sanitizeFile(srcEntry.script);
+        if (missingScript) reserve('brush_script/' + missingScript);
+        put('script', missingScript);
         warnings.push(name + '：MediBang 原笔刷缺少 .bs 脚本，只保留原类型和脚本引用。');
       }
       /* 源条目的其余键：先按源里的原始顺序带回，再补齐缺失的默认值 */
@@ -259,11 +303,7 @@
        追加在所有笔尖 PNG 之后：读端 decodeBitmap / 安装脚本取第一个 PNG 时仍拿到笔尖，
        不会把纹理误当笔尖。注意 bs_texture / bs_textureid 的语义未标定（见 convert.js
        的 medibangTexturePng 注释），这里不写任何纹理键，也不引用这些附加素材。 */
-    if (Array.isArray(opts.extraImages)) {
-      for (const f of opts.extraImages) {
-        if (f && f.name && f.data) files.push({ name: f.name, data: f.data });
-      }
-    }
+    for (const f of extraFiles) files.push(f);
     const bytes = zip.write(files);
     return { bytes: bytes, count: idx, warnings: warnings, fileName: ((opts.name && sanitize(opts.name)) || 'MediBang笔刷') + '_云笔刷包.zip' };
   }

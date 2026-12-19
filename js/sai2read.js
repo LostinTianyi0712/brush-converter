@@ -54,6 +54,22 @@
         palette.push([bytes[o + 2], bytes[o + 1], bytes[o]]);
       }
     }
+    /* 32bpp BI_RGB 的第四字节可能是 alpha 覆盖度，也可能只是保留位（常为 0 或 255）。
+       只有它确实承载透明度（既有非 0 也有非 255）时才把 alpha 当覆盖度，其余沿用
+       RGB 亮度，避免把保留位为 0 的不透明 32bpp 素材读成全透明。 */
+    let useAlpha32 = false;
+    if (bpp === 32) {
+      let aMin = 255, aMax = 0;
+      for (let y = 0; y < h; y++) {
+        const rowOff = offBits + (topDown ? y : (h - 1 - y)) * rowSize;
+        for (let x = 0; x < w; x++) {
+          const a = bytes[rowOff + x * 4 + 3];
+          if (a < aMin) aMin = a;
+          if (a > aMax) aMax = a;
+        }
+      }
+      useAlpha32 = aMax > 0 && aMin < 255;
+    }
     for (let y = 0; y < h; y++) {
       const srcRow = topDown ? y : (h - 1 - y);
       const rowOff = offBits + srcRow * rowSize;
@@ -69,7 +85,8 @@
           b = bytes[o]; g = bytes[o + 1]; r = bytes[o + 2];
         } else if (bpp === 32) {
           const o = rowOff + x * 4;
-          b = bytes[o]; g = bytes[o + 1]; r = bytes[o + 2];
+          if (useAlpha32) r = g = b = bytes[o + 3];
+          else { b = bytes[o]; g = bytes[o + 1]; r = bytes[o + 2]; }
         } else return null;
         gray[y * w + x] = Math.round((r + g + b) / 3);
       }
@@ -116,8 +133,8 @@
 
   function isBrushIni(bytes) {
     if (!bytes || bytes.length < 20 || bytes.length > 1024 * 1024 || zip.isZip(bytes)) return false;
-    const head = decodeText(bytes.subarray(0, Math.min(4096, bytes.length)));
-    return /\[Parameters\]/i.test(head) && /(?:^|\r?\n)\s*(?:Density|AngleControl|Angle|AngleJitter|Scaling|ShapeSize|SizeJitter|Spacing|Scattering|WxHRatio|WxHJitter|Count|CountJitter|AllDirScattering|GaussianDistribution|AbsoluteSize|IntegerPosition|HighQualitySampling|ColJitter|HueJitter|SaturationJitter|BrightnessJitter|ApplyToEachShape|Opacity|EdgeHardness)\s*=/i.test(head);
+    const text = decodeText(bytes);
+    return /\[Parameters\]/i.test(text) && /(?:^|\r?\n)\s*(?:Density|AngleControl|Angle|AngleJitter|Scaling|ShapeSize|SizeJitter|Spacing|Scattering|WxHRatio|WxHJitter|Count|CountJitter|AllDirScattering|GaussianDistribution|AbsoluteSize|IntegerPosition|HighQualitySampling|ColJitter|HueJitter|SaturationJitter|BrightnessJitter|ApplyToEachShape|Opacity|EdgeHardness)\s*=/i.test(text);
   }
 
   function parseIniParams(text) {
@@ -258,8 +275,8 @@
              brfnam/texnam/brsize/brsizesc/smooth/edgehdns */
   function isToolnrm(bytes) {
     if (!bytes || bytes.length < 40 || bytes.length > 4 * 1024 * 1024 || zip.isZip(bytes)) return false;
-    const head = decodeText(bytes.subarray(0, Math.min(bytes.length, 8192)));
-    return /brsize\s*=/.test(head) && /(szmin|depth|drawmode)\s*=/.test(head);
+    const text = decodeText(bytes);
+    return /brsize\s*=/.test(text) && /(szmin|depth|drawmode)\s*=/.test(text);
   }
 
   function parseToolnrm(bytes) {
@@ -371,10 +388,26 @@
       /* 第161轮：包内改成可直接拖进 SAI2 的目录树（SAIv2/settings/scatter/...）后，
          工具记录（参数记录）在根目录、形状在子目录，原来的「前缀 + 目录」拼法找不到。
          这里按「目录/文件名」做后缀匹配，且只在唯一命中时采用，避免张冠李戴。 */
+      /* 后缀回退只在角色对应的素材目录里找；没有目录段的回退不能跨到别的素材类型：
+         缺纹理时不能借同名形状，缺形状时不能借同名纹理。 */
+      const blocked = role === 'texture'
+        ? ['scatter/', 'brushfom/', 'brshape/', 'blotmap/', 'papertex/', 'bristle/']
+        : ['brushtex/', 'papertex/', 'bristle/'];
+      const inBlockedDir = function (n) {
+        for (const dir of blocked) {
+          if (n.indexOf(dir) === 0 || n.indexOf('/' + dir) >= 0) return true;
+        }
+        return false;
+      };
       for (const dir of dirs) {
         for (const ext of suffixes) {
           const tail = dir + path + ext;
-          const hits = entries.filter(e => !e.dir && (key(e.name) === tail || key(e.name).endsWith('/' + tail)));
+          const hits = entries.filter(function (e) {
+            if (e.dir) return false;
+            const n = key(e.name);
+            if (!(n === tail || n.endsWith('/' + tail))) return false;
+            return dir !== '' || !inBlockedDir(n);
+          });
           if (hits.length === 1) return hits[0];
         }
       }
@@ -397,7 +430,9 @@
             image = {w:gray.w,h:gray.h,rgba:rgba};
           }
         } else if (isPng(entry.data())) {
-          try { const im=png.decode(entry.data()); image={w:im.width,h:im.height,rgba:im.rgba}; } catch (e) { /* reported below */ }
+          /* 与形状 PNG 同一条覆盖度口径：透明 PNG 以 alpha 为覆盖度并规范成白底 RGB，
+             不透明 PNG 才用 RGB 亮度；避免纹理的黑色/彩色底让 textureGray 归零。 */
+          image = decodeImage(entry.data());
         }
       }
       if (!image) { warnings.push('缺少或无法解码纹理 ' + record.texnam); return; }
@@ -411,7 +446,7 @@
         brush.textureInverted = Number(record.texinvf) === 1;
       }
     }
-    function finish(brush, imageEntry, iniEntry, meta, prefix) {
+    function finish(brush, imageEntry, iniEntry, meta, prefix, preferIni) {
       if (meta) {
         const record = meta._sai2tool;
         const fields = {name:['name'],sizePx:['brsize','brsizesc'],opacity:['depth'],minSizeRatio:['szmin'],minOpacityRatio:['dpmin'],
@@ -419,8 +454,25 @@
           hardness:['edgehdns','prsfeel'],smudgeOn:['blend'],smudgeAmount:['blend'],
           wetEdgesOn:['water'],wetEdgesAmount:['water'],colorStretch:['stretch'],smoothingStrength:['smooth'],
           textureScale:['texscl'],textureInverted:['texinvf'],textureDepth:['txval']};
-        for (const field of Object.keys(fields)) if (fields[field].some(k=>record[k]!==undefined && String(record[k]).trim()!=='')) brush[field]=meta[field];
-        if (!iniEntry && record.bfval !== undefined && String(record.bfval).trim() !== '') brush.flowPct = meta.flowPct;
+        /* 新版 SAI2 设置包的 SAI2参数记录.txt 只是本项目兼容文本（SAI2 不读），
+           成对 scatter INI 才是 SAI2 实际加载的参数：记录只补 INI 不承载的字段。
+           旧式 toolnrm 是旧工具预设本身，保留原有优先关系。AbsoluteSize=1 时
+           ShapeSize 是图案绝对尺寸而非工具尺寸，仍由记录的 brsize 表达。 */
+        const iniRaw = preferIni && iniEntry && brush._sai2ini ? brush._sai2ini : null;
+        const iniOwns = function (field) {
+          if (!iniRaw) return false;
+          if (field === 'sizePx') return Number(iniRaw.AbsoluteSize) !== 1 &&
+            iniRaw.ShapeSize !== undefined && String(iniRaw.ShapeSize).trim() !== '';
+          if (field === 'opacity') return (iniRaw.Opacity !== undefined && String(iniRaw.Opacity).trim() !== '') ||
+            (iniRaw.Density !== undefined && String(iniRaw.Density).trim() !== '');
+          if (field === 'hardness') return iniRaw.EdgeHardness !== undefined && String(iniRaw.EdgeHardness).trim() !== '';
+          return false;
+        };
+        for (const field of Object.keys(fields)) {
+          if (iniOwns(field)) continue;
+          if (fields[field].some(k=>record[k]!==undefined && String(record[k]).trim()!=='')) brush[field]=meta[field];
+        }
+        if (brush.flowPct === undefined && record.bfval !== undefined && String(record.bfval).trim() !== '') brush.flowPct = meta.flowPct;
         brush._sai2tool = record;
         /* 工具记录的回声基线跟着 meta 一起接管：写侧只有看到「解析时的快照」才知道
            哪些 toolnrm 键是源里原样、哪些是本工具改过的。 */
@@ -453,6 +505,7 @@
     }
     // A tool's explicit shape reference belongs to its own package directory.
     for (const toolEntry of entries.filter(e=>!e.dir && isToolRecord(e.name))) {
+      const preferIni = /(^|[\\/])SAI2参数记录\.txt$/i.test(toolEntry.name);
       const tools = parseToolnrm(toolEntry.data()).brushes, prefix = folder(toolEntry.name), used = new Set();
       for (const meta of tools) {
         const base = String(meta.name||'brush').replace(/[\\/:*?"<>|]/g,'_').slice(0,60)||'brush';
@@ -462,7 +515,7 @@
         const iniEntry = imageEntry && files.get(key(imageEntry.name).replace(/\.(bmp|png)$/i,'.ini'));
         const validIni = iniEntry && isBrushIni(iniEntry.data()) ? iniEntry : null;
         const brush = validIni ? parseBrushIni(validIni.data(),validIni.name).brushes[0] : Object.assign({},meta);
-        finish(brush,imageEntry,validIni,meta,prefix);
+        finish(brush,imageEntry,validIni,meta,prefix,preferIni);
       }
     }
     for (const entry of entries) {

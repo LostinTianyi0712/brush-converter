@@ -217,15 +217,18 @@
    */
   function isSai2Preset(bytes) {
     if (!bytes || bytes.length < 12 || bytes.length > 2 * 1024 * 1024) return false;
-    const head = bytes.subarray(0, Math.min(bytes.length, 8192));
-    for (let i = 0; i < head.length; i++) {
-      const b = head[i];
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
       if (b === 0) return false;
       if (b < 9 || (b > 13 && b < 32)) return false;
     }
     let text;
-    if (typeof Buffer !== 'undefined') text = Buffer.from(head).toString('latin1');
-    else text = Array.prototype.map.call(head, function (c) { return String.fromCharCode(c); }).join('');
+    if (typeof Buffer !== 'undefined') text = Buffer.from(bytes).toString('latin1');
+    else {
+      text = '';
+      for (let i = 0; i < bytes.length; i += 8192)
+        text += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    }
     if (text.indexOf('--EOF--') < 0) return false;
     return /(^|\n)[A-Za-z_][A-Za-z0-9_]*=[IUSFD]:/.test(text) || /(^|\n)\d+=\d+(\n|$)/.test(text);
   }

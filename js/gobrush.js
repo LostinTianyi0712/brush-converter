@@ -261,7 +261,8 @@
         p += 6 + l;
       }
       if (Object.keys(vals).length) {
-        out.size = vals[5] || vals[6] || 0;
+        // 0 是 tag5 的合法当前值（尺寸滑块位于最小值），只有缺记录时才回退 tag6。
+        out.size = vals[5] !== undefined ? vals[5] : (vals[6] !== undefined ? vals[6] : 0);
         out.opacity = vals[8];
         out.flow = vals[9];
       }
@@ -302,8 +303,28 @@
       out.jitterOpacityPct = Number(props.dynamicsJitterAlpha);
       out.opacityJitterPct = Math.max(0, Math.min(100, Number(props.dynamicsJitterAlpha)));
     }
-    if (props.dynamicsSpeedSize !== undefined) out.speedSizePct = Number(props.dynamicsSpeedSize);
-    if (props.dynamicsSpeedAlpha !== undefined) out.speedOpacityPct = Number(props.dynamicsSpeedAlpha);
+    if (props.pencilTiltSize !== undefined) {
+      const v = Number(props.pencilTiltSize);
+      if (Number.isFinite(v)) out.tiltSizeDyn = Math.max(0, Math.min(1, v / 100));
+    }
+    if (props.pencilTiltAlpha !== undefined) {
+      const v = Number(props.pencilTiltAlpha);
+      if (Number.isFinite(v)) out.tiltOpacityDyn = Math.max(0, Math.min(1, v / 100));
+    }
+    if (props.dynamicsSpeedSize !== undefined) {
+      const v = Number(props.dynamicsSpeedSize);
+      out.speedSizePct = v;
+      // The shared model (Procreate / ABR / UI) uses a 0..1 nonnegative
+      // speed-size influence; GoPaint stores a signed -100..100 percent.
+      // Bridge the nonnegative side and leave inverse negative values out
+      // rather than turning them into a positive or disabled control.
+      if (Number.isFinite(v) && v >= 0) out.speedSizeDyn = Math.max(0, Math.min(1, v / 100));
+    }
+    if (props.dynamicsSpeedAlpha !== undefined) {
+      const v = Number(props.dynamicsSpeedAlpha);
+      out.speedOpacityPct = v;
+      if (Number.isFinite(v) && v >= 0) out.speedOpacityDyn = Math.max(0, Math.min(1, v / 100));
+    }
     if (props.shapeRoundnessJitter !== undefined) out.roundnessJitterPct = Math.max(0, Math.min(100, Number(props.shapeRoundnessJitter)));
     if (props.grainBrightness !== undefined) out.textureBrightness = Number(props.grainBrightness);
     if (props.grainContrast !== undefined) out.textureContrast = Number(props.grainContrast);
@@ -315,6 +336,18 @@
       const wv = Math.max(0, Math.min(100, Number(props.renderingWetEdges)));
       out.wetEdgesOn = wv > 0;
       out.wetEdgesAmount = wv / 100;
+    }
+    // 烧边（renderingBurntEdges，0..100%）是独立渲染属性；0=关，缺省不设。
+    if (props.renderingBurntEdges !== undefined) {
+      const bv = Number(props.renderingBurntEdges);
+      if (Number.isFinite(bv)) out.burntEdgesAmount = Math.max(0, Math.min(100, bv)) / 100;
+    }
+    if (props.renderingAlphaThreshold !== undefined) {
+      out.alphaThreshold = Number(props.renderingAlphaThreshold) > 0;
+    }
+    if (props.renderingThresholdAmount !== undefined) {
+      const tv = Number(props.renderingThresholdAmount);
+      if (Number.isFinite(tv)) out.alphaThresholdAmount = Math.max(0, Math.min(1, tv / 100));
     }
     if (props.taperPressureHead !== undefined || props.taperPressureTail !== undefined ||
         props.taperPressureSize !== undefined || props.taperPressureAlpha !== undefined) {
@@ -351,6 +384,23 @@
         out.colorJitterFgBg = hasStamp ? st2 : sk2;
       } else {
         out.colorDynamicsOn = false;
+      }
+      // Pressure colour is independent of random colour (Procreate's own
+      // dynamicsPressure{Hue,Saturation,Brightness,SecondaryColor} fields).
+      // GoPaint stores these as signed percents for H/S/B and 0..100 for the
+      // secondary colour. Only the nonnegative side is calibrated; negative
+      // values stay in the raw snapshot and are not guessed into a target.
+      const pColor = [
+        [colorDyn.colorDynamicsPressureHue, 'colorPressureHue', 1],
+        [colorDyn.colorDynamicsPressureSaturation, 'colorPressureSaturation', 1],
+        [colorDyn.colorDynamicsPressureBrightness, 'colorPressureBrightness', 1],
+        [colorDyn.colorDynamicsPressureSecondaryColor, 'colorPressureSecondary', 0]
+      ];
+      for (const [rawV, key, signed] of pColor) {
+        const n = Number(rawV);
+        if (!Number.isFinite(n)) continue;
+        if (signed && n < 0) continue;
+        if (n > 0) out[key] = Math.max(0, Math.min(1, n / 100));
       }
     }
     out.gopaintPropCount = Object.keys(props).length;
@@ -489,7 +539,11 @@
     const follows = !stylus && raw.shapeRotation === 100;
     if (stylus || (raw.shapeRotation && raw.shapeRotation !== 100))
       warnings.push(label + '：方位、侧旋或部分/反向旋转只在原格式保留，跨格式不当作完整路径跟随。');
-    return { angle, roundness, dynamicsControlAngle: follows ? 6 : undefined, bruRotationMode: follows ? 1 : 0 };
+    return {
+      angle, roundness, dynamicsControlAngle: follows ? 6 : undefined, bruRotationMode: follows ? 1 : 0,
+      // GoPaint 标签与统一轴相反：shapeFlipY=水平翻转=flipX；shapeFlipX=垂直翻转=flipY。
+      flipX: !!Number(raw.shapeFlipY), flipY: !!Number(raw.shapeFlipX)
+    };
   }
 
   // 平铺周期以画布像素计；主、副笔的比例要分别除以各自的纹理图宽度。
@@ -602,9 +656,16 @@
       roundnessJitterPct: params.roundnessJitterPct,
       speedSizePct: params.speedSizePct,
       speedOpacityPct: params.speedOpacityPct,
+      speedSizeDyn: params.speedSizeDyn,
+      speedOpacityDyn: params.speedOpacityDyn,
+      tiltSizeDyn: params.tiltSizeDyn,
+      tiltOpacityDyn: params.tiltOpacityDyn,
       smoothingStrength: params.smoothingStrength,
       wetEdgesOn: params.wetEdgesOn,
       wetEdgesAmount: params.wetEdgesAmount,
+      burntEdgesAmount: params.burntEdgesAmount,
+      alphaThreshold: params.alphaThreshold,
+      alphaThresholdAmount: params.alphaThresholdAmount,
       taperOn: params.taperOn,
       taperSize: params.taperSize,
       taperOpacity: params.taperOpacity,
@@ -616,6 +677,10 @@
       colorJitterSat: params.colorJitterSat,
       colorJitterVal: params.colorJitterVal,
       colorJitterFgBg: params.colorJitterFgBg,
+      colorPressureHue: params.colorPressureHue,
+      colorPressureSaturation: params.colorPressureSaturation,
+      colorPressureBrightness: params.colorPressureBrightness,
+      colorPressureSecondary: params.colorPressureSecondary,
       gopaintColorDynamics: params.gopaintColorDynamics,
       gopaintPropCount: params.gopaintPropCount,
       jitterPct: params.jitter === undefined ? 0 : params.jitter,
@@ -665,6 +730,10 @@
         roundnessJitterPct: params.roundnessJitterPct,
         speedSizePct: params.speedSizePct,
         speedOpacityPct: params.speedOpacityPct,
+        speedSizeDyn: params.speedSizeDyn,
+        speedOpacityDyn: params.speedOpacityDyn,
+        tiltSizeDyn: params.tiltSizeDyn,
+        tiltOpacityDyn: params.tiltOpacityDyn,
         smoothingStrength: params.smoothingStrength,
         wetEdgesOn: params.wetEdgesOn,
         wetEdgesAmount: params.wetEdgesAmount,
@@ -679,6 +748,12 @@
         colorJitterSat: params.colorJitterSat,
         colorJitterVal: params.colorJitterVal,
         colorJitterFgBg: params.colorJitterFgBg,
+        colorPressureHue: params.colorPressureHue,
+        colorPressureSaturation: params.colorPressureSaturation,
+        colorPressureBrightness: params.colorPressureBrightness,
+        colorPressureSecondary: params.colorPressureSecondary,
+        flipX: !!Number(props.values.shapeFlipY),
+        flipY: !!Number(props.values.shapeFlipX),
         dualOn: params.dualOn,
         dualBlendMode: params.dualBlendMode,
         dualOutline: params.dualOutline,
@@ -751,7 +826,7 @@
     ['pressure', 'pressureSize', 'pressureOpacity', 'dynamicsControlFlow', 'angle', 'roundness', 'dynamicsControlAngle', 'bruRotationMode',
       'taperOn', 'taperSize', 'taperOpacity', 'taperStartLength', 'taperEndLength',
       'smudgeOn', 'smudgeAmount', 'smudgeSize', 'smudgeOpacity',
-      'wetEdgesOn', 'wetEdgesAmount', 'burntEdgesAmount', 'smoothingStrength', 'textureScale'
+      'wetEdgesOn', 'wetEdgesAmount', 'burntEdgesAmount', 'alphaThreshold', 'alphaThresholdAmount', 'smoothingStrength', 'textureScale'
     ].forEach(function (k) { brush.gopaintPropBase[k] = brush[k]; });
     // 第303轮：记录原始笔尖/纹理指纹，供写侧判断参数改动时是否可原位改写 .info（保住 0xd0 原生资源与 UUID）
     brush._rawTipState = util.brushFingerprint({ tip: brush.tip });
@@ -815,7 +890,7 @@
       one.brush._rawBrushState = util.brushFingerprint(one.brush);
       return { brushes: [one.brush], warnings: one.warnings, snapshot: one.snapshot, groupName: '' };
     }
-    const brushes = [], warnings = [];
+    const brushes = [], warnings = new Set();
     let snapshot = null;
     for (const ib of inner) {
       try {
@@ -826,19 +901,21 @@
           if (!b.group && groupName) b.group = groupName;
           brushes.push(b);
         });
-        if (brushes.length === one.brushes.length) warnings.push.apply(warnings, one.warnings);
+        // A later member may be the only one with a signed or layered
+        // control. Preserve that notice without repeating group-wide ones.
+        for (const warning of one.warnings) warnings.add(warning);
       } catch (err) {
-        warnings.push(ib.name + ' 解析失败：' + err.message);
+        warnings.add(ib.name + ' 解析失败：' + err.message);
       }
     }
     if (!brushes.length) throw new Error('.gobrushes 中没有可解析的笔刷');
-    if (groupName) warnings.push('笔刷集名称：' + groupName);
+    if (groupName) warnings.add('笔刷集名称：' + groupName);
     const rawGroup = {bytes:bytes,count:brushes.length,name:groupName};
     brushes.forEach(function (b, index) {
       b._rawGoGroup = rawGroup; b._rawGoIndex = index;
       b._rawBrushState = util.brushFingerprint(b);
     });
-    return { brushes: brushes, warnings: warnings, snapshot: snapshot, groupName: groupName };
+    return { brushes: brushes, warnings: [...warnings], snapshot: snapshot, groupName: groupName };
   }
 
   // 只认证实际观察到的双笔容器：外层素材属于主笔，副笔的素材在自己的 D0 记录，

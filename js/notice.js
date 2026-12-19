@@ -6,7 +6,8 @@
   function html() {
     return '<h2>公告</h2>' +
       '<div class="modal-body">本工具<b>免费发布</b>，获取地址：<br>' +
-      '<a href="https://xhslink.cn/o/3oISiVWckx3" target="_blank" rel="noopener">https://xhslink.cn/o/3oISiVWckx3</a><br>' +
+      '<a href="https://xhslink.cn/o/3oISiVWckx3" target="_blank" rel="noopener">小红书发布页</a>　' +
+      '<a href="https://pan.quark.cn/s/378cf688a86b" target="_blank" rel="noopener">夸克网盘下载</a><br>' +
       'QQ：<b>941034827</b><br>' +
       '如付费获取，请联系商家退款。</div>' +
       '<div class="modal-body">' +

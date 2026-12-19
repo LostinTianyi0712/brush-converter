@@ -56,6 +56,58 @@
 
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
+  /* smudge 的压感曲线点：校验形状（2..64 点、有限值、x 单调）并复制，避免共享源数组。 */
+  function validSmudgePoints(pts) {
+    if (!Array.isArray(pts) || pts.length < 2 || pts.length > 64) return null;
+    const out = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (!Array.isArray(p) || p.length < 2 || !isFinite(p[0]) || !isFinite(p[1])) return null;
+      if (i > 0 && p[0] < out[i - 1][0]) return null;
+      out.push([Number(p[0]), Number(p[1])]);
+    }
+    if (!(out[0][0] < out[out.length - 1][0])) return null;
+    return out;
+  }
+
+  /* 有效响应点：在压力 0/1 与每个原始节点处求 base + 曲线，再夹到 libmypaint 的 0..1。
+     仅用于读侧事实展示和后续标定，不拿来猜目标软件曲线。 */
+  function effectiveSmudgePoints(base, points) {
+    const pts = validSmudgePoints(points);
+    if (!pts) return [];
+    const xs = new Map();
+    xs.set(0, 0);
+    xs.set(1, 1);
+    for (const p of pts) {
+      const x = clamp(p[0], 0, 1);
+      xs.set(x, 0);
+    }
+    const tmp = { smudge: { base_value: base, inputs: { pressure: pts } } };
+    const exact = new Map();
+    for (const p of pts) {
+      const x = clamp(p[0], 0, 1);
+      if (p[0] >= 0 && p[0] <= 1 && !exact.has(x)) exact.set(x, p[1]);
+    }
+    return Array.from(xs.keys()).sort(function (a, b) { return a - b; }).map(function (x) {
+      /* 节点处直接取原始 y，避免折线插值在端点产生 2.7e-17 的浮点噪声。 */
+      const y = exact.has(x) ? exact.get(x) : atPressure(tmp, 'smudge', x, base);
+      return [x, clamp(base + y, 0, 1)];
+    });
+  }
+
+  function samePointList(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!Array.isArray(a[i]) || !Array.isArray(b[i]) || a[i][0] !== b[i][0] || a[i][1] !== b[i][1]) return false;
+    }
+    return true;
+  }
+
+  /* 最小直径的 MyPaint 表示：0 不能直接写成 log(0)（JSON 会变 null）；
+     用 1e-7 作为可编码的“零半径”端点，读取时 ≤1e-6 归回 0。 */
+  const MIN_SIZE_RATIO_REPR = 1e-7;
+  const MIN_SIZE_RATIO_ZERO_READ = 1e-6;
+
   function parseMyb(bytes, fileName) {
     const warnings = [];
     let doc;
@@ -84,10 +136,10 @@
     // Pressure modifiers are additive and may activate smudge at base_value=0.
     // Track the presence separately for reports; do not guess a static replacement.
     const smudgePoints = pressurePoints(settings, 'smudge');
-    const smudgePressure = smudgePoints.length >= 2 && smudgePoints.length <= 64 &&
-      smudgePoints.length === settings.smudge.inputs.pressure.length &&
-      smudgePoints[0][0] < smudgePoints[smudgePoints.length - 1][0] &&
-      smudgePoints.every((p, i) => i === 0 || p[0] >= smudgePoints[i - 1][0]) && curveVaries(smudgePoints);
+    const smudgeRawPoints = validSmudgePoints(smudgePoints.length === (settings.smudge && settings.smudge.inputs && Array.isArray(settings.smudge.inputs.pressure) ? settings.smudge.inputs.pressure.length : -1) ? smudgePoints : null) || [];
+    const smudgePressure = smudgeRawPoints.length >= 2 && curveVaries(smudgeRawPoints);
+    const smudgePressureBase = clamp(smudge, 0, 1);
+    const smudgeEffective = smudgeRawPoints.length ? effectiveSmudgePoints(smudgePressureBase, smudgeRawPoints) : [];
     const eraser = num(settings, 'eraser', 0);
     const ratio = num(settings, 'elliptical_dab_ratio', 1);
     const angle = num(settings, 'elliptical_dab_angle', 90);
@@ -100,7 +152,11 @@
     if (sizeCurve) {
       const loR = Math.exp(sizeCurve.lo), hiR = Math.exp(sizeCurve.hi);
       if (hiR > loR) {
-        minSizeRatio = clamp(loR / hiR, 0.02, 1);
+        const sizeRatio = loR / hiR;
+        /* 0 半径在 log 轴上无法写成 -Infinity：≤1e-6 的端点统一读回 0；
+           其余值按原比例保留（旧版 0.02 下限会把 0 / 1% 的最小直径读成 2%）。 */
+        minSizeRatio = !isFinite(sizeRatio) || sizeRatio <= MIN_SIZE_RATIO_ZERO_READ
+          ? 0 : clamp(sizeRatio, 0, 1);
         pressure = true;
       }
       sizePx=clamp(Math.exp(radiusLog+sizeCurve.hi)*2,1,4000);
@@ -152,6 +208,11 @@
         smoothingStrength: smoothingStrength,
         smudgeOn: smudge > 0,
         smudgeAmount: clamp(smudge, 0, 1),
+        smudgePressureBase: smudgePressureBase,
+        smudgePressurePointsRaw: smudgeRawPoints,
+        smudgeEffectivePoints: smudgeEffective,
+        smudgeLength: num(settings, 'smudge_length', 0.5),
+        smudgeRadiusLog: num(settings, 'smudge_radius_log', 0),
         ...(smudgePressure ? { _mypaintPressureSmudge: true } : {}),
         eraser: eraser > 0,
         eraserAmount: eraser > 0 ? clamp(eraser, 0, 1) : undefined,
@@ -251,6 +312,143 @@
     settings[key] = { base_value: value, inputs: {} };
   }
 
+  function encodeMinSizeRatio(v) {
+    const r = Number(v);
+    if (!isFinite(r) || r <= 0) return MIN_SIZE_RATIO_REPR;
+    return clamp(r, 0, 1);
+  }
+
+  /* 与 parseMyb 的不透明度采样完全同口径：供 patchMyb 改 opacity / minOpacityRatio
+     时求当前响应、缩 full response、重映射最小端，避免只动 base 或整条乘系数算错。 */
+  function opacitySamples(settings) {
+    const opPts = pressurePoints(settings, 'opaque');
+    const mulPts = pressurePoints(settings, 'opaque_multiply');
+    const gate = mulPts.length >= 3 && mulPts[0][0] === 0 && mulPts[0][1] === 0 &&
+      mulPts[1][0] > 0 && mulPts[1][0] <= 0.0001;
+    const minPressure = gate ? mulPts[1][0] : 0;
+    const pressures = [minPressure, 1].concat(opPts.concat(mulPts).map(function (p) { return p[0]; }))
+      .filter(function (p) { return p >= minPressure && p <= 1; });
+    const raw = pressures.map(function (p) {
+      return Math.max(0, atPressure(settings, 'opaque', p, 1)) * atPressure(settings, 'opaque_multiply', p, 1);
+    });
+    const observed = raw.map(function (v) { return clamp(v, 0, 1); });
+    const mults = pressures.map(function (p) { return atPressure(settings, 'opaque_multiply', p, 1); });
+    return {
+      pressures: pressures, observed: observed,
+      opacity: Math.max.apply(null, observed), minOpacity: Math.min.apply(null, observed),
+      maxRaw: Math.max.apply(null, raw), maxMultiply: Math.max.apply(null, mults)
+    };
+  }
+
+  /* 缩放某条加性响应的 base 与各 pressure 点（opaque 只缩放它自己，不碰乘积另一侧）。 */
+  function scaleResponse(settings, key, factor) {
+    if (!isFinite(factor) || factor < 0) return;
+    const cur = settings[key];
+    if (cur && typeof cur === 'object' && !Array.isArray(cur)) {
+      if (typeof cur.base_value === 'number') cur.base_value *= factor;
+      const pts = cur.inputs && cur.inputs.pressure;
+      if (Array.isArray(pts)) {
+        for (const p of pts) {
+          if (Array.isArray(p) && p.length >= 2 && typeof p[1] === 'number' && isFinite(p[1])) p[1] *= factor;
+        }
+      }
+    } else {
+      const base = typeof cur === 'number' && isFinite(cur) ? cur : 1;
+      settings[key] = { base_value: base * factor, inputs: {} };
+    }
+  }
+
+  function ensureCurveItem(settings, key) {
+    let cur = settings[key];
+    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) {
+      cur = { base_value: typeof cur === 'number' && isFinite(cur) ? cur : 1, inputs: {} };
+      settings[key] = cur;
+    }
+    if (!cur.inputs || typeof cur.inputs !== 'object') cur.inputs = {};
+    return cur;
+  }
+
+  /* 把某条压力响应的最小/最大映射到 newLo/newHi，保持最大端与最小端对应压力点不动。
+     优先保住原 base（曲线点值非负、且能保住落笔门控）；否则以 newLo 为新 base。
+     原响应恒定时按 pMin→pMax 线性构造曲线（包括在 opaque_multiply 上新建曲线）。 */
+  function remapResponseRange(settings, key, pMin, pMax, newLo, newHi) {
+    const item = ensureCurveItem(settings, key);
+    const baseOld = num(settings, key, 1);
+    const oldPts = pressurePoints(settings, key).map(function (p) { return [p[0], p[1]]; });
+    const oldAtMin = atPressure(settings, key, pMin, 1);
+    const oldAtMax = atPressure(settings, key, pMax, 1);
+    const span = oldAtMax - oldAtMin;
+    const ptsMap = new Map();
+    if (!(Math.abs(span) > 1e-12)) {
+      /* 响应恒定：保留 pMin 之前的门控点，在 pMin..pMax 上线性铺开新范围。 */
+      const newBase = newLo;
+      for (const p of oldPts) {
+        if (p[0] < pMin - 1e-12) {
+          ptsMap.set(p[0], p[1]);
+        } else if (p[0] <= pMax + 1e-12) {
+          ptsMap.set(p[0], (newHi - newLo) * clamp((p[0] - pMin) / (pMax - pMin), 0, 1));
+        } else {
+          ptsMap.set(p[0], newHi - newLo);
+        }
+      }
+      ptsMap.set(pMin, 0);
+      ptsMap.set(pMax, newHi - newLo);
+      item.base_value = newBase;
+    } else {
+      const keepBase = newLo >= baseOld - 1e-12 && newHi >= baseOld - 1e-12;
+      const newBase = keepBase ? baseOld : newLo;
+      const mapOld = function (v) { return newLo + (v - oldAtMin) * ((newHi - newLo) / span); };
+      for (const p of oldPts) {
+        if (p[0] < pMin - 1e-12) {
+          ptsMap.set(p[0], p[1]);
+        } else if (p[0] <= pMax + 1e-12) {
+          /* 点上的实际响应 = baseOld + 曲线值（曲线加成在 base 上）。 */
+          ptsMap.set(p[0], mapOld(baseOld + p[1]) - newBase);
+        } else {
+          ptsMap.set(p[0], mapOld(baseOld + p[1]) - newBase);
+        }
+      }
+      ptsMap.set(pMin, newLo - newBase);
+      ptsMap.set(pMax, newHi - newBase);
+      item.base_value = newBase;
+    }
+    item.inputs.pressure = Array.from(ptsMap.entries())
+      .sort(function (a, b) { return a[0] - b[0]; })
+      .map(function (e) { return [e[0], e[1]]; });
+  }
+
+  function remapMinOpacityRatio(settings, desiredRatio) {
+    const st = opacitySamples(settings);
+    if (!(st.opacity > 1e-9)) return;
+    const ps = st.pressures, obs = st.observed;
+    let iMin = 0, iMax = 0;
+    for (let i = 1; i < ps.length; i++) {
+      if (obs[i] < obs[iMin] - 1e-12 || (Math.abs(obs[i] - obs[iMin]) <= 1e-12 && ps[i] < ps[iMin])) iMin = i;
+      if (obs[i] > obs[iMax] + 1e-12 || (Math.abs(obs[i] - obs[iMax]) <= 1e-12 && ps[i] > ps[iMax])) iMax = i;
+    }
+    let pMin = ps[iMin], pMax = ps[iMax];
+    if (!(pMax > pMin)) { pMin = 0; pMax = 1; }
+    const effOpaque = function (p) { return Math.max(0, atPressure(settings, 'opaque', p, 1)); };
+    const effMultiply = function (p) { return atPressure(settings, 'opaque_multiply', p, 1); };
+    const rangeOf = function (fn) {
+      let lo = Infinity, hi = -Infinity;
+      for (const p of ps) { const v = fn(p); if (v < lo) lo = v; if (v > hi) hi = v; }
+      return hi - lo;
+    };
+    const oRange = rangeOf(effOpaque), mRange = rangeOf(effMultiply);
+    /* 优先改当前真正承担压力变化的一侧；两侧都恒定时改 opaque_multiply。 */
+    const key = (mRange >= oRange && mRange > 1e-12) || oRange <= 1e-12 ? 'opaque_multiply' : 'opaque';
+    const otherIsOpaque = key === 'opaque_multiply';
+    const otherAtMin = otherIsOpaque ? effOpaque(pMin) : effMultiply(pMin);
+    const otherAtMax = otherIsOpaque ? effOpaque(pMax) : effMultiply(pMax);
+    if (!(otherAtMin > 1e-9) || !(otherAtMax > 1e-9)) return;
+    const targetMin = st.opacity * clamp(desiredRatio, 0, 1);
+    const newLo = targetMin / otherAtMin;
+    const newHi = st.opacity / otherAtMax;
+    if (!isFinite(newLo) || !isFinite(newHi) || newHi < newLo - 1e-9) return;
+    remapResponseRange(settings, key, pMin, pMax, newLo, newHi);
+  }
+
   /* 源文档缩进/结尾换行照抄，未改动时能逐字节还原 */
   function docLayout(text) {
     const m = /\n([ \t]+)/.exec(text);
@@ -319,7 +517,7 @@
     if (pts && sizePress === false) {
       if (sizeCurveVaries) dropCurve(settings, 'radius_logarithmic');
     } else if (sizeCurveVaries && changed('minSizeRatio')) {
-      const minR = clamp(brush.minSizeRatio === undefined ? src.minSizeRatio : brush.minSizeRatio, 0.02, 1);
+      const minR = encodeMinSizeRatio(brush.minSizeRatio === undefined ? src.minSizeRatio : brush.minSizeRatio);
       const loNew = Math.log(radius * minR) - baseNew;
       const k = (hi - loNew) / (hi - lo);
       if (Math.abs(k - 1) > 1e-9 || Math.abs(loNew - lo) > 1e-9) {
@@ -328,8 +526,9 @@
         }
       }
     } else if (!pts && sizePress === true) {
-      const minR = clamp(brush.minSizeRatio === undefined ? src.minSizeRatio : brush.minSizeRatio, 0.02, 1);
-      if (minR < 0.995) addCurve(settings, 'radius_logarithmic', [[0, Math.log(minR)], [1, 0]]);
+      const rawMinR = clamp(brush.minSizeRatio === undefined ? src.minSizeRatio : brush.minSizeRatio, 0, 1);
+      const minR = encodeMinSizeRatio(rawMinR);
+      if (rawMinR < 0.995) addCurve(settings, 'radius_logarithmic', [[0, Math.log(minR)], [1, 0]]);
     }
 
     /* 间距：dabs 总和换算，保留 dabs_per_basic_radius 原值 */
@@ -355,20 +554,30 @@
       if (curveVaries(opPts)) dropCurve(settings, 'opaque');
       if (!near(num(settings, 'opaque', 1), opacity, 1e-9)) setBase(settings, 'opaque', opacity);
     } else {
-      /* 按比例缩 base，曲线形状不动 */
-      if (!near(opacity, src.opacity, 1e-4)) {
-        const baseOp = num(settings, 'opaque', 1);
-        const scaled = baseOp * (opacity / Math.max(1e-6, src.opacity));
-        setBase(settings, 'opaque', clamp(scaled, 0, 1));
-      }
-      if (!near(minOp, src.minOpacityRatio, 2e-2) && src.minOpacityRatio > 1e-6) {
-        const mult = settings.opaque_multiply;
-        const mp = mult && mult.inputs && Array.isArray(mult.inputs.pressure) ? mult.inputs.pressure : null;
-        const k = minOp / src.minOpacityRatio;
-        if (mp && mp.length) {
-          for (const p of mp) if (p && p.length >= 2 && isFinite(p[1])) p[1] = p[1] * k;
-        } else if (mult && typeof mult === 'object') {
-          addCurve(settings, 'opaque_multiply', [[0, 0], [0.0001, minOp], [0.5, 1], [1, 1]]);
+      /* 先按源响应曲线的实际最大端缩放整条 opaque 响应，把最大不透明度落到目标；
+         再在最小端重映射承担变化的曲线，使最小/最大比等于目标。只动 base 或在
+         min 编辑时整条乘系数都会把最大不透明度一起改掉。 */
+      const opacityChanged = !near(opacity, src.opacity, 1e-6);
+      const minOpChanged = !near(minOp, src.minOpacityRatio, 1e-6);
+      if (opacityChanged || minOpChanged) {
+        let st = opacitySamples(settings);
+        if (opacityChanged) {
+          if (st.maxRaw > 1e-12) {
+            scaleResponse(settings, 'opaque', opacity / st.maxRaw);
+          } else if (opacity > 1e-9) {
+            /* 源完全不透明为 0：先抬 opaque，并把恒为 0 的 multiply 抬到 1。 */
+            let multMax = st.maxMultiply;
+            if (!(multMax > 1e-12)) {
+              setBase(settings, 'opaque_multiply', 1);
+              multMax = 1;
+            }
+            setBase(settings, 'opaque', opacity / Math.max(1e-12, multMax));
+          }
+          st = opacitySamples(settings);
+        }
+        if (minOpChanged && st.opacity > 1e-9) {
+          const currentRatio = st.minOpacity / st.opacity;
+          if (!near(currentRatio, minOp, 1e-6)) remapMinOpacityRatio(settings, minOp);
         }
       }
     }
@@ -394,18 +603,65 @@
     if (changed('smoothingStrength')) {
       setBase(settings, 'slow_tracking', clamp(brush.smoothingStrength * 2, 0, 10));
     }
-    if (changed('smudgeOn') || changed('smudgeAmount')) {
-      setBase(settings, 'smudge', brush.smudgeOn ? clamp(brush.smudgeAmount === undefined ? 0.4 : brush.smudgeAmount, 0, 1) : 0);
+    /* smudge 关闭不能只把 base 写成 0：源里的 inputs.pressure 会继续把值加回来，
+       实际涂抹仍在低压段生效。这里显式关闭时一并摘掉压力输入；read-side 的
+       smudgePressurePointsRaw / smudgeEffectivePoints 仍留在对象里供重新开启。 */
+    const smudgeOff = (changed('smudgeOn') && brush.smudgeOn === false) ||
+      (changed('smudgeAmount') && brush.smudgeOn === false && Number(brush.smudgeAmount) === 0);
+    if (smudgeOff) {
+      setBase(settings, 'smudge', 0);
+      dropCurve(settings, 'smudge');
+    } else {
+      if (changed('smudgeOn') || changed('smudgeAmount')) {
+        setBase(settings, 'smudge', brush.smudgeOn ? clamp(brush.smudgeAmount === undefined ? 0.4 : brush.smudgeAmount, 0, 1) : 0);
+      }
+      /* 源曲线默认原样保留；只有调用方显式替换了规范化点数组时才重写。 */
+      if (Array.isArray(brush.smudgePressurePointsRaw)) {
+        const pts = brush.smudgePressurePointsRaw.length ? validSmudgePoints(brush.smudgePressurePointsRaw) : [];
+        if (pts && !samePointList(pts, src.smudgePressurePointsRaw)) {
+          if (!pts.length) dropCurve(settings, 'smudge');
+          else {
+            let cur = settings.smudge;
+            if (!cur || typeof cur !== 'object' || Array.isArray(cur)) {
+              cur = { base_value: typeof cur === 'number' && isFinite(cur) ? cur : 0, inputs: {} };
+              settings.smudge = cur;
+            }
+            if (!cur.inputs || typeof cur.inputs !== 'object') cur.inputs = {};
+            cur.inputs.pressure = pts;
+          }
+        }
+      }
+    }
+    if (changed('smudgeLength')) {
+      const v = Number(brush.smudgeLength);
+      if (Number.isFinite(v)) setBase(settings, 'smudge_length', v);
+    }
+    if (changed('smudgeRadiusLog')) {
+      const v = Number(brush.smudgeRadiusLog);
+      if (Number.isFinite(v)) setBase(settings, 'smudge_radius_log', v);
     }
     if (changed('eraser') || changed('eraserAmount')) {
       setBase(settings, 'eraser', brush.eraser ? clamp(brush.eraserAmount === undefined ? 1 : brush.eraserAmount, 0, 1) : 0);
     }
     if (changed('roundness')) {
-      setBase(settings, 'elliptical_dab_ratio', 100 / Math.max(10, Math.min(100, brush.roundness)));
+      setBase(settings, 'elliptical_dab_ratio', 100 / Math.max(5, Math.min(100, brush.roundness)));
     }
     if (changed('angle')) {
       const delta = brush.angle - src.angle;
       if (Math.abs(delta - Math.round(delta / 360) * 360) > 1e-9) setBase(settings, 'elliptical_dab_angle', brush.angle);
+    }
+
+    // These native inputs add to the existing base value. "All pressure off"
+    // removes the variable pressure response, not the static setting or any
+    // independent speed, direction, or stroke-state input.
+    if (opts && opts.pressure === false) {
+      for (const key of ['hardness', 'smudge', 'offset_by_random']) {
+        const points = settings[key]?.inputs?.pressure;
+        if (validSmudgePoints(points) && points.every(p => p.length === 2 &&
+            Number.isFinite(p[0]) && Number.isFinite(p[1])) && curveVaries(points)) {
+          dropCurve(settings, key);
+        }
+      }
     }
 
     /* parent_brush_name 在真实 MyPaint 文件里是「派生自哪支内置笔刷」（如 Dieterle/Blender），
@@ -431,7 +687,60 @@
     return generateMyb(brush, opts);
   }
 
+  function weakNativePencilSizeRatio(brush, opts) {
+    const before = brush._rawNormalized;
+    if (brush.source !== 'procreate' || opts?.pressure !== undefined ||
+        (opts?.pressureMode !== undefined && opts.pressureMode !== 'auto') ||
+        !before || before.pressureSize !== false || brush.pressureSize !== false ||
+        before.minSizeRatio !== 1 || brush.minSizeRatio !== 1 ||
+        brush.procreatePressureCurves?.dynamicsPressureSizeCurve ||
+        brush.procreatePressureCurves?.dynamicsPressureOverall ||
+        brush._nativeArchiveBackup || brush._nativeArchiveRestore || brush._pcScalarRestore) return null;
+    // Check the parsed slider before decoding again. Native zeros and
+    // near-zero serializer noise aren't evidence of meaningful pressure.
+    const strength = brush._params?.dynamicsPressureSize;
+    if (!Number.isFinite(strength) || strength < 0.01 || strength > 0.05) return null;
+    const pc = isNode ? require('./procreate.js') : root.BC?.procreate;
+    const p = pc?.validatedNativeParams(brush._rawArchive);
+    if (!p || p.version !== 2 || p.plotSpacingVersion !== 1 ||
+        p.dynamicsPressureSize !== strength ||
+        Object.keys(p).some(key => /^brushConv/i.test(key)) ||
+        !['minSize','maxSize','paintSize','plotSpacing'].every(k => Number.isFinite(p[k]) && p[k] >= 0) ||
+        p.minSize >= p.maxSize || !(p.paintSize > 0 && p.paintSize <= 1)) return null;
+    const linear = curve => {
+      const raw = curve?.points?.['NS.objects'];
+      if (!Array.isArray(raw) || raw.length !== 2) return false;
+      const pts = raw.map(pc.parseCurvePoint);
+      return pts.some(x => x?.[0] === 0 && x[1] === 0) && pts.some(x => x?.[0] === 1 && x[1] === 1);
+    };
+    if (!linear(p.dynamicsPressureSizeCurve) ||
+        (p.dynamicsPressureOverall !== undefined && !linear(p.dynamicsPressureOverall))) return null;
+    const range = pc.nativeSizeRange(p);
+    const full = pc.nativeSizeDiameter(range, 1), light = pc.nativeSizeDiameter(range, 1 - strength);
+    // Preserve relative response even after the caller changes output size.
+    return light > 0 && full > light && light / full <= 0.995 ? light / full : null;
+  }
+
   function generateMyb(brush, opts) {
+    /* 仅有原始 .myb 时才可判定“用户显式关了 smudge”：从 on 改成 off，或 off 时把数值清到 0。
+       不能把解析出的 smudgeOn=false（官方 smudge 样本基值为 0）误当成关闭，否则曲线会被抹掉。 */
+    let srcSmudge = null;
+    if (brush && brush._rawMyb && brush._rawMyb.length) {
+      try { srcSmudge = parseMyb(brush._rawMyb).brushes[0]; } catch (e) { srcSmudge = null; }
+    }
+    const smudgeFieldChanged = function (key) {
+      if (!srcSmudge || brush[key] === undefined) return false;
+      if (typeof brush[key] === 'number' && typeof srcSmudge[key] === 'number') return !near(brush[key], srcSmudge[key], 1e-9);
+      return brush[key] !== srcSmudge[key];
+    };
+    const smudgeExplicitOff = !!srcSmudge && ((brush.smudgeOn === false && smudgeFieldChanged('smudgeOn')) ||
+      (brush.smudgeOn === false && Number(brush.smudgeAmount) === 0 && smudgeFieldChanged('smudgeAmount')));
+    const rawSmudgePts = validSmudgePoints(brush.smudgePressurePointsRaw) || [];
+    const smudgeBase = smudgeExplicitOff ? 0.0
+      : (brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.4 : brush.smudgeAmount)) : 0.0);
+    const smudgeSetting = setting(smudgeBase, rawSmudgePts.length && !smudgeExplicitOff ? { pressure: rawSmudgePts } : undefined);
+    const smudgeLen = (typeof brush.smudgeLength === 'number' && Number.isFinite(brush.smudgeLength)) ? brush.smudgeLength : 0.5;
+    const smudgeRad = (typeof brush.smudgeRadiusLog === 'number' && Number.isFinite(brush.smudgeRadiusLog)) ? brush.smudgeRadiusLog : 0.0;
     const sizePx = Math.max(1, Math.min(4000, brush.sizePx || 40));
     const radius = sizePx / 2;
     const spacingPct = Math.max(1, Math.min(200, brush.spacingPct === undefined ? 10 : brush.spacingPct));
@@ -456,11 +765,11 @@
       dabs_per_second: setting(0.0),
       direction_filter: setting(2.0),
       elliptical_dab_angle: setting(brush.angle === undefined ? 90 : brush.angle),
-      elliptical_dab_ratio: setting(100 / Math.max(10, Math.min(100, brush.roundness === undefined ? 100 : brush.roundness))),
+      elliptical_dab_ratio: setting(100 / Math.max(5, Math.min(100, brush.roundness === undefined ? 100 : brush.roundness))),
       eraser: setting(brush.eraser ? clamp(brush.eraserAmount === undefined ? 1 : brush.eraserAmount, 0, 1) : 0),
       hardness: setting(hardness),
       lock_alpha: setting(0.0),
-      offset_by_random: setting(brush.scatterOn ? Math.max(0, Math.min(1, (brush.scatterPct || 0) / 100)) : 0.0),
+      offset_by_random: setting(brush.scatterOn ? Math.max(0, Math.min(10, (brush.scatterPct || 0) / 100)) : 0.0),
       offset_by_speed: setting(0.0),
       offset_by_speed_slowness: setting(1.0),
       opaque: setting(opacity),
@@ -471,9 +780,9 @@
       restore_color: setting(0.0),
       slow_tracking: setting(Math.max(0, Math.min(10, (brush.smoothingStrength || 0) * 2))),
       slow_tracking_per_dab: setting(0.0),
-      smudge: setting(brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.4 : brush.smudgeAmount)) : 0.0),
-      smudge_length: setting(0.5),
-      smudge_radius_log: setting(0.0),
+      smudge: smudgeSetting,
+      smudge_length: setting(smudgeLen),
+      smudge_radius_log: setting(smudgeRad),
       speed1_gamma: setting(1.0),
       speed1_slowness: setting(0.0),
       speed2_gamma: setting(1.0),
@@ -489,9 +798,16 @@
        语义按「最小值 + (1 - 最小值) × 曲线」近似，Procreate 曲线本身是平滑样条，这里按折线取样。 */
     const sizeCurve = procreateCurve(brush, 'dynamicsPressureSizeCurve');
     const opacityCurve = procreateCurve(brush, 'dynamicsPressureOpacityCurve');
-    if (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) {
-      const minR = Math.max(0.02, Math.min(1, brush.minSizeRatio === undefined ? 0.3 : brush.minSizeRatio));
-      const lo = Math.log(Math.max(0.2, radius * minR));
+    const weakNativeRatio = weakNativePencilSizeRatio(brush, opts);
+    if (weakNativeRatio !== null) {
+      // MyPaint stores additive log-radius. Keep both native diameter
+      // endpoints and sample the small linear change between them.
+      settings.radius_logarithmic.inputs = {pressure:[0, 0.25, 0.5, 0.75, 1].map(x =>
+        [x, Math.log(weakNativeRatio + (1 - weakNativeRatio) * x)])};
+    } else if (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) {
+      const rawMinR = Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.3 : brush.minSizeRatio));
+      const minR = encodeMinSizeRatio(rawMinR);
+      const lo = Math.log(radius * minR);
       const hi = Math.log(radius);
       if (sizeCurve && hi > lo) {
         const floor = Math.exp(lo - hi);

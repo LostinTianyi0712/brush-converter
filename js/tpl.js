@@ -67,18 +67,29 @@
     if(selected.some(t=>!['PbTl','paintbrushTool','pencilTool','PcTl'].includes(t.obj.classId)))result.warnings.push('TPL 中擦除、修复、混合等工具跨软件仅转换笔尖和可映射画笔参数，工具行为并不等价；再导出 TPL 会保留原工具类型');
     return result;
   }
-  function fromAbr(bytes,brushes,patBytes){
+  function fromAbr(bytes,brushes,patBytes,adobeErasers){
     const blocks=[];let p=4;
     while(p+12<=bytes.length){const n=u.u32(bytes,p+8);if(u.ascii(bytes,p,4)!=='8BIM'||n>bytes.length-p-12)throw Error('TPL 输出的中间 ABR 结构不完整');blocks.push({key:u.ascii(bytes,p+4,4),data:bytes.subarray(p+12,p+12+n)});p+=12+n+(n&1);}
     const db=blocks.find(b=>b.key==='desc');if(!db)throw Error('TPL 输出缺少画笔参数');
     const ps=d.getItem(d.parseDescBlock(db.data).root,'Brsh');if(!ps||ps.type!=='list')throw Error('TPL 输出画笔列表异常');
+    let fallbackToolItems;
     const entries=ps.items.map((preset,i)=>{
       const original=brushes[i]&&brushes[i]._tplOptions;
       const opts=original?{raw:original,obj:d.readDescriptor(original)}:null;
       const rootItems=preset.items.filter(it=>it.key!=='Nm  '&&it.key!=='toolOptions');
       const options=d.getItem(preset,'toolOptions');
+      const source=brushes[i];
+      const nativeEraser=adobeErasers?.[i]===true&&
+        options?.classId==='ErTl'&&d.getItem(options,'MgcE')===false&&d.getItem(options,'ErsB')===1;
       const combined=new Map();
-      if(!opts){const raw=template.getBytes();for(const it of rawItems({raw,obj:d.readDescriptor(raw)}))combined.set(it.key,it.bytes);}
+      if(!opts&&!nativeEraser){
+        if(!fallbackToolItems){
+          // Keep the native template schema, not the captured brush's 63/72 settings.
+          const raw=d.patchDescriptor(template.getBytes(),['flow','Opct'].map(key=>({path:[key],tag:'long',data:be(100)})));
+          fallbackToolItems=rawItems({raw,obj:d.readDescriptor(raw)});
+        }
+        for(const it of fallbackToolItems)combined.set(it.key,it.bytes);
+      }
       if(opts)for(const it of rawItems(opts))combined.set(it.key,it.bytes);
       if(options&&options.items)for(const it of options.items)combined.set(it.key,db.data.subarray(it._span[0],it._span[1]));
       for(const it of rootItems)combined.set(it.key,db.data.subarray(it._span[0],it._span[1]));
@@ -90,7 +101,7 @@
       for(const key of ['brushPreset','brushGroup','useBrushSize'])combined.delete(key);
       const tx=d.getItem(preset,'Txtr');
       if(!tx||!tx.items||!tx.items.length)combined.delete('Txtr');
-      const cls=brushes[i]&&brushes[i]._tplTool||'PbTl';
+      const cls=source?._tplTool||(nativeEraser?'ErTl':'PbTl');
       return cat([uni((d.getItem(preset,'Nm  ')||'Brush')+'\0'),be(16),descriptor(cls,Array.from(combined.values()))]);
     });
     const resourcesOut=[];

@@ -75,9 +75,24 @@
 
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
+  // Variant 列正常由 CSP 以数字写入；损坏或第三方写出的 TEXT 数值/'0'/'1'
+  // 也要按明确规则解析：数值字符串可无损转 number，布尔列只把 1/true/'1' 当开，
+  // 不能再用 truthy 把 '0' 误判成开启。
+  function finiteNumber(v, fallback) {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : fallback;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+    return fallback;
+  }
+
+  function flag(v) { return v === true || v === 1 || v === '1'; }
+
   // CSP writes 0.1 for a 0.1% manual gap (e.g. SAH_BrushSmear), not 1%.
   function modelSpacing(interval) {
-    return Number.isFinite(interval) && interval > 0 ? clamp(interval, 0.1, 1000) : 10;
+    const n = finiteNumber(interval, NaN);
+    return Number.isFinite(n) && n > 0 ? clamp(n, 0.1, 1000) : 10;
   }
 
   // Native CSP 5.1.5 exports: ABR 90deg -> BrushRotation 270,
@@ -88,22 +103,28 @@
      UseDualBrush=1 / DualSize=30 / DualSizeUnit=0 / DualFlow=31 / DualHardness=80 /
      DualInterval=100 / DualThickness=100 / DualRotation=0 / DualBrushCompositeMode=3。
      单位与主笔一致：DualSizeUnit 0 = px、1 = 主笔百分比口径（×10 近似）。 */
-  function readDualFields(v, clamp) {
-    if (!v || !v.UseDualBrush) return { dualOn: false };
-    const unit = v.DualSizeUnit || 0;
-    let sizePx = typeof v.DualSize === 'number' ? v.DualSize : 0;
+  function readDualFields(v, clamp, nativeSingleSpray) {
+    if (!v || !flag(v.UseDualBrush)) return { dualOn: false };
+    const unit = finiteNumber(v.DualSizeUnit, 0);
+    let sizePx = finiteNumber(v.DualSize, 0);
     if (unit === 1) sizePx = sizePx * 10;
+    const flowRaw = finiteNumber(v.DualFlow, NaN);
+    const hardRaw = finiteNumber(v.DualHardness, NaN);
+    const thickRaw = finiteNumber(v.DualThickness, NaN);
+    const angleRaw = finiteNumber(v.DualRotation, NaN);
+    const blendRaw = finiteNumber(v.DualBrushCompositeMode, 0);
+    const sprayDensity = finiteNumber(v.DualSprayDensity, NaN);
     const out = {
       dualOn: true,
       dualSizePx: Math.max(0, Math.round(sizePx)),
       dualSizeUnit: unit,
-      dualFlowPct: typeof v.DualFlow === 'number' ? clamp(v.DualFlow / 100, 0, 1) : 1,
-      dualHardness: typeof v.DualHardness === 'number' ? clamp(v.DualHardness / 100, 0, 1) : 1,
+      dualFlowPct: Number.isFinite(flowRaw) ? clamp(flowRaw / 100, 0, 1) : 1,
+      dualHardness: Number.isFinite(hardRaw) ? clamp(hardRaw / 100, 0, 1) : 1,
       dualSpacingPct: modelSpacing(v.DualInterval),
-      dualThickness: typeof v.DualThickness === 'number' ? clamp(v.DualThickness, 1, 100) : 100,
-      dualAngle: typeof v.DualRotation === 'number' ? modelAngle(v.DualRotation) : 0,
-      dualCompositeMode: typeof v.DualBrushCompositeMode === 'number' ? v.DualBrushCompositeMode : 0,
-      dualUsePattern: !!v.DualUsePatternImage
+      dualThickness: Number.isFinite(thickRaw) ? clamp(thickRaw, 1, 100) : 100,
+      dualAngle: Number.isFinite(angleRaw) ? modelAngle(angleRaw) : 0,
+      dualCompositeMode: Number.isFinite(blendRaw) ? blendRaw : 0,
+      dualUsePattern: flag(v.DualUsePatternImage)
     };
     // 其他格式（ABR/BRU/Procreate）的写出端读 dualBrush；没有这个对象时，
     // 单纯“原样导出/改一个尺寸”会把 UseDualBrush 写成 0，副笔被静默关掉。
@@ -116,8 +137,9 @@
       roundness: out.dualThickness,
       angle: out.dualAngle,
       blend: out.dualCompositeMode,
-      useScatter: !!v.DualUseSpray && (Number(v.DualSprayDensity) || 0) > 1,
-      count: (!!v.DualUseSpray && typeof v.DualSprayDensity === 'number') ? clamp(Math.round(v.DualSprayDensity), 1, 16) : 1
+      // Native CSP v145 can deliberately spray a single secondary particle.
+      useScatter: flag(v.DualUseSpray) && (Number.isFinite(sprayDensity) && sprayDensity > 1 || nativeSingleSpray === true),
+      count: (flag(v.DualUseSpray) && Number.isFinite(sprayDensity)) ? clamp(Math.round(sprayDensity), 1, 16) : 1
     };
     out.dualBlendMode = (ir && ir.DUAL_BLEND) ? ir.DUAL_BLEND.fromCspCode(out.dualCompositeMode) : out.dualCompositeMode;
     return out;
@@ -173,6 +195,62 @@
     return pts;
   }
 
+  // The v142 native size record with a 44-byte header and 3+4 points
+  // matches factory v145 Pointillism byte-for-byte once the header is
+  // widened to 48 bytes by appending a zero word. Do not infer a second
+  // controller's meaning or migrate other headers based on the flag alone.
+  function compatibleV142SizeEffector(blob) {
+    if (!(blob instanceof Uint8Array) || blob.length !== 180) return undefined;
+    const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    const u = off => dv.getUint32(off, false);
+    if (u(0) !== 44 || u(4) !== 240 || u(8) !== 0x90 || u(12) > 100 ||
+        u(16) !== 100 || u(20) !== 0 || u(24) !== 0 || u(28) !== 0 ||
+        u(32) !== 60 || u(36) !== 76 || u(40) !== 500) return undefined;
+    for (const [start, end, count] of [[44, 104, 3], [104, 180, 4]]) {
+      const points = decodePressureGraph(blob.subarray(start, end));
+      if (!points || points.length !== count || !points.every((p, i) =>
+        p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1 && (i === 0 || p.x >= points[i - 1].x))) return undefined;
+    }
+    const out = new Uint8Array(184);
+    out.set(blob.subarray(0, 44));
+    new DataView(out.buffer).setUint32(0, 48, false);
+    out.set(blob.subarray(44), 48);
+    return out;
+  }
+
+  // Native v143 -> v145 pairs in both BrushFlowEffector and
+  // TextureDensityEffector use the same records with a 44 -> 48-byte
+  // header and one trailing zero word. Only retain calibrated pressure.
+  function compatibleNativeSinglePressureEffector(blob, version) {
+    const head = version === 145 ? 48 : (version === 136 || version === 143) ? 44 : 0;
+    if (!head || !(blob instanceof Uint8Array) || blob.length < head + 44 || blob.length > head + 216)
+      return undefined;
+    const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    const u = off => dv.getUint32(off, false);
+    if (u(0) !== head || u(4) !== 496 || u(8) !== 16 ||
+        [12,16,20,24,28].some(off => u(off) > 100) ||
+        ![100,300,400,500].includes(u(40)) || (head === 48 && u(44) !== 0))
+      return undefined;
+    const main = u(32), dormant = u(36);
+    if (!main || head + main + dormant !== blob.length) return undefined;
+    let cursor = head;
+    for (const length of [main, dormant]) {
+      if (!length) continue;
+      if (length < 44 || length > 108) return undefined;
+      const points = decodePressureGraph(blob.subarray(cursor, cursor + length));
+      if (!points || length !== 12 + points.length * 16 ||
+          !points.every((p, i) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1 &&
+            (i === 0 || p.x >= points[i - 1].x))) return undefined;
+      cursor += length;
+    }
+    if (head === 48) return blob;
+    const out = new Uint8Array(blob.length + 4);
+    out.set(blob.subarray(0, 44));
+    new DataView(out.buffer).setUint32(0, 48, false);
+    out.set(blob.subarray(44), 48);
+    return out;
+  }
+
   function encodePressureGraph(points) {
     const pts = [];
     for (const p of (Array.isArray(points) ? points : [])) {
@@ -206,11 +284,11 @@
       (spray === 0 || spray === false || spray === '0');
   }
 
-  // 副笔及伴随 JSON 只摘取报告用的原生开关，不据此生成目标软件的动态。
+  // 摘取副笔及伴随 JSON 的原生开关供报告/同格式读取，不猜跨软件动态。
   function cspReportStroke(v, prefix) {
-    const auto = v[prefix + 'AutoIntervalType'];
-    const adjust = v[prefix + 'AdjustFlowByInterval'];
-    const continuous = v[prefix + 'ContinuousPlot'];
+    const auto = finiteNumber(v[prefix + 'AutoIntervalType'], NaN);
+    const adjust = finiteNumber(v[prefix + 'AdjustFlowByInterval'], NaN);
+    const continuous = finiteNumber(v[prefix + 'ContinuousPlot'], NaN);
     const stroke = {};
     if (Number.isInteger(auto)) stroke.autoIntervalType = auto;
     if (adjust === 0 || adjust === 1) stroke.adjustFlowByInterval = adjust;
@@ -218,30 +296,109 @@
     return Object.keys(stroke).length ? stroke : null;
   }
 
-  function readExtraCspFields(v, clamp) {
+  // Native same-format only: stabilization and pen-up taper are independent
+  // of post correction. Keep explicit zero, but don't guess an absent setting.
+  function nativeStrokeCorrection(v) {
+    const controls = {};
+    for (const [key, limit] of [['FlickerReduction', 100], ['FlickerReductionBySpeed', 1],
+      ['FlickerReductionBySpeedType', 1], ['Stickness', 100]]) {
+      const n = v[key];
+      if (Number.isInteger(n) && n >= 0 && n <= limit) controls[key] = n;
+    }
+    return controls;
+  }
+
+  // The v145 ink effectors in native SanJiaoOk.sut use the same header as
+  // the rebuild template. Reject older, compound or unrecognized records.
+  function inkMixingEffector(blob) {
+    if (!(blob instanceof Uint8Array) || blob.length < 48) return false;
+    const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    const u = off => dv.getUint32(off, false);
+    if (u(0) !== 48 || (u(4) !== 240 && u(4) !== 496) || u(12) > 100) return false;
+    if (u(8) === 0) return blob.length === 48 && u(32) === 0;
+    if (u(4) !== 240 || u(8) !== 16 || u(32) !== blob.length - 48 || blob.length < 92) return false;
+    const count = u(52);
+    if (count < 2 || count > 64 || blob.length !== 60 + count * 16) return false;
+    const points = decodePressureGraph(blob.subarray(48));
+    return !!points && points.every((p, i) => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1 &&
+      (i === 0 || p.x >= points[i - 1].x));
+  }
+
+  function nativeInkMixing(v, version) {
+    if (version !== 145 || v.BrushColorMixingMode !== 0 || v.BrushWaterColor !== 0 ||
+        v.BrushUseWaterColor !== 1 || v.BrushUseWaterColor2 !== 1 || v.BrushMixColor === 100) return undefined;
+    const params = {};
+    for (const key of ['BrushUseWaterColor', 'BrushUseWaterColor2', 'BrushWaterColor', 'BrushColorMixingMode',
+      'BrushMixColor', 'BrushMixAlpha', 'BrushMixColorExtension']) {
+      const value = v[key];
+      if (!Number.isInteger(value) || value < 0 || value > 100) return undefined;
+      params[key] = value;
+    }
+    const effectors = {};
+    for (const key of ['BrushMixColorEffector', 'BrushMixAlphaEffector']) {
+      if (!inkMixingEffector(v[key])) return undefined;
+      effectors[key] = v[key];
+    }
+    return {params, effectors};
+  }
+
+  // Preserve the verified native particle-angle tuple independently of the
+  // main brush's direction. The literal mode is not a cross-format alias.
+  function nativeSprayAngle(v, version) {
+    if ((version !== 142 && version !== 145) || v.BrushUseSpray !== 1 ||
+        v.BrushRotationEffectorInSpray !== 1) return undefined;
+    const angle = v.BrushRotationInSpray, random = v.BrushRotationRandomInSpray;
+    if (!Number.isFinite(angle) || angle < 0 || angle > 360 ||
+        !Number.isInteger(random) || random < 0 || random > 100) return undefined;
+    return {BrushRotationInSpray:angle, BrushRotationEffectorInSpray:1, BrushRotationRandomInSpray:random};
+  }
+
+  function readExtraCspFields(v, clamp, sizePx) {
     if (!v) return {};
-    const taperIn = !!v.BrushUseIn, taperOut = !!v.BrushUseOut;
-    const wetOn = !!v.BrushUseWaterEdge;
-    const wetAmt = wetOn && typeof v.BrushWaterEdgeAlphaPower === 'number' ? clamp(Math.abs(v.BrushWaterEdgeAlphaPower) / 100, 0, 1) : 0;
-    const waterOn = !!v.BrushUseWaterColor && (typeof v.BrushMixColor === 'number' ? v.BrushMixColor < 100 : false);
-    const waterMix = waterOn && typeof v.BrushMixColor === 'number' ? clamp((100 - v.BrushMixColor) / 100, 0, 1) : 0;
-    const smooth = v.BrushUseRevision && typeof v.BrushRevision === 'number' ? clamp(v.BrushRevision / 100, 0, 1) : 0;
-    const colOn = !!v.BrushChangePatternColor;
-    const hueJ = colOn && typeof v.BrushHueChange === 'number' ? clamp(Math.abs(v.BrushHueChange) / 360, 0, 1) : 0;
-    const satJ = colOn && typeof v.BrushSaturationChange === 'number' ? clamp(Math.abs(v.BrushSaturationChange) / 100, 0, 1) : 0;
-    const valJ = colOn && typeof v.BrushValueChange === 'number' ? clamp(Math.abs(v.BrushValueChange) / 100, 0, 1) : 0;
-    const sprayOn = !!v.BrushUseSpray && (Number(v.BrushSprayDensity) || 0) > 1;
-    const sprayCnt = sprayOn && typeof v.BrushSprayDensity === 'number' ? clamp(Math.round(v.BrushSprayDensity), 1, 16) : 1;
-    const texRot = typeof v.TextureRotate === 'number' && v.TextureRotate ? v.TextureRotate * Math.PI / 180 : 0;
-    const dualActive = Number(v.UseDualBrush) === 1;
+    const taperIn = flag(v.BrushUseIn), taperOut = flag(v.BrushUseOut);
+    const wetOn = flag(v.BrushUseWaterEdge);
+    const wetPowerRaw = finiteNumber(v.BrushWaterEdgeAlphaPower, NaN);
+    const wetAmt = wetOn && Number.isFinite(wetPowerRaw) ? clamp(Math.abs(wetPowerRaw) / 100, 0, 1) : 0;
+    const mixColorRaw = finiteNumber(v.BrushMixColor, NaN);
+    const waterOn = flag(v.BrushUseWaterColor) && Number.isFinite(mixColorRaw) && mixColorRaw < 100;
+    const waterMix = waterOn ? clamp((100 - mixColorRaw) / 100, 0, 1) : 0;
+    const revisionRaw = finiteNumber(v.BrushRevision, NaN);
+    const smooth = flag(v.BrushUseRevision) && Number.isFinite(revisionRaw) ? clamp(revisionRaw / 100, 0, 1) : 0;
+    const colOn = flag(v.BrushChangePatternColor);
+    const hueRaw = finiteNumber(v.BrushHueChange, NaN);
+    const satRaw = finiteNumber(v.BrushSaturationChange, NaN);
+    const valRaw = finiteNumber(v.BrushValueChange, NaN);
+    const hueJ = colOn && Number.isFinite(hueRaw) ? clamp(Math.abs(hueRaw) / 360, 0, 1) : 0;
+    const satJ = colOn && Number.isFinite(satRaw) ? clamp(Math.abs(satRaw) / 100, 0, 1) : 0;
+    const valJ = colOn && Number.isFinite(valRaw) ? clamp(Math.abs(valRaw) / 100, 0, 1) : 0;
+    const sprayFlag = flag(v.BrushUseSpray);
+    const sprayDensity = finiteNumber(v.BrushSprayDensity, NaN);
+    const sprayOn = sprayFlag && Number.isFinite(sprayDensity) && sprayDensity > 1;
+    const sprayCnt = sprayOn ? clamp(Math.round(sprayDensity), 1, 16) : 1;
+    // CSP BrushSpraySize 与 BrushSize 同量纲（px）；统一模型 scatterPct 是相对
+    // 笔径的单侧百分比，因此按当前笔径折算，活动喷涂之外不暴露休眠值。
+    const spraySize = finiteNumber(v.BrushSpraySize, NaN);
+    const basePx = Number.isFinite(sizePx) && sizePx > 0 ? sizePx
+      : Math.max(1, Math.min(4000, finiteNumber(v.BrushSize, 80) * (finiteNumber(v.BrushSizeUnit, 0) === 1 ? 10 : 1)));
+    const scatterPct = sprayOn && Number.isFinite(spraySize) && spraySize > 0
+      ? clamp(Math.round(spraySize / basePx * 1000) / 10, 0, 1000) : undefined;
+    const texRotRaw = finiteNumber(v.TextureRotate, NaN);
+    const texRot = Number.isFinite(texRotRaw) && texRotRaw ? texRotRaw * Math.PI / 180 : 0;
+    const dualActive = flag(v.UseDualBrush);
     const dualStroke = dualActive && cspReportStroke(v, 'Dual');
+    const dualGap = finiteNumber(v.DualInterval, NaN);
+    if (dualStroke && dualGap >= 0.1 && dualGap <= 1000) {
+      dualStroke.interval = dualGap;
+      dualStroke.spacingPct = modelSpacing(dualGap);
+    }
+    const inLen = finiteNumber(v.BrushInLength, NaN), outLen = finiteNumber(v.BrushOutLength, NaN);
     return {
       cspRibbon: cspRibbonEnabled(v, 'Brush'),
       cspDualRibbon: dualActive && cspRibbonEnabled(v, 'Dual'),
       ...(dualStroke ? { _cspDualStroke: dualStroke } : {}),
       taperOn: taperIn || taperOut,
-      taperStartLength: taperIn && typeof v.BrushInLength === 'number' ? v.BrushInLength : 0,
-      taperEndLength: taperOut && typeof v.BrushOutLength === 'number' ? v.BrushOutLength : 0,
+      taperStartLength: taperIn && Number.isFinite(inLen) ? inLen : 0,
+      taperEndLength: taperOut && Number.isFinite(outLen) ? outLen : 0,
       textureRotation: texRot,
       wetEdgesOn: wetOn && wetAmt > 0.001,
       wetEdgesAmount: wetAmt,
@@ -253,8 +410,19 @@
       colorJitterSat: satJ,
       colorJitterVal: valJ,
       scatterOn: sprayOn,
-      scatterCount: sprayCnt
+      scatterCount: sprayCnt,
+      ...(scatterPct !== undefined ? { scatterPct } : {})
     };
+  }
+
+  function nativeTextureParams(v) {
+    const params = {};
+    for (const [key, min, max] of [['TextureBrightness', -100, 100], ['TextureContrast', -100, 100],
+      ['TextureCompositeMode', 0, 8]]) {
+      const n = v[key];
+      if (Number.isInteger(n) && n >= min && n <= max) params[key] = n;
+    }
+    return params;
   }
 
   function parseSut(bytes, fileName, options) {
@@ -267,7 +435,7 @@
     if (!variantTable || !variantTable.rows.length) {
       throw new Error('CSP 文件里没有找到 Variant 笔刷参数');
     }
-    const version = manager && manager.rows.length ? manager.rows[0].Version : 0;
+    const version = manager && manager.rows.length ? finiteNumber(manager.rows[0].Version, 0) : 0;
 
     // Resolve each Variant's tip and texture separately. A texture-only SUT
     // must keep its computed tip; previews must not replace readable tiles.
@@ -364,18 +532,29 @@
       const tipPath = cspMaterial.referencePath(v.BrushPatternImageArray);
       const texturePath = cspMaterial.referencePath(v.TextureImage);
       const dualTipPath = cspMaterial.referencePath(v.DualPatternImageArray);
-      const tipMaterial = v.BrushUsePatternImage && (materials[tipPath] || legacyPatterns[0] || legacyNonTex[0] || legacyMaterials[0]);
+      // An explicitly linked image may serve as a tip; unlinked paper
+      // textures must never stand in for a missing brush pattern.
+      const tipMaterial = flag(v.BrushUsePatternImage) && (materials[tipPath] || legacyPatterns[0] || legacyNonTex[0]);
       const textureMaterial = materials[texturePath] || (texturePath ? legacyTextures[0] : null);
-      const dualTipMaterial = (v.UseDualBrush && v.DualUsePatternImage)
+      const dualTipMaterial = (flag(v.UseDualBrush) && flag(v.DualUsePatternImage))
         ? (materials[dualTipPath] || legacyPatterns[1] || (legacyPatterns[0] && legacyPatterns[0] !== tipMaterial ? legacyPatterns[0] : null))
         : null;
       const tip = tipMaterial ? tipMaterial.tip : null;
-      if (v.BrushUsePatternImage && !tip) warnings.push('CSP 文件中没有可读的笔尖素材，转换时将自动生成圆头笔尖');
+      // CSP 5.1.5 native A/B: control 3 -> 67 is main tip direction of line.
+      // Keep only the one directly referenced, unmodified bitmap as provenance.
+      const simpleLineShape = v.BrushRotationEffector === 67 && v.BrushUseSpray === 0 &&
+        v.BrushRibbon === 0 && v.BrushPatternReverseHorizontal === 0 && v.BrushPatternReverseVertical === 0 &&
+        tip?.rgba && !tipMaterial.approximate && materials[tipPath] === tipMaterial &&
+        util.u32(v.BrushPatternImageArray, 4) === 1;
+      if (flag(v.BrushUsePatternImage) && !tip) warnings.push('CSP 文件中没有可读的笔尖素材，转换时将自动生成圆头笔尖');
       if (tipMaterial && !materials[tipPath]) warnings.push('CSP 旧素材缺少 OriginalPath，无法准确定位笔尖；暂用首个素材预览，需核对图案');
       if (tipMaterial && tipMaterial.approximate) warnings.push('CSP 笔尖取自缩略图（原始 material.layer 加密或像素布局不支持，无法还原精确笔尖）');
       if (texturePath && !(textureMaterial && textureMaterial.mask)) warnings.push('CSP 纹理素材不可读，纹理未提取');
       if (textureMaterial && textureMaterial.approximate) warnings.push('CSP 纹理取自缩略图，分辨率与原始纹理可能不同');
-      const dualFields = readDualFields(v, clamp);
+      const verifiedDualSpray = version === 145 && (v.DualUseSpray === 0 || v.DualUseSpray === 1) &&
+        Number.isInteger(v.DualSprayDensity) && v.DualSprayDensity >= 1 && v.DualSprayDensity <= 16;
+      const dualFields = readDualFields(v, clamp, verifiedDualSpray && v.DualSprayDensity === 1);
+      if (verifiedDualSpray && dualFields.dualOn) dualFields._cspDualSprayOn = v.DualUseSpray === 1;
       if (dualFields.dualBrush && dualTipMaterial && dualTipMaterial.tip) {
         dualFields.dualBrush.tip = dualTipMaterial.tip;
         dualFields.dualTip = dualTipMaterial.tip;
@@ -395,20 +574,27 @@
           scatterCount: db.count || 1
         };
       }
-      const sizeRaw = typeof v.BrushSize === 'number' ? v.BrushSize : 80;
-      const unit = v.BrushSizeUnit || 0;
+      const sizeRaw = finiteNumber(v.BrushSize, 80);
+      const unit = finiteNumber(v.BrushSizeUnit, 0);
       let sizePx = sizeRaw;
       if (unit === 1) sizePx = sizeRaw * 10; // percent-ish unit -> rough px
       sizePx = clamp(sizePx, 1, 4000);
       // Native CSP exports preserve 1% as BrushInterval=1, not a fraction.
       const spacingPct = modelSpacing(v.BrushInterval);
-      const opacityBase = typeof v.Opacity === 'number' ? v.Opacity / 100 : 1;
-      const flow = typeof v.BrushFlow === 'number' ? v.BrushFlow / 100 : 1;
-      const hardness = typeof v.BrushHardness === 'number' ? clamp(v.BrushHardness / 100, 0, 1) : 1;
-      const thickness = typeof v.BrushThickness === 'number' ? clamp(v.BrushThickness, 1, 100) : 100;
-      const rotation = typeof v.BrushRotation === 'number' ? v.BrushRotation : 0;
+      const opacityRaw = finiteNumber(v.Opacity, NaN);
+      const opacityBase = Number.isFinite(opacityRaw) ? opacityRaw / 100 : 1;
+      const flowRaw = finiteNumber(v.BrushFlow, NaN);
+      const flow = Number.isFinite(flowRaw) ? flowRaw / 100 : 1;
+      const hardRaw = finiteNumber(v.BrushHardness, NaN);
+      const hardness = Number.isFinite(hardRaw) ? clamp(hardRaw / 100, 0, 1) : 1;
+      const thickRaw = finiteNumber(v.BrushThickness, NaN);
+      const thickness = Number.isFinite(thickRaw) ? clamp(thickRaw, 1, 100) : 100;
+      const rotation = finiteNumber(v.BrushRotation, 0);
+      const texDensityRaw = finiteNumber(v.TextureDensity, NaN);
+      const texScaleRaw = finiteNumber(v.TextureScale2, NaN);
       const sizeFx = readEffector(v.BrushSizeEffector);
       const opacityFx = readEffector(v.BrushOpacityEffector);
+      const sizeEffectorV142 = version === 142 ? compatibleV142SizeEffector(v.BrushSizeEffector) : undefined;
       const hasSizeDynamics = sizeFx.pressure;
       const hasOpacityDynamics = opacityFx.pressure;
       brushes.push(Object.assign({
@@ -416,9 +602,18 @@
         tip: tip,
         hasTexture: !!(textureMaterial && textureMaterial.mask),
         _patternPixels: textureMaterial ? textureMaterial.mask : null,
-        textureDepth: typeof v.TextureDensity === 'number' ? clamp(v.TextureDensity / 100, 0, 1) : 1,
-        textureScale: typeof v.TextureScale2 === 'number' ? Math.max(0.01,v.TextureScale2 / 100) : 1,
-        textureInverted: !!v.TextureReverseDensity,
+        // Source provenance for same-format export. Do not associate live
+        // controls with a fallback thumbnail or an unlinked legacy texture.
+        _cspNativeTexture: textureMaterial?.mask && !textureMaterial.approximate &&
+          materials[texturePath] === textureMaterial
+          ? {
+            pixels:textureMaterial.mask,
+            params:nativeTextureParams(v),
+            densityEffector:compatibleNativeSinglePressureEffector(v.TextureDensityEffector, version)
+          } : undefined,
+        textureDepth: Number.isFinite(texDensityRaw) ? clamp(texDensityRaw / 100, 0, 1) : 1,
+        textureScale: Number.isFinite(texScaleRaw) ? Math.max(0.01, texScaleRaw / 100) : 1,
+        textureInverted: flag(v.TextureReverseDensity),
         sizePx: sizePx,
         spacingPct: spacingPct,
         opacity: clamp(opacityBase, 0, 1),
@@ -439,13 +634,34 @@
         // 只保留本变体的原生标量；不把未标定的控制码猜成其他软件的动态。
         _cspStroke: {
           angle: modelAngle(rotation), spacingPct: spacingPct,
-          rotationEffector: v.BrushRotationEffector, rotationRandomScale: v.BrushRotationRandomScale,
-          autoIntervalType: v.BrushAutoIntervalType, interval: v.BrushInterval,
-          adjustFlowByInterval: v.BrushAdjustFlowByInterval, continuousPlot: v.BrushContinuousPlot,
-          ...(version === 136 && v.BrushAutoIntervalType === 0 && knownNativeIntervalEffector(v.BrushIntervalEffector)
+          correction: nativeStrokeCorrection(v),
+          flowEffector: compatibleNativeSinglePressureEffector(v.BrushFlowEffector, version),
+          flowPct: clamp(flow, 0, 1),
+          // Same-format levels; zero is the explicit None setting.
+          ...(Number.isInteger(v.AntiAlias) && v.AntiAlias >= 0 && v.AntiAlias <= 3 ? {antiAlias: v.AntiAlias} : {}),
+          // Both literal axis values are used by native brushes. Carry them
+          // only for same-format rebuild; never interpret them as a flip.
+          ...((version === 136 || version === 142 || version === 145) &&
+            (v.BrushVerticalThicknes === 0 || v.BrushVerticalThicknes === 1)
+            ? {thicknessAxis: v.BrushVerticalThicknes} : {}),
+          inkMixing: nativeInkMixing(v, version),
+          sprayAngle: nativeSprayAngle(v, version),
+          // Spray deviation is independent of the particle's angle mode.
+          ...((version === 142 || version === 145) && v.BrushUseSpray === 1 &&
+            Number.isInteger(v.BrushSprayBias) && v.BrushSprayBias >= -100 && v.BrushSprayBias <= 100
+            ? {sprayBias:v.BrushSprayBias} : {}),
+          ...(sizeEffectorV142 ? {sizeEffectorV142, sizePx, sizeEffectorMin: sizeFx.min} : {}),
+          rotationEffector: finiteNumber(v.BrushRotationEffector, undefined),
+          ...(simpleLineShape ? {lineShapeRgba:tip.rgba} : {}),
+          rotationRandomScale: finiteNumber(v.BrushRotationRandomScale, undefined),
+          autoIntervalType: finiteNumber(v.BrushAutoIntervalType, undefined),
+          interval: finiteNumber(v.BrushInterval, undefined),
+          adjustFlowByInterval: finiteNumber(v.BrushAdjustFlowByInterval, undefined),
+          continuousPlot: finiteNumber(v.BrushContinuousPlot, undefined),
+          ...(version === 136 && finiteNumber(v.BrushAutoIntervalType, NaN) === 0 && knownNativeIntervalEffector(v.BrushIntervalEffector)
             ? { intervalEffector: v.BrushIntervalEffector, pressureSize: hasSizeDynamics, pressureOpacity: hasOpacityDynamics } : {})
         }
-      }, readExtraCspFields(v, clamp), dualFields));
+      }, readExtraCspFields(v, clamp, sizePx), dualFields));
     });
     return { brushes: brushes, warnings: warnings };
   }
@@ -517,22 +733,28 @@
     const brushes = [];
     uniqueVariants.forEach(function (variant, idx) {
       const p = variant?.params || {};
-      const rawSize = typeof p.BrushSize === 'number' ? p.BrushSize : 80;
+      const rawSize = finiteNumber(p.BrushSize, 80);
       let sizePx = rawSize;
-      if (p.BrushSizeUnit === 1) sizePx = rawSize * 10;
+      if (finiteNumber(p.BrushSizeUnit, 0) === 1) sizePx = rawSize * 10;
       sizePx = clamp(sizePx, 1, 4000);
       const spacingPct = modelSpacing(p.BrushInterval);
-      const opacityBase = typeof p.Opacity === 'number' ? p.Opacity / 100 : 1;
-      const flow = typeof p.BrushFlow === 'number' ? p.BrushFlow / 100 : 1;
-      const hardness = typeof p.BrushHardness === 'number' ? clamp(p.BrushHardness / 100, 0, 1) : 1;
-      const thickness = typeof p.BrushThickness === 'number' ? clamp(p.BrushThickness, 1, 100) : 100;
-      const rotation = typeof p.BrushRotation === 'number' ? p.BrushRotation : 0;
+      const opacityRaw = finiteNumber(p.Opacity, NaN);
+      const opacityBase = Number.isFinite(opacityRaw) ? opacityRaw / 100 : 1;
+      const flowRaw = finiteNumber(p.BrushFlow, NaN);
+      const flow = Number.isFinite(flowRaw) ? flowRaw / 100 : 1;
+      const hardRaw = finiteNumber(p.BrushHardness, NaN);
+      const hardness = Number.isFinite(hardRaw) ? clamp(hardRaw / 100, 0, 1) : 1;
+      const thickRaw = finiteNumber(p.BrushThickness, NaN);
+      const thickness = Number.isFinite(thickRaw) ? clamp(thickRaw, 1, 100) : 100;
+      const rotation = finiteNumber(p.BrushRotation, 0);
       const sizeCurve = p.BrushSizeEffector && Array.isArray(p.BrushSizeEffector.curve) ? p.BrushSizeEffector.curve.length : 0;
       const flowCurve = p.BrushFlowEffector && Array.isArray(p.BrushFlowEffector.curve) ? p.BrushFlowEffector.curve.length : 0;
       const hasSizeDynamics = sizeCurve > 2;
       const hasOpacityDynamics = flowCurve > 2;
-      let tip = p.BrushUsePatternImage === 0 ? null : findReferencedTip(p.BrushPatternImageArray);
-      if (!tip && p.BrushUsePatternImage !== 0) {
+      const usePattern = (p.BrushUsePatternImage === undefined || p.BrushUsePatternImage === null)
+        ? true : flag(p.BrushUsePatternImage);
+      let tip = usePattern ? findReferencedTip(p.BrushPatternImageArray) : null;
+      if (!tip && usePattern) {
         const pool = tips.filter(Boolean);
         if (pool.length) tip = pool[idx % pool.length];
       }
@@ -561,10 +783,10 @@
         pressureOpacity: hasOpacityDynamics,
         minOpacityRatio: hasOpacityDynamics ? 0.3 : 1,
         source: 'csp-decrypted',
-        cspVersion: json.manager && json.manager.Version,
+        cspVersion: json.manager ? finiteNumber(json.manager.Version, undefined) : undefined,
         ...(stroke ? { _cspStroke: stroke } : {}),
         _rawSutVariantId: variantId(variant)
-      }, readExtraCspFields(p, clamp), dual));
+      }, readExtraCspFields(p, clamp, sizePx), dual));
     });
     return { brushes: brushes, warnings: warnings };
   }

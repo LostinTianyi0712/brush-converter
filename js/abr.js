@@ -1,4 +1,4 @@
-﻿/* Adobe ABR (Photoshop brush) parser -> normalized brushes */
+/* Adobe ABR (Photoshop brush) parser -> normalized brushes */
 (function (root) {
   'use strict';
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
@@ -7,7 +7,6 @@
   const ir = isNode ? req('./ir.js') : root.BC.ir;
   const desc = isNode ? req('./descriptor.js') : root.BC.descriptor;
   const patternTpl = isNode ? req('./abrPatternTemplate.js') : (root.BC.abrPatternTemplate || null);
-
   function isAbr(bytes) {
     if (bytes.length < 8) return false;
     if (util.ascii(bytes, 0, 4) === '8BPS') return true;
@@ -437,10 +436,15 @@
       const roundness = desc.unitValue(desc.getItem(inner, 'Rndn'));
       const hardnessRaw = desc.unitValue(desc.getItem(inner, 'Hrdn'));
       const useTipDynamics = desc.getItem(preset, 'useTipDynamics');
+      const nativeProjection = useTipDynamics === true && ['useTipDynamics', 'brushProjection'].every(key => {
+        const items = preset.items.filter(item => item.key === key);
+        return items.length === 1 && items[0].tag === 'bool' && items[0].value === true;
+      });
       const usePaintDynamics = desc.getItem(preset, 'usePaintDynamics');
       const szVr = desc.getItem(preset, 'szVr');
       const opVr = desc.getItem(preset, 'opVr');
       const minDiam = desc.unitValue(desc.getItem(preset, 'minimumDiameter'));
+      const tiltScale = desc.getItem(preset, 'tiltScale');
       const minRound = desc.unitValue(desc.getItem(preset, 'minimumRoundness'));
       const flipX = desc.getItem(preset, 'flipX');
       const flipY = desc.getItem(preset, 'flipY');
@@ -466,9 +470,16 @@
         const useScatter2 = desc.getItem(d, 'useScatter') === true;
         const sctVr = desc.getItem(d, 'scatterDynamics');
         const cntVr = desc.getItem(d, 'countDynamics');
+        function fadeSteps(v) {
+          const fields = v?.classId === 'brVr' && v.items.filter(item => item.key === 'fStp');
+          const value = fields?.length === 1 && fields[0].tag === 'long' ? fields[0].value : undefined;
+          return Number.isInteger(value) && value >= 0 && value <= 0x7fffffff ? value : undefined;
+        }
         return {
           enabled: on,
           blend: bl && bl.value ? bl.value : (bl && bl.type === 'enum' ? bl.value : undefined),
+          _abrNativeBlendMode: bl?.type === 'enum' && bl.typeId === 'BlnM' && ir.DUAL_BLEND.hasNativeAbrEnum(bl.value)
+            ? bl.value : undefined,
           diameter: br ? desc.unitValue(desc.getItem(br, 'Dmtr')) : undefined,
           spacing: br ? desc.unitValue(desc.getItem(br, 'Spcn')) : undefined,
           name: br ? (desc.getItem(br, 'Nm  ') || '') : '',
@@ -482,6 +493,8 @@
           bothAxes: useScatter2 ? desc.getItem(d, 'bothAxes') === true : undefined,
           scatterPct: useScatter2 && sctVr ? jit(sctVr) : undefined,
           countJitterPct: useScatter2 && cntVr ? jit(cntVr) : undefined,
+          _abrScatterFadeSteps: fadeSteps(sctVr),
+          _abrCountFadeSteps: fadeSteps(cntVr),
           scatterSpacing: useScatter2 ? desc.unitValue(desc.getItem(d, 'Spcn')) : undefined,
           flip: desc.getItem(d, 'Flip') === true
         };
@@ -500,6 +513,7 @@
       const cdBri = desc.unitValue(desc.getItem(preset, 'Brgh'));
       const cdPur = desc.unitValue(desc.getItem(preset, 'purity'));
       const useTexture = desc.getItem(preset, 'useTexture');
+      const useBrushSize = desc.getItem(preset, 'useBrushSize');
       const textureCoverage = desc.getItem(preset, 'TxtC');
       const textureInverted = desc.getItem(preset, 'InvT') === true;
       // #56：纹理混合模式（PS「模式」下拉，BlnM 枚举），原样保留字符串
@@ -543,6 +557,27 @@
       if (usePaintDynamics === true || (usePaintDynamics === undefined && useTipDynamics)) controlOpacity = readControl(opVr, 'Opacity');
       const name = desc.getItem(preset, 'Nm  ') || '';
       const toolOptions = desc.getItem(preset, 'toolOptions');
+      const nativeSmoothing = (function (options) {
+        if (options?.classId !== 'PbTl') return undefined;
+        function field(key, tag) {
+          const items = options.items.filter(item => item.key === key);
+          return items.length === 1 && items[0].tag === tag ? items[0].value : undefined;
+        }
+        const legacy = field('Smoo', 'long'), value = field('smoothingValue', 'doub');
+        const enabled = field('smoothing', 'bool');
+        // Some native Paintbrush presets store just the explicit switch.
+        const hasAmount = options.items.some(item => item.key === 'Smoo' || item.key === 'smoothingValue');
+        if (typeof enabled === 'boolean' && !hasAmount) return {enabled, onlySwitch:true};
+        if (!Number.isInteger(legacy) || legacy < 0 || legacy > 100 ||
+            !Number.isFinite(value) || value < 0 || value > 100 || typeof enabled !== 'boolean') return undefined;
+        return {
+          legacy, value, enabled,
+          radiusMode: field('smoothingRadiusMode', 'bool'),
+          catchup: field('smoothingCatchup', 'bool'),
+          catchupAtEnd: field('smoothingCatchupAtEnd', 'bool'),
+          zoomCompensation: field('smoothingZoomCompensation', 'bool')
+        };
+      })(toolOptions);
       const toolRatio = function (key) {
         const raw = desc.getItem(toolOptions, key);
         const value = typeof raw === 'number' ? raw : desc.unitValue(raw);
@@ -584,6 +619,12 @@
         flowPct: toolRatio('flow'),
         opacity: toolRatio('Opct'),
         smoothingStrength: toolRatio('Smoo'),
+        _abrToolSmoothing: nativeSmoothing,
+        _abrNativeProjection: nativeProjection,
+        // Photoshop's Tilt Scale affects height only for Pen Tilt size control.
+        _abrNativeTiltScale: useTipDynamics === true && controlSize === 3 && tiltScale?.type === 'unit' &&
+          tiltScale.unit === '#Prc' &&
+          Number.isFinite(tiltScale.value) && tiltScale.value >= 0 ? tiltScale.value : undefined,
         angle: angle || 0,
         roundness: roundness === undefined ? (bristleRoundness !== undefined ? bristleRoundness : 100) : roundness,
         hardness: hardnessRaw === undefined ? (bristle && bristle.stiffness !== undefined ? Math.max(0, Math.min(1, bristle.stiffness)) : undefined) : Math.max(0, Math.min(1, hardnessRaw / 100)),
@@ -628,6 +669,13 @@
         wetnessDynamics: wtVr ? jitterOf(wtVr) : undefined,
         mixDynamics: mxVr ? jitterOf(mxVr) : undefined,
         poseOn: usePose === true,
+        // Preserve which axes are fixed by the pose, independently of the stored values.
+        _abrPoseOverrides: usePose === true ? {
+          angle: desc.getItem(preset, 'overridePoseAngle') === true,
+          tiltX: desc.getItem(preset, 'overridePoseTiltX') === true,
+          tiltY: desc.getItem(preset, 'overridePoseTiltY') === true,
+          pressure: desc.getItem(preset, 'overridePosePressure') === true
+        } : undefined,
         poseAngle: _descNum(desc.getItem(preset, 'brushPoseAngle')),
         poseTiltX: _descNum(desc.getItem(preset, 'brushPoseTiltX')),
         poseTiltY: _descNum(desc.getItem(preset, 'brushPoseTiltY')),
@@ -679,6 +727,7 @@
           const m = desc.unitValue(raw);
           return m === undefined ? undefined : Math.max(0, Math.min(1, m / 100));
         })(),
+        _abrUseBrushSize: typeof useBrushSize === 'boolean' ? useBrushSize : undefined,
         source: 'abr'
       };
     }
@@ -699,6 +748,10 @@
         const tipUuid = (tipEntry && tipEntry.uuid) || uuid;
         if (tipEntry) usedTips.add(tipUuid ? tipUuid.toLowerCase() : '');
         const brush = toBrush(preset, tipEntry);
+        if (cls === 'sampledBrush' && tipEntry?.tip) {
+          const interpolate = desc.getItem(inner, 'Intr');
+          if (typeof interpolate === 'boolean') brush._abrSampledMainInterpolate = interpolate;
+        }
         if (!tipEntry) {
           brush.computed = computed;
           brush.className = cls;
@@ -782,6 +835,14 @@
           if (de && de.tip) {
             brush.dualTip = de.tip;
             usedTips.add(du);
+            if (secondary?.classId === 'sampledBrush') {
+              const interpolate = desc.getItem(secondary, 'Intr');
+              if (typeof interpolate === 'boolean') brush._abrSampledDualInterpolate = interpolate;
+              const diameter = desc.getItem(secondary, 'Dmtr');
+              if (diameter?.unit === '#Pxl' && Number.isFinite(diameter.value) && diameter.value > 0 && diameter.value <= 5000) {
+                brush.dualBrush._abrNativeSampledDiameter = true;
+              }
+            }
             if (brush._abrComputedMain && secondary?.classId === 'sampledBrush' && de.tip.bpp === 1 && de.body) {
               brush._abrSampledDualUuid = du;
             }
@@ -806,6 +867,9 @@
         try {
           if (preset && preset._span && descBlockData) {
             brush._rawPreset = descBlockData.subarray(preset._span[0], preset._span[1]);
+            const toolClass = desc.getItem(preset, 'toolOptions')?.classId;
+            if (toolClass === 'SmTl') brush._abrNativeSmudge = nativeSmudgeSnapshot(preset, descBlockData);
+            if (toolClass === 'ErTl') brush._abrNativeEraser = nativeEraserSnapshot(preset, descBlockData);
           }
           if (tipEntry && tipEntry.body) brush._rawSample = tipEntry.body;
           // 双笔刷：保留 dualBrush 对象原始字节，重建描述符时也能原样写回
@@ -1049,6 +1113,95 @@
     return Math.max(allowSubOne ? 0.01 : 1, Math.min(1000, n));
   }
 
+  // The ordinary native Photoshop erasers tested here use dTips and no auxiliary assets.
+  // Keep their small, fully understood tool descriptor; never infer a tool from its name.
+  function nativeEraserSnapshot(preset, data) {
+    const textured = desc.getItem(preset, 'useTexture'), textureId = desc.getItem(desc.getItem(preset, 'Txtr'), 'Idnt');
+    if (desc.getItem(preset, 'Brsh')?.classId !== 'dTips' ||
+        desc.getItem(desc.getItem(preset, 'dualBrush'), 'useDualBrush') === true ||
+        typeof textured !== 'boolean' || (textured ? typeof textureId !== 'string' || !textureId : !!textureId)) return undefined;
+    const matches = preset.items.filter(it => it.key === 'toolOptions');
+    const tool = matches.length === 1 && matches[0].tag === 'Objc' ? matches[0].value : undefined;
+    const span = tool?._span;
+    if (tool?.classId !== 'ErTl' || !span || span[0] < 0 || span[1] > data.length ||
+        span[1] <= span[0] || span[1] - span[0] > 1024) return undefined;
+    const flags = {
+      brushPreset:true, smoothing:true, smoothingRadiusMode:false, smoothingCatchup:true,
+      smoothingCatchupAtEnd:false, smoothingZoomCompensation:true, pressureSmoothing:false,
+      usePressureOverridesSize:false, usePressureOverridesOpacity:false, useLegacy:false, MgcE:false
+    };
+    if (tool.items.length !== Object.keys(flags).length + 5 ||
+        new Set(tool.items.map(it => it.key)).size !== tool.items.length) return undefined;
+    for (const it of tool.items) {
+      if (Object.hasOwn(flags, it.key)) {
+        if (it.tag !== 'bool' || it.value !== flags[it.key]) return undefined;
+      } else if (it.key === 'flow' || it.key === 'Opct') {
+        if (it.tag !== 'long' || !Number.isInteger(it.value) || it.value < 0 || it.value > 100) return undefined;
+      } else if (it.key === 'ErsB') {
+        if (it.tag !== 'long' || it.value !== 1) return undefined;
+      } else if (it.key === 'Smoo' || it.key === 'smoothingValue') {
+        if (it.tag !== (it.key === 'Smoo' ? 'long' : 'doub') || it.value !== 0) return undefined;
+      } else return undefined;
+    }
+    return data.subarray(span[0], span[1]);
+  }
+
+  // Only the resource-free Smudge Tool schemas observed in native Photoshop
+  // ABR presets. Do not translate other classes or copy opaque tool data.
+  const NATIVE_SMUDGE_TAGS = {
+    brushPreset:'bool', 'Md  ':'enum', 'Prs ':'long', SmdF:'bool', SmdS:'bool',
+    szVr:'Objc', prVr:'Objc', smoothing:'bool', smoothingValue:'doub',
+    smoothingRadiusMode:'bool', smoothingCatchup:'bool', smoothingCatchupAtEnd:'bool',
+    smoothingZoomCompensation:'bool', pressureSmoothing:'bool', useLegacy:'bool',
+    usePressureOverridesSize:'bool', usePressureOverridesOpacity:'bool'
+  };
+  function nativeSmudgeSnapshot(preset, data) {
+    if (desc.getItem(preset, 'useTexture') !== false || desc.getItem(preset, 'useTipDynamics') !== true ||
+        desc.getItem(desc.getItem(preset, 'dualBrush'), 'useDualBrush') === true ||
+        desc.getItem(desc.getItem(preset, 'Txtr'), 'Idnt')) return undefined;
+    const matches = preset.items.filter(it => it.key === 'toolOptions');
+    const tool = matches.length === 1 && matches[0].tag === 'Objc' ? matches[0].value : undefined;
+    const span = tool?._span;
+    if (tool?.classId !== 'SmTl' || !span || span[0] < 0 || span[1] > data.length ||
+        span[1] <= span[0] || span[1] - span[0] > 1024) return undefined;
+    const unique = items => new Set(items.map(it => it.key)).size === items.length;
+    if (!unique(tool.items) || tool.items.some(it => NATIVE_SMUDGE_TAGS[it.key] !== it.tag)) return undefined;
+    const strength = desc.getItem(tool, 'Prs '), mode = desc.getItem(tool, 'Md  ');
+    if (desc.getItem(tool, 'brushPreset') !== true || !Number.isInteger(strength) || strength < 0 || strength > 100 ||
+        mode?.typeId !== 'BlnM' || mode.value !== 'Nrml' ||
+        typeof desc.getItem(tool, 'SmdF') !== 'boolean' || typeof desc.getItem(tool, 'SmdS') !== 'boolean') return undefined;
+    for (const axis of ['szVr', 'prVr']) {
+      const v = desc.getItem(tool, axis);
+      if (v?.classId !== 'brVr' || v.items.length !== 4 || !unique(v.items)) return undefined;
+      for (const it of v.items) {
+        if (it.key === 'bVTy' || it.key === 'fStp') {
+          if (it.tag !== 'long' || !Number.isInteger(it.value) || it.value < 0) return undefined;
+        } else if (it.key === 'jitter' || it.key === 'Mnm ') {
+          if (it.tag !== 'UntF' || it.value?.unit !== '#Prc' || !Number.isFinite(it.value.value)) return undefined;
+        } else return undefined;
+      }
+    }
+    return {raw:data.subarray(span[0], span[1]), transfer:desc.getItem(preset, 'usePaintDynamics') === true};
+  }
+  function nativeSmudgeOutput(snapshot, pressure, sizeControl) {
+    if (!snapshot) return null;
+    const raw = snapshot.raw, changes = [];
+    if (pressure !== undefined) {
+      const tool = desc.readDescriptor(raw);
+      for (const key of ['szVr', 'prVr']) {
+        if (key === 'prVr' && !snapshot.transfer) continue;
+        const previous = desc.getItem(desc.getItem(tool, key), 'bVTy');
+        const value = pressure === false && previous === 2 ? 0 :
+          (pressure === true && key === 'szVr' && sizeControl === 2 ? 2 : previous);
+        if (value !== previous) changes.push({path:[key, 'bVTy'], tag:'long', data:_u32be(value)});
+      }
+      if (pressure === false) for (const key of ['usePressureOverridesSize', 'usePressureOverridesOpacity']) {
+        if (desc.getItem(tool, key) === true) changes.push({path:[key], tag:'bool', data:_descBool(false)});
+      }
+    }
+    return {data:changes.length ? desc.patchDescriptor(raw, changes) : raw, changed:changes.length > 0};
+  }
+
   // 原生计算副笔只有参数，没有采样 UUID。就地补它的几何，保留小数直径、
   // 原始分布/散布控制和未知键；不能走缺少采样的禁用模板。
   function patchComputedDual(it, allowSubOne) {
@@ -1113,9 +1266,13 @@
 
   function buildDualObjc(o) {
     o = o || {};
-    const blend = ir.DUAL_BLEND.toAbrEnum(o.blend, 'hMix');
+    const blend = ir.DUAL_BLEND.toAbrEnum(o.blend, 'hMix', o._abrNativeBlendMode, o.adobeDualBlendCodes);
     const computed = o.computedDual;
-    const diameter = computed ? Math.min(5000, o.diameter) : Math.max(1, Math.round(o.diameter || 100));
+    // 原生采样副尖的 #Pxl 可带小数；修改间距时不能顺带改变直径。
+    const nativeDiameter = o._abrNativeSampledDiameter === true && Number.isFinite(o.diameter) &&
+      o.diameter > 0 && o.diameter <= 5000;
+    const diameter = computed ? Math.min(5000, o.diameter)
+      : nativeDiameter ? o.diameter : Math.max(1, Math.round(o.diameter || 100));
     const tip = [
       _descItem('Dmtr', 'UntF', _descUntF('#Pxl', diameter)),
       _descItem('Angl', 'UntF', _descUntF('#Ang', o.angle || 0)),
@@ -1123,7 +1280,7 @@
       computed ? _descItem('Hrdn', 'UntF', _descUntF('#Prc', o.hardness * 100))
         : _descItem('Nm  ', 'TEXT', _descText(o.name || '第二支笔刷')),
       _descItem('Spcn', 'UntF', _descUntF('#Prc', clampAbrSpacing(o.spacing, !!o.allowSubOneSpacing))),
-      _descItem('Intr', 'bool', _descBool(!computed || computed.interpolate)),
+      _descItem('Intr', 'bool', _descBool(computed ? computed.interpolate : o.sampledInterpolate !== false)),
       _descItem('flipX', 'bool', _descBool(!!o.flipX)),
       _descItem('flipY', 'bool', _descBool(!!o.flipY))
     ];
@@ -1136,9 +1293,10 @@
       _descItem('BlnM', 'enum', _descEnum('BlnM', blend))
     ];
     {
-      const variation = function (jitter) { return _descObjc('', 'brVr', [
+      // 即使未开启控制器，原生档也可能保留非默认渐隐步数。
+      const variation = function (jitter, fadeSteps = 25) { return _descObjc('', 'brVr', [
         _descItem('bVTy', 'long', _u32be(0)),
-        _descItem('fStp', 'long', _u32be(25)),
+        _descItem('fStp', 'long', _u32be(fadeSteps)),
         _descItem('jitter', 'UntF', _descUntF('#Prc', jitter || 0)),
         _descItem('Mnm ', 'UntF', _descUntF('#Prc', 0))
       ]); };
@@ -1150,8 +1308,8 @@
       items.push(_descItem('useScatter', 'bool', _descBool(dUseScatter)),
         _descItem('Cnt ', 'doub', _doube(dCount || 1)),
         _descItem('bothAxes', 'bool', _descBool(dBothAxes)),
-        _descItem('scatterDynamics', 'Objc', variation(dScatterPct)),
-        _descItem('countDynamics', 'Objc', variation(o.countJitterPct)));
+        _descItem('scatterDynamics', 'Objc', variation(dScatterPct, o._abrScatterFadeSteps)),
+        _descItem('countDynamics', 'Objc', variation(o.countJitterPct, o._abrCountFadeSteps)));
     }
     return _descObjc('', 'dualBrush', items);
   }
@@ -1601,7 +1759,7 @@
       sampParts.push(util.concat([_u32be(entryLen), body, new Uint8Array(padLen)]));
       sampledUuids.add(sampleKey);
       }
-      if (it.dualGray && it.dualW && it.dualH && it.dualUuid) {
+      if (it.dualOn !== false && it.dualGray && it.dualW && it.dualH && it.dualUuid) {
         const dualUuid = allocateUuid();
         it._dualUuidResolved = dualUuid;
         const dUseRle = !!it.rle;
@@ -1664,6 +1822,7 @@
       // sampledBrush + sampledData is what makes Photoshop use the actual
       // bitmap tip (a computedBrush preset paints a plain round dab instead).
       const computed = it.computedMain;
+      const nativeProjection = it.nativeAbrBrushProjection === true;
       const tipFields = [
         _descItem('Dmtr', 'UntF', _descUntF('#Pxl', diameter)),
         _descItem('Angl', 'UntF', _descUntF('#Ang', it.angle || 0)),
@@ -1674,7 +1833,7 @@
         // PS 对 Spcn=0 的处理等于「间距关闭」：描边只在路径锚点盖章、实画断续。
         // 默认钳位 1–1000%；allowSubOneSpacing=true（如 CSP/优动漫）保留 0.01–1000%（≤0 仍钳到 1%）。
         _descItem('Spcn', 'UntF', _descUntF('#Prc', clampAbrSpacing(it.spacingPct, !!(optsFromArgs && optsFromArgs.allowSubOneSpacing)))),
-        _descItem('Intr', 'bool', _descBool(!computed || computed.interpolate)),
+        _descItem('Intr', 'bool', _descBool(computed ? computed.interpolate : it.nativeAbrMainInterpolate !== false)),
         _descItem('flipX', 'bool', _descBool(!!it.brushFlipX)),
         _descItem('flipY', 'bool', _descBool(!!it.brushFlipY))
       ];
@@ -1685,7 +1844,8 @@
       const presetItems = [
         _descItem('Nm  ', 'TEXT', _descText(it.name || '')),
         _descItem('Brsh', 'Objc', inner),
-        _descItem('useTipDynamics', 'bool', _descBool(!!(it.pressureSize || it.dynamicsControlSize || it.dynamicsControlAngle || it.dynamicsControlRoundness || it.sizeJitterPct || it.angleJitterDeg || it.roundnessJitterPct || it.tiltJitterPct || it.flipXJitter || it.flipYJitter)))
+        // 投影需要形状动态的总开关，不是压感尺寸或其他动态轴。
+        _descItem('useTipDynamics', 'bool', _descBool(!!(nativeProjection || it.pressureSize || it.dynamicsControlSize || it.dynamicsControlAngle || it.dynamicsControlRoundness || it.sizeJitterPct || it.angleJitterDeg || it.roundnessJitterPct || it.tiltJitterPct || it.flipXJitter || it.flipYJitter)))
       ];
       const brv = (bVTy, jitter, mnm, parameter) => _descObjc('', 'brVr', [
         _descItem('bVTy', 'long', _u32be(bVTy)),
@@ -1737,6 +1897,9 @@
       const texDepthDynObjc = brv(depthControl, depthJitterPct, 0, 'textureDepth');
       const texBrightVal = Math.max(-150, Math.min(150, Math.round(Number(it.textureBrightness) || 0)));
       const texContrastVal = Math.max(-50, Math.min(100, Math.round(Number(it.textureContrast) || 0)));
+      // NaN/Infinity 经 Math.min/max 仍是 NaN，会直接编进描述符变成 #Prc NaN；先有限化再取整。
+      const texDepthRaw = it.textureDepth === undefined ? 0.5 : Number(it.textureDepth);
+      const texDepthPct = Math.round(Math.max(0, Math.min(1, Number.isFinite(texDepthRaw) ? texDepthRaw : 0.5)) * 100);
       const pref = (it.patternRef && it.psTexture) ? it.patternRef : null;
       const coverage = typeof it.abrTextureCoverage === 'boolean' ? it.abrTextureCoverage : undefined;
       if (pref) {
@@ -1744,7 +1907,7 @@
         presetItems.push(_descItem('TxtC', 'bool', _descBool(coverage ?? true)));
         presetItems.push(_descItem('interpretation', 'bool', _descBool(true)));
         presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'hght', it.nativeAbrTextureMode))));
-        presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.textureDepth === undefined ? 0.5 : it.textureDepth)) * 100))));
+        presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', texDepthPct)));
         presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
         presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
         presetItems.push(_descItem('Txtr', 'Objc', _descObjc('', 'Ptrn', [
@@ -1759,7 +1922,7 @@
         presetItems.push(_descItem('TxtC', 'bool', _descBool(coverage ?? true)));
         presetItems.push(_descItem('interpretation', 'bool', _descBool(true)));
         presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'Nrml', it.nativeAbrTextureMode))));
-        presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.textureDepth === undefined ? 0.5 : it.textureDepth)) * 100))));
+        presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', texDepthPct)));
         presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
         presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
         presetItems.push(_descItem('Txtr', 'Objc', _descObjc('', 'Ptrn', [
@@ -1774,7 +1937,7 @@
         // A native preset already owns its pattern reference. Expose fresh scalar
         // values for selected patches without regenerating or replacing Txtr.
         if (it.rawPreset) {
-          presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', Math.round(Math.max(0, Math.min(1, it.textureDepth === undefined ? 0.5 : it.textureDepth)) * 100))));
+          presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', texDepthPct)));
           presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
           presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
           presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100))))));
@@ -1785,9 +1948,13 @@
       presetItems.push(_descItem('InvT', 'bool', _descBool(!!it.textureInverted)));
       let dualObjc = null;
       if (it.rawDualObjc && it.dualOn && !it.rawDualChanged) dualObjc = it.rawDualObjc;
-      else if (it.dualUuid || it.computedDual) {
+      // 原生关闭只给局部回写提供 useDualBrush=false；旧 UUID 不是启用信号。
+      // 兼容重建则不保留未写入 samp 的副尖引用。
+      else if (it.dualOn !== false && (it.dualUuid || it.computedDual)) {
         dualObjc = buildDualObjc(Object.assign({}, it.dualInfo || {}, {
           computedDual: it.computedDual,
+          sampledInterpolate: it.nativeAbrDualInterpolate,
+          adobeDualBlendCodes: it.adobeDualBlendCodes,
           uuid: it._dualUuidResolved || it.dualUuid,
           name: it.dualName, diameter: it.dualDiameter || (it.dualInfo && it.dualInfo.diameter) || it.sizePx,
           blend: it.dualBlend,
@@ -1808,7 +1975,7 @@
         _descItem('Wtdg', 'bool', _descBool(!!(it.wetEdgesOn || (it.wetEdgesAmount && it.wetEdgesAmount > 0)))),
         _descItem('Nose', 'bool', _descBool(!!it.noise)),
         _descItem('Rpt ', 'bool', _descBool(!!it.buildUp)),
-        _descItem('useBrushSize', 'bool', _descBool(false)),
+        _descItem('useBrushSize', 'bool', _descBool(it.nativeAbrUseBrushSize === true)),
         _descItem('useBrushPose', 'bool', _descBool(!!it.poseOn))
       );
       if (it.poseOn) {
@@ -1838,15 +2005,20 @@
         presetItems.push(_descItem('purity', 'UntF', _descUntF('#Prc', purityPct)));
         presetItems.push(_descItem('colorDynamicsPerTip', 'bool', _descBool(it.colorPerTip === undefined ? true : !!it.colorPerTip)));
       }
+      const nativeEraser = it.adobeKritaEraser === true || it.adobeNativeEraser === true;
       const flowPct100 = it.flowPct === undefined ? 100 : Math.max(0, Math.min(100, Math.round(it.flowPct * 100)));
       const opct100 = it.opacityPct === undefined ? 100 : Math.max(0, Math.min(100, Math.round(it.opacityPct * 100)));
-      // Explicit 100% also matters: otherwise selecting this preset inherits
-      // the user's previous tool flow/opacity in Photoshop.
-      {
+      const nativeSmudge = nativeSmudgeOutput(it.nativeAbrSmudgeTool, it.nativeAbrSmudgePressure, sizeControl);
+      if (nativeSmudge) presetItems.push(_descItem('toolOptions', 'Objc', nativeSmudge.data));
+      else if (it.nativeAbrEraserTool) presetItems.push(_descItem('toolOptions', 'Objc', it.nativeAbrEraserTool));
+      // Explicit 100% also matters for a paintbrush: otherwise selecting this
+      // preset inherits the user's previous tool flow/opacity in Photoshop.
+      else {
         // 平滑：Procreate streamline → PS「平滑」百分比。真实 PS 导出（个人用.abr 实测）
         // 的 toolOptions 结构 = brushPreset + flow + Smoo(long %) + Md(enum) + Opct(long %)，
-        // 平滑 >0 再补新版详细块（smoothing bool + smoothingValue doub + catchup 等开关）。
+        // Photoshop 原档可同时保存两个不同刻度，且现代开关独立于两份数值。
         const smoothPct = Math.round(Math.max(0, Math.min(1, it.smoothingStrength === undefined ? 0 : it.smoothingStrength)) * 100);
+        const nativeSmoothing = it.nativeAbrToolSmoothing?.legacy === smoothPct ? it.nativeAbrToolSmoothing : undefined;
         const toolItems = [
           _descItem('brushPreset', 'bool', _descBool(true)),
           // 'flow' is a four-letter stringID, not a legacy charID.
@@ -1855,17 +2027,34 @@
           _descItem('Md  ', 'enum', _descEnum('BlnM', 'Nrml')),
           _descItem('Opct', 'long', new Uint8Array([0, 0, 0, opct100]))
         ];
-        if (smoothPct > 0) {
+        if (nativeSmoothing || smoothPct > 0) {
           toolItems.push(
-            _descItem('smoothing', 'bool', _descBool(true)),
-            _descItem('smoothingValue', 'doub', _doube(smoothPct)),
-            _descItem('smoothingRadiusMode', 'bool', _descBool(false)),
-            _descItem('smoothingCatchup', 'bool', _descBool(true)),
-            _descItem('smoothingCatchupAtEnd', 'bool', _descBool(false)),
-            _descItem('smoothingZoomCompensation', 'bool', _descBool(true))
+            _descItem('smoothing', 'bool', _descBool(nativeSmoothing?.enabled ?? true)),
+            _descItem('smoothingValue', 'doub', _doube(nativeSmoothing?.value ?? smoothPct)),
+            _descItem('smoothingRadiusMode', 'bool', _descBool(nativeSmoothing?.radiusMode ?? false)),
+            _descItem('smoothingCatchup', 'bool', _descBool(nativeSmoothing?.catchup ?? true)),
+            _descItem('smoothingCatchupAtEnd', 'bool', _descBool(nativeSmoothing?.catchupAtEnd ?? false)),
+            _descItem('smoothingZoomCompensation', 'bool', _descBool(nativeSmoothing?.zoomCompensation ?? true))
           );
         }
-        presetItems.push(_descItem('toolOptions', 'Objc', _descObjc('', 'PbTl', toolItems)));
+        if (!nativeSmoothing && smoothPct === 0 && it.nativeAbrToolSmoothing?.onlySwitch) {
+          toolItems.push(_descItem('smoothing', 'bool', _descBool(it.nativeAbrToolSmoothing.enabled)));
+        }
+        if (nativeEraser) {
+          const paintMode = toolItems.findIndex(item => util.ascii(item, 4, 4) === 'Md  ');
+          if (paintMode >= 0) toolItems.splice(paintMode, 1);
+          // Adobe's native Eraser Chiseled/Pencil presets: regular brush
+          // eraser mode (ErsB=1), not the magic eraser, with no pressure overrides.
+          toolItems.push(
+            _descItem('ErsB', 'long', _u32be(1)),
+            _descItem('MgcE', 'bool', _descBool(false)),
+            _descItem('useLegacy', 'bool', _descBool(false)),
+            _descItem('usePressureOverridesSize', 'bool', _descBool(false)),
+            _descItem('usePressureOverridesOpacity', 'bool', _descBool(false)),
+            _descItem('pressureSmoothing', 'bool', _descBool(false))
+          );
+        }
+        presetItems.push(_descItem('toolOptions', 'Objc', _descObjc('', nativeEraser ? 'ErTl' : 'PbTl', toolItems)));
       }
       /* 为兼容画世界等第三方 ABR 读取器统一补齐默认值。
          PS 原生可省略未启用项；补齐时必须保留已有参数，且 brVr 必须完整。
@@ -1887,8 +2076,9 @@
         const neutralVariation = brv(0, 0, 0);
         addDefault('flipX', 'bool', _descBool(!!it.flipXJitter));
         addDefault('flipY', 'bool', _descBool(!!it.flipYJitter));
-        addDefault('brushProjection', 'bool', _descBool(false));
-        addDefault('tiltScale', 'UntF', _descUntF('#Prc', 200));
+        addDefault('brushProjection', 'bool', _descBool(nativeProjection));
+        addDefault('tiltScale', 'UntF', _descUntF('#Prc', sizeControl === 3 && Number.isFinite(it.nativeAbrTiltScale) &&
+          it.nativeAbrTiltScale >= 0 ? it.nativeAbrTiltScale : 200));
         addDefault('useScatter', 'bool', _descBool(false));
         addDefault('TxtC', 'bool', _descBool(coverage ?? false));
         addDefault('interpretation', 'bool', _descBool(false));
@@ -1914,6 +2104,7 @@
       if(it.rawPreset){
         const patches=patchesFromFresh(it.rawPreset,preset,it.rawPatchPaths,it.textureBlendMode,it.nativeAbrTextureMode);
         patches.push(...computedDualScatterPatches(it));
+        if (nativeSmudge?.changed) patches.push({path:['toolOptions'], tag:'Objc', data:nativeSmudge.data});
         if(it.mainTipChanged && desc.getItem(desc.readDescriptor(it.rawPreset),'sampledData')!==undefined)
           patches.push({path:['sampledData'],tag:'TEXT',data:_descText(p.uuid)});
         presetObjs.push(util.concat([_ascii4('Objc'),desc.patchDescriptor(it.rawPreset,patches)]));

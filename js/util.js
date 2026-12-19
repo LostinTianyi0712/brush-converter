@@ -350,6 +350,7 @@
     const fold = name => name.normalize('NFC').toLowerCase();
     const reserved = opts && opts.reserved;
     const underscore = opts && opts.underscore;
+    const spaceSuffix = opts && opts.spaceSuffix;
     return function (base, ext, label) {
       ext = ext || '';
       label = label || '';
@@ -366,7 +367,7 @@
       }
       let n = 2;
       for (;;) {
-        const suffix = underscore ? '_' + n : ' (' + n + ')';
+        const suffix = underscore ? '_' + n : spaceSuffix ? ' ' + n : ' (' + n + ')';
         const stem = u.cutUtf16(leaf, room - suffix.length).replace(/[. ]+$/, '') + label;
         const slot = suffix.length + ':' + fold(dir + stem) + '\0' + fold(ext);
         const next = cursors.get(slot);

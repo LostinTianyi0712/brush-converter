@@ -81,8 +81,9 @@
 
     const name = String(props['display-name'] || (fileName || '').replace(/\.[^.]+$/, '') || 'infinite painter brush');
     const sizeRaw = num(stroke, ['paint-size'], 0);
-    const sizeMax = num(stroke, ['size-maximum'], 0);
-    let sizePx = sizeRaw > 0 ? sizeRaw : (sizeMax > 0 ? sizeMax : 40);
+    /* size-maximum 是尺寸倍数（写侧 322 行保留不映射），不是像素兜底：
+       paint-size 缺失/≤0 时用默认像素尺寸，不能把 1~3 倍当成 1~3px 笔刷。 */
+    let sizePx = sizeRaw > 0 ? sizeRaw : 40;
     // very large values are likely relative units; clamp to sane brush px
     sizePx = clamp(sizePx, 1, 2000);
     let spacing = num(head, ['spacing'], 0.1);
@@ -317,6 +318,9 @@
       if (!props[section] || typeof props[section] !== 'object') props[section] = defaultProps()[section];
     }
     props['display-name'] = String(brush.name || 'brush');
+    if (brush.textureDepth !== undefined && Number.isFinite(Number(brush.textureDepth))) {
+      props['texture-properties']['structure'] = clamp(Number(brush.textureDepth), 0, 1);
+    }
     const sizePx = clamp(brush.sizePx || 16, 1, 2000);
     props['stroke-properties']['paint-size'] = sizePx;
     /* size-maximum 是「最大尺寸倍数」，本工具不映射它：

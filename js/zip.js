@@ -9,6 +9,40 @@
     return bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 3 || bytes[2] === 5 || bytes[2] === 7);
   }
 
+  // PKWARE APPNOTE §4.6.9: when a legacy header name also has a valid
+  // Info-ZIP Unicode Path, keep its Unicode spelling. Trust the central
+  // directory only; a stale CRC must not change an entry's name.
+  function entryName(bytes, dv, start, nameLen, extraLen, flags) {
+    const nameEnd = start + nameLen, end = nameEnd + extraLen;
+    const raw = bytes.subarray(start, nameEnd);
+    const headerName = () => util.utf8Decode(raw);
+    if (flags & 0x0800) return headerName();
+    let candidate, nameCrc;
+    for (let p = nameEnd; p < end;) {
+      if (p + 4 > end) return headerName();
+      const id = dv.getUint16(p, true), len = dv.getUint16(p + 2, true);
+      p += 4;
+      if (p + len > end) return headerName();
+      if (id === 0x7075 && len > 5 && bytes[p] === 1) {
+        if (nameCrc === undefined) nameCrc = util.crc32(raw);
+        if (dv.getUint32(p + 1, true) === nameCrc) {
+          const u = bytes.subarray(p + 5, p + len);
+          const decoded = util.utf8Decode(u), encoded = util.utf8Encode(decoded);
+          // Require a faithful UTF-8 decode (including in legacy WebViews),
+          // and do not change directory markers or introduce control bytes.
+          if (decoded && !/[\x00-\x1f\x7f\ud800-\udfff]/u.test(decoded) &&
+              decoded.endsWith('/') === (raw[raw.length - 1] === 0x2f) &&
+              encoded.length === u.length && !encoded.some((byte, i) => byte !== u[i])) {
+            if (candidate !== undefined && candidate !== decoded) return headerName();
+            candidate = decoded;
+          }
+        }
+      }
+      p += len;
+    }
+    return candidate === undefined ? headerName() : candidate;
+  }
+
   /* List entries: [{name, data(), size, dir}] */
   function read(bytes) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -60,7 +94,7 @@
       if (p + 46 + nameLen + extraLen + commentLen > cdEnd) throw new Error('ZIP 中央目录条目长度异常');
       if (compSize === 0xffffffff || size === 0xffffffff || localOff === 0xffffffff) throw new Error('暂不支持 ZIP64 条目');
       const crc = le32(p + 16);
-      const name = util.utf8Decode(bytes.subarray(p + 46, p + 46 + nameLen));
+      const name = entryName(bytes, dv, p + 46, nameLen, extraLen, flags);
       entries.push({ name, flags, method, compSize, size, localOff, crc, dir: name.endsWith('/') });
       p += 46 + nameLen + extraLen + commentLen;
     }

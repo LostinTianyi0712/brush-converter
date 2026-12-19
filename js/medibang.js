@@ -15,6 +15,15 @@
 
   function u32(b, o) { return (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0; }
   function le32(n) { return new Uint8Array([n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >>> 24) & 0xff]); }
+  /* 材质图的实际用途是笔刷图章/预览；限制单张像素数与单块边长，
+     防止伪造 XML 尺寸或伪造 tileSize 让解压流无限膨胀。 */
+  const MAX_IMAGE_SIDE = 16384;
+  const MAX_TILE = 4096;
+  const MAX_PIXELS = 4096 * 4096;
+  function validImageDims(w, h) {
+    return Number.isSafeInteger(w) && Number.isSafeInteger(h) && w > 0 && h > 0 &&
+      w <= MAX_IMAGE_SIDE && h <= MAX_IMAGE_SIDE && w * h <= MAX_PIXELS;
+  }
 
   function isMdp(bytes) {
     if (!bytes || bytes.length < 24) return false;
@@ -51,6 +60,10 @@
       let p = 8;
       let ok = true;
       let tileSize = 0;
+      const declaredTile = u32(data, 4);
+      const tileLimit = declaredTile > 0 && declaredTile <= MAX_TILE
+        ? declaredTile * declaredTile * 4 : MAX_TILE * MAX_TILE * 4;
+      let totalRaw = 0;
       for (let i = 0; i < maybeCount; i++) {
         if (p + 16 > data.length) { ok = false; break; }
         const col = u32(data, p);
@@ -58,12 +71,14 @@
         const compLen = u32(data, p + 12);
         if (!compLen || p + 16 + compLen > data.length) { ok = false; break; }
         let raw;
-        try { raw = zlib.inflate(data.subarray(p + 16, p + 16 + compLen)); } catch (e) { ok = false; break; }
+        try { raw = zlib.inflateLimited(data.subarray(p + 16, p + 16 + compLen), tileLimit); } catch (e) { ok = false; break; }
         if (raw.length % 4 !== 0) { ok = false; break; }
         const px = Math.round(Math.sqrt(raw.length / 4));
-        if (px * px * 4 !== raw.length) { ok = false; break; }
+        if (!px || px > MAX_TILE || px * px * 4 !== raw.length) { ok = false; break; }
         if (!tileSize) tileSize = px;
         if (px !== tileSize) { ok = false; break; }
+        totalRaw += raw.length;
+        if (totalRaw > MAX_PIXELS * 4) { ok = false; break; }
         tiles.push({ col: col, row: row, raw: raw });
         p += 16 + compLen;
         p = (p + 3) & ~3;
@@ -71,42 +86,51 @@
       if (ok && tiles.length === maybeCount && tileSize) {
         let width = xmlInfo && xmlInfo.width ? xmlInfo.width : 0;
         let height = xmlInfo && xmlInfo.height ? xmlInfo.height : 0;
-        for (const t of tiles) {
+        if (!validImageDims(width || 1, height || 1)) ok = false;
+        for (const t of ok ? tiles : []) {
           const needW = (t.col + 1) * tileSize, needH = (t.row + 1) * tileSize;
+          if (!Number.isSafeInteger(needW) || !Number.isSafeInteger(needH) ||
+              needW > MAX_IMAGE_SIDE || needH > MAX_IMAGE_SIDE) { ok = false; break; }
           if (needW > width) width = needW;
           if (needH > height) height = needH;
         }
-        width = Math.ceil(width / tileSize) * tileSize;
-        height = Math.ceil(height / tileSize) * tileSize;
-        const rgba = new Uint8Array(width * height * 4);
-        for (const t of tiles) {
-          for (let y = 0; y < tileSize; y++) {
-            const dy = t.row * tileSize + y;
-            if (dy >= height) break;
-            const srcRow = y * tileSize * 4;
-            const dstRow = (dy * width + t.col * tileSize) * 4;
-            rgba.set(t.raw.subarray(srcRow, srcRow + tileSize * 4), dstRow);
-          }
+        if (ok) {
+          width = Math.ceil(width / tileSize) * tileSize;
+          height = Math.ceil(height / tileSize) * tileSize;
+          if (!validImageDims(width, height)) ok = false;
         }
-        return { w: width, h: height, rgba: rgba, tiled: true };
+        if (ok) {
+          const rgba = new Uint8Array(width * height * 4);
+          for (const t of tiles) {
+            for (let y = 0; y < tileSize; y++) {
+              const dy = t.row * tileSize + y;
+              if (dy >= height) break;
+              const srcRow = y * tileSize * 4;
+              const dstRow = (dy * width + t.col * tileSize) * 4;
+              rgba.set(t.raw.subarray(srcRow, srcRow + tileSize * 4), dstRow);
+            }
+          }
+          return { w: width, h: height, rgba: rgba, tiled: true };
+        }
       }
     }
     // plain bin: zlib of a full RGBA image
     try {
-      const raw = zlib.inflate(data);
       const info = xmlInfo || {};
       let w = info.width || 0, h = info.height || 0;
-      if (!w || !h) {
-        w = Math.round(Math.sqrt(raw.length / 4));
-        h = w;
+      if (w > 0 && h > 0) {
+        /* XML 已声明画布时以它为唯一尺寸：解压前按期望字节数限流，
+           解压后长度不符直接拒绝（不得再用平方反推把伪造尺寸“猜”成合法）。 */
+        if (!validImageDims(w, h)) return null;
+        const expected = w * h * 4;
+        const raw = zlib.inflateLimited(data, expected);
+        if (!raw || raw.length !== expected) return null;
+        return { w: w, h: h, rgba: new Uint8Array(raw), tiled: false };
       }
-      if (raw.length !== w * h * 4) {
-        // try square fallback
-        const side = Math.round(Math.sqrt(raw.length / 4));
-        if (side * side * 4 !== raw.length) return null;
-        w = side; h = side;
-      }
-      return { w: w, h: h, rgba: new Uint8Array(raw), tiled: false };
+      const raw = zlib.inflateLimited(data, MAX_PIXELS * 4);
+      const side = Math.round(Math.sqrt(raw.length / 4));
+      if (!validImageDims(side, side) || side * side * 4 !== raw.length) return null;
+      return { w: side, h: side, rgba: new Uint8Array(raw), tiled: false };
     } catch (e) {
       return null;
     }
@@ -262,14 +286,15 @@
       t = setAttr(t, 'bin', thumbBin);
       return t;
     });
-    let firstLayer = true;
+    /* 写侧只生成一个 layerBin + thumbBin（encodeTiled 分块数据）。多 <Layer> 源里
+       只改首层会让其余层继续引用不存在的旧 PAC 段；所有层统一指向新 bin，
+       尺寸/类型/存储方式都随新数据更新（与 buildXml 的 binType="2" 一致）。 */
     xml = xml.replace(/<Layer\b[^>]*\/?>/g, function (tag) {
-      if (!firstLayer) return tag;
-      firstLayer = false;
       let t = tag;
       t = setAttr(t, 'width', width);
       t = setAttr(t, 'height', height);
       t = setAttr(t, 'type', '32bpp');
+      t = setAttr(t, 'binType', '2');
       t = setAttr(t, 'bin', layerBin);
       return t;
     });

@@ -20,7 +20,7 @@
     return v;
   }
 
-  function parseRaw(bytes) {
+  function parseRaw(bytes, opts) {
     if (bytes.length < 40 || util().ascii(bytes, 0, 8) !== 'bplist00') throw new Error('不是二进制 plist');
     const trailerOff = bytes.length - 32;
     const offsetSize = bytes[trailerOff + 6];
@@ -181,7 +181,12 @@
 
     const top = readObject(topObject, 0);
     const objectsRef = rawGet(top, '$objects');
-    if (objectsRef === undefined) throw new Error('plist 缺少 $objects');
+    // A plain binary plist (e.g. a binary brushset.plist) has no NSKeyedArchiver
+    // $objects wrapper; resolve the top dictionary directly when asked.
+    if (objectsRef === undefined) {
+      if (opts && opts.plain) return resolve(top, 0, new Set());
+      throw new Error('plist 缺少 $objects');
+    }
     objectsRaw = readObject(objectsRef, 0);
     if (!objectsRaw || !objectsRaw.$array) throw new Error('$objects 结构异常');
     let rootVal;
@@ -198,7 +203,7 @@
   function isBinaryPlist(bytes) { return bytes.length >= 8 && util().ascii(bytes, 0, 6) === 'bplist'; }
   function unarchive(bytes) { return parseRaw(bytes); }
 
-  const api = { isBinaryPlist, parse: parseRaw, unarchive };
+  const api = { isBinaryPlist, parse: parseRaw, parsePlain: function (bytes) { return parseRaw(bytes, { plain: true }); }, unarchive };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { plist: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

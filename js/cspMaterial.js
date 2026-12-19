@@ -242,8 +242,8 @@
     function attach(image,kind){
       const material=make(image,options.name+(kind==='texture'?'_纹理':''),{source:options.source,stats:options.stats});
       materials.push({rowid:materials.length+1,values:[null,0,material.path,0,material.data,material.catalog,null]});
-      if(kind==='tip'){params.BrushUsePatternImage=1;params.BrushPatternImageArray=material.ref;params.BrushChangePatternColor=1;}
-      else {params.TextureImage=material.ref;params.TextureDensity=options.textureDensity===undefined?100:options.textureDensity;params.TextureScale2=options.textureScale===undefined?100:options.textureScale;params.TextureReverseDensity=0;}
+      if(kind==='tip'){params.BrushUsePatternImage=1;params.BrushPatternImageArray=material.ref;if(params.BrushChangePatternColor!==0)params.BrushChangePatternColor=1;}
+      else {params.TextureImage=material.ref;params.TextureDensity=options.textureDensity===undefined?100:options.textureDensity;params.TextureScale2=options.textureScale===undefined?100:options.textureScale;params.TextureReverseDensity=options.textureInverted===true?1:0;}
     }
     if(options.tip)attach(options.tip,'tip');if(options.texture)attach(options.texture,'texture');
     return writer.buildSut(seed.get('sut'),{params:params,nodeName:options.name,managerParams:options.managerParams,tableRows:{MaterialFile:materials}});
