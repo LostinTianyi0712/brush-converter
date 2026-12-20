@@ -1534,16 +1534,33 @@
 
     // Only fresh, ordinary BRU primary brushes. Native archive/carry and dual
     // routes need their own validation. A round-trip backup is not an engine control.
+    function freshBruForPc(b) {
+      return b.source === 'bru' && b._rawMeta && !b._pcScalar && !b._rawArchive && !b._nativeArchiveBackup &&
+        !b._nativeArchiveRestore && !b._procreateDualBridge && !b._procreateDualBridgeInvalid &&
+        b.dynamicsGlazedFlow === undefined;
+    }
+
     function plainBruForPc(b) {
-      return b.source === 'bru' && b._rawMeta && !b.dualOn && !b.dualSubBrush && !b.bruDualRefUuid &&
-        !b._pcScalar && !b._rawArchive && !b._nativeArchiveBackup && !b._nativeArchiveRestore &&
-        !b._procreateDualBridge && !b._procreateDualBridgeInvalid && b.dynamicsGlazedFlow === undefined;
+      return freshBruForPc(b) && !b.dualOn && !b.dualSubBrush && !b.bruDualRefUuid;
+    }
+
+    // The explicit all-pressure option replaces the real BRU size gain in the
+    // dual primary.  Test the same brush under auto to distinguish a preserved
+    // native gain from unknown, saturated, legacy, or already overridden data.
+    function bruPcForcedDualSize(b, opts) {
+      const forced = opts?.pressure === true || (opts?.pressure === undefined && opts?.pressureMode === 'on');
+      return forced && freshBruForPc(b) && b.dualOn === true && b.bruDualRefUuid &&
+        b.dualSubBrush?.source === 'bru' && b.dualBrush?.enabled !== false &&
+        procreate.bruPencilSizeGain(b, {...opts, pressure:undefined, pressureMode:'auto'}) !== undefined;
     }
 
     function bruPcPressureWarnings(list, target, opts) {
       if ((target !== 'brush' && target !== 'brushset') ||
           (opts && (opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off')))) return [];
-      const fields = new Set();
+      const fields = new Set(), warnings = [];
+      if (list.some(b => bruPcForcedDualSize(b, opts))) {
+        warnings.push('画世界 → Procreate：双笔主笔的大小压感影响在「全部开启」时改为 100%，未保留原强度。若要保留源强度，请改回「自动」。');
+      }
       for (const b of list) {
         if (!plainBruForPc(b)) continue;
         if (pressureSizeOn(b) && b.minSizeRatio < 1 && b.bruPressureSizeInfluence < 100 &&
@@ -1553,8 +1570,9 @@
           if (b.bruPressureFlowInfluence < 100) fields.add('流量压力影响');
         }
       }
-      return fields.size ? ['画世界 → Procreate：' + [...fields].join(' / ') +
-        '只保存在 BrushConv 回转数据中，未单独写入原生压感。请保留原 BRU，导入后试画轻重笔。'] : [];
+      if (fields.size) warnings.push('画世界 → Procreate：' + [...fields].join(' / ') +
+        '只保存在 BrushConv 回转数据中，未单独写入原生压感。请保留原 BRU，导入后试画轻重笔。');
+      return warnings;
     }
 
     function brushLossReport(brushList, targets, opts, summary) {
@@ -1601,6 +1619,7 @@
         kbundle: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','散布','纹理','压感尺寸','压感不透明度','混色/涂抹','颜色动态'],
         gbr: ['尺寸','间距'], gih: ['尺寸','间距'],
         myb: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','硬度','最小直径','最小不透明度','大小随机','散布','压感尺寸','压感不透明度','混色/涂抹','颜色动态'],
+        ibispaint: ['尺寸','间距','角度','不透明度','流量','最小直径','最小不透明度','大小随机','角度随机','散布','压感尺寸','压感不透明度','锥度','湿边','混色/涂抹'],
         painter: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','大小随机','散布'], sai2: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','压感尺寸','压感不透明度','大小随机','角度随机','散布','散布数量','数量随机','圆度随机','湿边','混色/涂抹','颜色动态','前背景色随机','色相随机','饱和度随机','亮度随机','平滑','纹理深度'], png: ['尺寸','间距','角度','圆度','不透明度'],
         medibang: ['尺寸','不透明度','最小直径','压感尺寸','压感不透明度'], mbini: ['尺寸','不透明度','最小直径','压感尺寸','压感不透明度'],
         gobrush: ['尺寸','间距','水平翻转','垂直翻转','不透明度','最小直径','最小不透明度','流量','散布','大小随机','纹理','压感尺寸','压感不透明度','锥度','锥度起笔长度','锥度收笔长度','平滑','湿边','颜色动态','双笔刷'],
@@ -1615,6 +1634,7 @@
         gbr: 'GBR 保存笔尖图像，v2 单元头记录整数间距，不保存独立硬度',
         gih: '完整原管道整包导出可保留选帧方式；按支导出或只选部分会拆分。GIH 不保存独立硬度',
         myb: '当前MyPaint导出不写入自定义采样笔尖、双笔或纹理图；速度/倾斜未映射',
+        ibispaint: '爱笔思画无模板 .ipv 导出笔尖图（最大 512px 灰阶）与 26 项试画参数（含压感/速度动态、起收笔与时间、水彩混色/湿度/涂抹、抖动）；返回图库时触发官方原创图案上传并可注册为自定义笔刷；自定义纹理另存为 *_纹理.ipv；双笔刷暂未写入',
         painter: 'Painter写出基础XML和有损JPEG笔尖；独立材质及复杂引擎未还原',
         sai2: 'SAI2输出 SAIv2/settings 目录树（拖进去即用）；参数记录仅为兼容文本，新版原生.saitdat工具预设尚未验证',
         png: 'PNG 只导出笔尖图 + 参数文本',

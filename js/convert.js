@@ -43,6 +43,7 @@
   const gobrushWrite = isNode ? require('./gobrushWrite.js') : root.BC.gobrushWrite;
   const sai2 = isNode ? require('./sai2.js') : root.BC.sai2;
   const infpainter = isNode ? require('./infpainter.js') : root.BC.infpainter;
+  const ibispaint = isNode ? require('./ibispaint.js') : root.BC.ibispaint;
 
   function pressureSizeOn(brush) {
     return brush.pressureSize === undefined ? !!brush.pressure : !!brush.pressureSize;
@@ -453,6 +454,7 @@
     if (krita && safe(function () { return krita.isKpp(bytes); })) return 'kpp';
     if (gimp && safe(function () { return gimp.isGbr(bytes); })) return /.gih$/i.test(lower) ? 'gih' : 'gbr';
     if (mypaint && safe(function () { return mypaint.isMyb(bytes); })) return 'myb';
+    if (ibispaint && safe(function () { return ibispaint.isIpv(bytes); })) return 'ibispaint';
     if (lower.endsWith('.brushlibrary')) return safe(() => painterLibraryXml(bytes)) ? 'painter' : null;
     if (genericBrush && safe(function () { return genericBrush.isPainterXml(bytes); })) return 'painter';
     // extension fallbacks
@@ -469,6 +471,7 @@
     if (lower.endsWith('.mtd')) return 'mtd';
     if (lower.endsWith('.gobrush') || lower.endsWith('.gobrushes')) return 'gobrush';
     if (lower.endsWith('.prbr')) return 'prbr';
+    if (lower.endsWith('.ipv')) return 'ibispaint';
     return null;
   }
 
@@ -482,6 +485,7 @@
       gbr: 'GIMP GBR',
       gih: 'GIMP GIH',
       myb: 'MyPaint MYB',
+      ibispaint: '爱笔思画 IPV',
       painter: 'Corel Painter',
       mdp: 'MediBang MDP',
       prbr: 'Infinite Painter PRBR',
@@ -878,6 +882,8 @@
       result = gimp.parseGih(bytes, name);
     } else if (kind === 'myb') {
       result = mypaint.parseMyb(bytes, name);
+    } else if (kind === 'ibispaint') {
+      result = ibispaint.parseIpv(bytes, name);
     } else if (kind === 'painter') {
       if (zip.isZip(bytes)) {
         result = painterlib.parseLibrary(bytes, name);
@@ -8382,6 +8388,49 @@ function makeBruPack(brushList, opts) {
     return { bytes: gimp.writeGbr(Object.assign({}, b2, { name })), count: 1 };
   }
 
+  /** Convert one brush to an ibisPaint .ipv brush pattern artwork (template-free). */
+  function prepareIbisPaintBrush(brush, opts) {
+    const b = withTipRGBA(withExportSettings(brush, opts), opts);
+    let textureImg = null;
+    if (b.hasTexture) {
+      const tg = textureGray(b);
+      if (tg && tg.w > 0 && tg.h > 0 && tg.gray) {
+        const alpha = new Uint8Array(tg.w * tg.h);
+        for (let i = 0; i < alpha.length; i++) alpha[i] = 255 - tg.gray[i];
+        textureImg = { w: tg.w, h: tg.h, data: alpha };
+      } else if (b.textureImg) {
+        textureImg = b.textureImg;
+      }
+    }
+    return Object.assign({}, b, {
+      textureImg: textureImg,
+      // textureGray already applied effective inversion; do not invert twice.
+      textureInverted: false
+    });
+  }
+
+  function makeIbisPaintIpv(brush, opts) {
+    opts = opts || {};
+    const b = prepareIbisPaintBrush(brush, opts);
+    const maxSize = Math.min(opts.maxTipSize || 2048, 512);
+    const bytes = ibispaint.writeIpv(b, Object.assign({}, opts, { maxSize: maxSize }));
+    return { bytes: bytes, count: 1, ext: '.ipv', warnings: [] };
+  }
+
+  function makeIbisPaintPack(brushList, opts) {
+    opts = opts || {};
+    const list = (Array.isArray(brushList) ? brushList : [brushList]).map(function (b) {
+      return prepareIbisPaintBrush(b, opts);
+    });
+    const maxSize = Math.min(opts.maxTipSize || 2048, 512);
+    const pack = ibispaint.writeIpvPack(list, Object.assign({}, opts, { maxSize: maxSize }));
+    const warnings = [];
+    if (pack.textureCount > 0) {
+      warnings.push('爱笔思画 .ipv 导出已将 ' + pack.textureCount + ' 份自定义纹理另存为 *_纹理.ipv：请先在爱笔思画中打开纹理作品并返回图库完成注册，再在笔刷纹理中选用。');
+    }
+    return Object.assign({}, pack, { warnings: warnings });
+  }
+
   /** Convert one brush to a MyPaint .myb file. */
   function makeMyb(brush, opts) {
     opts = opts || {};
@@ -9319,7 +9368,7 @@ Write-Host 'restart MediBang Paint Pro'
     return brushes.map((b, i) => nextName(sanitizeName(b.name, i)));
   }
 
-  const api = { bruGroupPrefixesSupported:true, bruMultiParentSupported:true, planBruGrouping, groupBrushBuckets, detect, parseFile, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync, makeGbr, makeMyb, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
+  const api = { bruGroupPrefixesSupported:true, bruMultiParentSupported:true, planBruGrouping, groupBrushBuckets, detect, parseFile, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync, makeGbr, makeMyb, makeIbisPaintIpv, makeIbisPaintPack, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
   api.abrGroupPrefixesSupported = true;
   api.abrMaxGroupDepth = abrMaxGroupDepth;
   /* 写出口统一过一遍数值卫生（见 sanitizeBrushNumbers）。包装不改变函数签名：
@@ -9327,7 +9376,7 @@ Write-Host 'restart MediBang Paint Pro'
      只有真的钳制过才替换参数并附加 warnings，合法样本走原路径零影响。 */
   const GUARDED_WRITERS = ['makeBru', 'makeBruPack', 'makeBruPackAsync', 'makeBruDualPair', 'makeAbrPack', 'makeAbrPackAsync', 'makeTplPack',
     'makeUdongmanPack', 'makeUdongmanSutPack', 'makeUdongmanMtdPack', 'makePatternFile', 'makeTexturePng',
-    'makeProcreateBrush', 'makeProcreateBrushset', 'makeProcreateBrushsetAsync', 'makeProcreateLibraryAsync', 'makeGbr', 'makeMyb', 'makeKpp', 'makeGih', 'makeGihFiles',
+    'makeProcreateBrush', 'makeProcreateBrushset', 'makeProcreateBrushsetAsync', 'makeProcreateLibraryAsync', 'makeGbr', 'makeMyb', 'makeIbisPaintIpv', 'makeIbisPaintPack', 'makeKpp', 'makeGih', 'makeGihFiles',
     'makePainter', 'makeMdp', 'makeMediBangBrush', 'makeMediBangIniPack', 'makeIpcfg', 'makePrbr',
     'makeGoPaintAbr', 'makeGoPaintBrush', 'makeGoPaintSet', 'makeGoPaintGroup',
     'makeSai2Files', 'makeSai2Pack', 'makeKritaBundle', 'makeTipPng', 'makeTipPngPack'];

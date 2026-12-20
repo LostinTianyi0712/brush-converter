@@ -400,6 +400,33 @@
     }
   });
 
+  /* ibisPaint 14.1.8 实测标定画布混合模式（第702-703轮，仅收录原生实测枚举，不外推） */
+  const IBIS_BLEND_TO_CODE = {
+    normal: 0,
+    add: 1, linear_dodge: 1, lineardodge: 1, plus: 1,
+    multiply: 2,
+    screen: 9,
+    darken: 13,
+    color_burn: 14, colorburn: 14
+  };
+  const IBIS_CODE_TO_BLEND = {
+    0: 'normal',
+    1: 'add',
+    2: 'multiply',
+    9: 'screen',
+    13: 'darken',
+    14: 'colorBurn'
+  };
+  ir.IBIS_BLEND = Object.freeze({
+    toCode: function (name) {
+      const k = String(name || '').toLowerCase().replace(/[\s-]+/g, '');
+      return IBIS_BLEND_TO_CODE[k] !== undefined ? IBIS_BLEND_TO_CODE[k] : 0;
+    },
+    fromCode: function (code) {
+      return IBIS_CODE_TO_BLEND[code] || 'normal';
+    }
+  });
+
   if (typeof module !== 'undefined' && module.exports && typeof process !== 'undefined') module.exports = ir;
   else root.BC = Object.assign(root.BC || {}, { ir: ir });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

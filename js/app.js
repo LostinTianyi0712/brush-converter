@@ -856,6 +856,7 @@
       gbr: 'GIMP GBR',
       gih: 'GIMP GIH',
       myb: 'MyPaint MYB',
+      ibispaint: '爱笔思画 IPV',
       painter: 'Corel Painter',
       painterlib: 'Painter 笔刷库',
       mdp: 'MediBang MDP',
@@ -1962,6 +1963,7 @@
       case 'kbundle': return 'Krita笔刷';
       case 'gbr': case 'gih': return 'GIMP笔刷';
       case 'myb': return 'MyPaint笔刷';
+      case 'ibispaint': return '爱笔思画笔刷';
       case 'painter': return 'Painter笔刷';
       case 'gopaint': case 'gopaint_set': return '天生会画笔刷';
       case 'medibang': case 'mbini': return 'MediBang笔刷';
@@ -2735,6 +2737,10 @@
             } else if (fmt === 'painter') {
               const made = BC.convert.makePainter(list, commonOpts(rec), sourceName);
               outFiles.push({ name: uniqueFile(base, '.brushcategory'), data: made.bytes });
+            } else if (fmt === 'ibispaint') {
+              const made = BC.convert.makeIbisPaintPack(list, commonOpts(rec));
+              outFiles.push({ name: uniqueFile(base, made.ext || '.ipv'), data: made.bytes });
+              for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
             } else if (fmt === 'mbini') {
               for (const b of list) {
                 const made = BC.convert.makeMediBangIniPack([b], commonOpts(rec));
@@ -3140,6 +3146,7 @@
               : fmt === 'brush' ? BC.convert.makeProcreateBrush(b, co)
               : fmt === 'gbr' ? BC.convert.makeGbr(b, co)
               : fmt === 'myb' ? BC.convert.makeMyb(b, co)
+              : fmt === 'ibispaint' ? BC.convert.makeIbisPaintPack([b], co)
               : fmt === 'sai2' ? BC.convert.makeSai2Pack([b], co)
               : fmt === 'kbundle' ? BC.convert.makeKritaBundle([b], co)
               : fmt === 'gih' ? BC.convert.makeGih([b], co)
@@ -3149,6 +3156,7 @@
               : fmt === 'png' ? BC.convert.makeTipPng(b, co)
               : BC.convert.makeBru(b, co);
             const extOut = { painter: '.brushcategory', kbundle: '.bundle', sai2: '.zip', medibang: '.zip', mbini: '.zip',
+              ibispaint: made.ext || '.ipv',
               udongman: '.abr', udongman_sut: '.sut', udongman_mtd: '.mtd', gopaint: '.gobrush', gopaint_abr: '.abr', gopaint_set: '.gobrushes' }[fmt] || ('.' + fmt);
             outFiles.push({ name: uniqueFile(folder + base, extOut), data: made.bytes });
             if (fmt === 'bru') {
@@ -3922,7 +3930,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.180';
+const APP_VERSION = '2.8.181';
 /* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
    改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = false;
@@ -3935,6 +3943,7 @@ const UPDATE_ENABLED = false;
       '<div class="modal-body">本工具<b>免费发布</b>，获取地址：<br>' +
       '<a href="https://xhslink.cn/o/3oISiVWckx3" target="_blank" rel="noopener">小红书发布页</a>　' +
       '<a href="https://pan.quark.cn/s/378cf688a86b" target="_blank" rel="noopener">夸克网盘下载</a><br>' +
+      'GitHub：<a href="https://github.com/LostinTianyi0712" target="_blank" rel="noopener">LostinTianyi0712</a><br>' +
       'QQ：<b>941034827</b><br>' +
       '如付费获取，请联系商家退款。</div>' +
       '<div class="modal-thanks">特别感谢：<a href="https://github.com/tohsakarat/Brush-Converter" target="_blank" rel="noopener">tohsakarat / Brush-Converter</a>（提供了 PS6 文件格式规范与 ABR 参数解析参考，本项目仅参考其公开规范与思路，未使用其代码）</div>' +
