@@ -422,6 +422,8 @@
       </div>
       <div class="pt-right">
         <input id="brushSearch" class="pt-search" type="search" aria-label="搜索笔刷名称" placeholder="搜索笔刷" autocomplete="off">
+        <button id="btnGroupNew" type="button" class="btn tiny ghost" title="将当前勾选的笔刷归入新分组并命名">新建分组</button>
+        <button id="btnGroupRename" type="button" class="btn tiny ghost" title="重命名现有笔刷分组">分组改名</button>
         <button id="btnInvertSel" type="button" class="btn tiny ghost" title="反选当前列表中的笔刷">反选</button>
       </div>
     </div>
@@ -523,20 +525,6 @@
     </section>
     <div id="precheck" class="outpath" style="display:none"></div>
   </section>
-  <details class="glossary" id="brushTerms">
-    <summary><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 6C9 4 5 4 2 5v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1Zm0 0v14"/></svg>名词解释</summary>
-    <dl>
-      <div><dt>笔尖</dt><dd>笔印的形状，最大边长限制的是图片分辨率而不是线宽。</dd></div>
-      <div><dt>纹理</dt><dd>笔迹里的颗粒或纸纹。同一笔尖换种纹理，质感也会变。</dd></div>
-      <div><dt>间距</dt><dd>连续两个笔印相隔多远。调小更连贯，调大更像印章。</dd></div>
-      <div><dt>压感</dt><dd>用力轻重对粗细、浓淡等参数的影响。</dd></div>
-      <div><dt>流量</dt><dd>每次笔印带出的墨量。调低后，多次重叠才会变浓。</dd></div>
-      <div><dt>不透明度</dt><dd>笔迹遮住底色的程度。数值越低，底色越明显。</dd></div>
-      <div><dt>原生双笔</dt><dd>主笔和副笔分别保留，由目标软件一起绘制。</dd></div>
-      <div><dt>兼容合成</dt><dd>把两层笔尖合成一个，不能再分别调整主副笔。</dd></div>
-      <div><dt>烘焙</dt><dd>需要时把效果固定在笔尖图里，相应参数不能再单独调。</dd></div>
-    </dl>
-  </details>
   <div id="progress" class="progress hidden"><div class="bar"></div><span class="ptext"></span></div>
 </main>
 
@@ -545,7 +533,7 @@
     <div class="ul-head">发现新版本 <b id="ulVer"></b> · 任选一种方式获取</div>
     <div class="ul-btns">
       <button id="ulSite" type="button" class="btn ghost">GitHub 下载页</button>
-      <button id="ulBaidu" type="button" class="btn ghost">百度网盘（提取码 i782）</button>
+      <button id="ulBaidu" type="button" class="btn ghost">百度网盘（提取码 ykvp）</button>
       <button id="ulQuark" type="button" class="btn ghost">夸克网盘</button>
       <button id="ulQuarkCopy" type="button" class="btn ghost">复制夸克链接</button>
     </div>
@@ -909,6 +897,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
   </div>
   <div class="footer-tools" aria-label="实用操作">
     <button id="btnLog" class="btn ghost" title="导出本次运行日志">导出日志</button>
+    <button id="btnGlossary" type="button" class="btn ghost" title="查看笔刷参数名词解释">名词解释</button>
+    <button id="btnReward" type="button" class="btn ghost" title="查看微信赞赏码">赞赏码</button>
     <button id="btnCheckUpdate" type="button" class="btn ghost" title="检查更新" aria-label="检查更新"><span class="ico" aria-hidden="true">↻</span><span class="lbl">检查更新</span></button>
     <span id="ver"></span>
     <button id="btnUpdateGo" type="button" class="btn ghost" hidden>刷新页面</button>

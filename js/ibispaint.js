@@ -15,7 +15,7 @@
  *     off 480 watercolorMix, off 484 watercolorWet, off 488 watercolorDrag,
  *     off 492 speedThickness, off 496 speedOpacity,
  *     off 516 textureOpacity, off 524 minThickness, off 544 textureRef (16-byte key),
- *     off 568 blendMode (0=normal, 1=add, 2=multiply, 9=screen, 13=darken, 14=colorBurn),
+ *     off 568 blendMode (22 calibrated modes in ir.IBIS_BLEND: 0=normal..43=hardMix),
  *     off 576 outlineArea (double mode), off 632 outlineAngle (double mode, deg),
  *     off 648 textureLowerLimit, off 652 extFlags (0x200 | (decreaseOpacity ? 1 : 0)),
  *     off 716 startTime, off 720 endTime.

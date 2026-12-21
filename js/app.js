@@ -986,7 +986,7 @@
     // 原始字节只在解析时需要：释放它，几百支的批量解析能省下大量内存。
     // 内置资源引用需保留原始输入，后加载/换图库才能补回主副笔尖和纹理。
     const waitingShape = parsed.kind === 'procreate' && parsed.brushes.some(function (b) { return libraryResourceCount(b, true) > 0; });
-    rec.bytes = waitingShape && bytes ? bytes : null;
+    rec.bytes = (waitingShape || parsed.kind === 'pat') && bytes ? bytes : null;
   }
 
   /* 大文件用 Worker 解析（不卡界面）；失败自动回退到主线程分块解析 */
@@ -1762,6 +1762,52 @@
     return added;
   }
 
+  function reconcileCompanionPatterns() {
+    if (!BC.convert || typeof BC.convert.matchCompanionPatterns !== 'function') return null;
+    const abrRecs = state.files.filter(function (r) { return r && r.kind === 'abr' && Array.isArray(r.brushes) && r.brushes.length; });
+    const patRecs = state.files.filter(function (r) { return r && r.kind === 'pat' && r.bytes; });
+    if (!abrRecs.length || !patRecs.length) return null;
+    // 按相对目录分组匹配，保证 ZIP/文件夹导入时不跨子目录误借同名或同 ID 纹理；散文件同属根目录 '' 正常匹配
+    const dirKey = function (r) { return String((r && r.relDir) || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); };
+    const abrByDir = new Map(), patByDir = new Map();
+    abrRecs.forEach(function (r) { const k = dirKey(r); if (!abrByDir.has(k)) abrByDir.set(k, []); abrByDir.get(k).push(r); });
+    patRecs.forEach(function (r) { const k = dirKey(r); if (!patByDir.has(k)) patByDir.set(k, []); patByDir.get(k).push(r); });
+    let totalMatched = 0, totalLinked = 0;
+    const allMatchedPats = [];
+    abrByDir.forEach(function (abrs, k) {
+      const pats = patByDir.get(k);
+      if (!pats || !pats.length) return;
+      const r = BC.convert.matchCompanionPatterns(abrs, pats);
+      if (!r || (!r.matchedBrushes && !r.linkedBrushes)) return;
+      totalMatched += r.matchedBrushes || 0;
+      totalLinked += r.linkedBrushes || 0;
+      (r.matchedPats || []).forEach(function (pr) { if (allMatchedPats.indexOf(pr) < 0) allMatchedPats.push(pr); });
+    });
+    if (!totalMatched && !totalLinked) return { matchedBrushes: 0, linkedBrushes: 0, matchedPats: [] };
+    allMatchedPats.forEach(function (pr) {
+      if (!pr._autoPairedToAbr) {
+        pr._autoPairedToAbr = true;
+        if (Array.isArray(pr.brushes)) {
+          pr.brushes.forEach(function (b) { if (b) b.enabled = false; });
+        }
+        pr.warnings = pr.warnings || [];
+        const note = '已自动匹配到 ABR 纹理（默认不单独导出，如需当作笔尖可手动勾选）。';
+        if (pr.warnings.indexOf(note) < 0) pr.warnings.unshift(note);
+      }
+    });
+    // 把已自动匹配变灰的配套 PAT 沉到列表底部，让真正待导出的 ABR 笔刷组留在最前面
+    state.files.sort(function (a, b) {
+      const ap = a && a._autoPairedToAbr ? 1 : 0;
+      const bp = b && b._autoPairedToAbr ? 1 : 0;
+      return ap - bp;
+    });
+    render();
+    syncSelectionUI();
+    const count = totalMatched || totalLinked;
+    toast('已自动将配套 PAT 纹理匹配到 ' + count + ' 支 ABR 笔刷', 5000);
+    return { matchedBrushes: totalMatched, linkedBrushes: totalLinked, matchedPats: allMatchedPats };
+  }
+
   async function addFiles(fileList) {
     /* 两种输入：拖文件夹走 {file, relDir}；<input webkitdirectory> 用 webkitRelativePath */
     const arr = Array.from(fileList || []).map(function (x) {
@@ -1777,13 +1823,34 @@
     state.importing++;
     updateConvertButton();
     try {
-    for (const item of arr) {
-      const f = item.file;
+    // 散装多文件拆包自动合并（如 Procreate 散装解包、SAI2 散装 .ini+.bmp、Krita 散装 .kpp+.pat/.gbr）
+    let workList = arr.map(function (it) { return { file: it.file, name: it.file.name, relDir: it.relDir || '', bytes: null }; });
+    const hasSplitCandidates = workList.length >= 2 && workList.some(function (it) {
+      return /(?:^|\/)(?:brush\.archive|toolnrm)|\.(?:ini|bmp|kpp)$/i.test((it.relDir ? it.relDir + '/' : '') + it.name);
+    });
+    if (hasSplitCandidates && BC.convert && typeof BC.convert.mergeLooseSplitFiles === 'function') {
+      const totalLooseSize = workList.reduce(function (s, it) { return s + (it.file && it.file.size ? it.file.size : 0); }, 0);
+      if (totalLooseSize <= 80 * 1024 * 1024) {
+        const loaded = [];
+        for (const it of workList) {
+          if (token !== state.importToken) break;
+          const b = await readFileBytes(it.file).catch(function () { return null; });
+          loaded.push({ file: it.file, name: it.name, relDir: it.relDir, bytes: b });
+        }
+        if (token === state.importToken) {
+          const merged = BC.convert.mergeLooseSplitFiles(loaded);
+          workList = merged.items;
+          if (merged.mergedNotes && merged.mergedNotes.length) toast(merged.mergedNotes.join('；'), 5000);
+        }
+      }
+    }
+    for (const item of workList) {
+      const f = item.file || { name: item.name, path: null };
       // #262 用户点了「清空」/单卡✕：token 变了就停手，不再往新列表里 push
       if (token !== state.importToken) break;
       let rec = null;
       try {
-        const bytes = await readFileBytes(f).catch(function (e) { return null; });
+        const bytes = item.bytes || await readFileBytes(f).catch(function (e) { return null; });
         /* R202-04：读盘是外层第一个异步边界。清空可能就发生在这次等待里，
            那时 importToken 已经变了，后面再建卡/再展开 ZIP 都会把旧文件塞进新列表。 */
         if (token !== state.importToken) break;
@@ -1868,6 +1935,7 @@
         toast('导入失败：' + (e && e.message ? e.message : e), 6000);
       }
     }
+    if (token === state.importToken) reconcileCompanionPatterns();
     } finally {
       state.importing = Math.max(0, state.importing - 1);
       setProgress(null);
@@ -3927,10 +3995,145 @@
         toast('已反选（当前选中 ' + onCount + ' / ' + list.length + ' 支）');
       });
     }
+    const groupNewBtn = $('#btnGroupNew');
+    if (groupNewBtn) {
+      groupNewBtn.addEventListener('click', function () {
+        if (isBusy()) return;
+        const selected = [];
+        state.files.forEach(function (rec) {
+          (rec.brushes || []).forEach(function (b) {
+            if (b && b.enabled !== false) selected.push({ rec: rec, brush: b });
+          });
+        });
+        if (!selected.length) { toast('请先勾选至少一支笔刷'); return; }
+        const old = document.querySelector('.modal-backdrop');
+        if (old) old.remove();
+        const back = document.createElement('div');
+        back.className = 'modal-backdrop';
+        const card = document.createElement('div');
+        card.className = 'modal-card';
+        card.innerHTML =
+          '<h2>新建笔刷分组</h2>' +
+          '<div class="modal-body">当前已勾选 <b>' + selected.length + '</b> 支笔刷，将把它们归入新的分组：' +
+            '<div class="group-modal-field"><label for="gmNewName">新分组名称</label>' +
+            '<input id="gmNewName" type="text" maxlength="60" placeholder="输入分组名称"></div>' +
+            '<label class="group-modal-check"><input id="gmMoveOut" type="checkbox" checked> 从原分组移出（避免重复导出）</label>' +
+          '</div>' +
+          '<div class="modal-actions">' +
+            '<button type="button" class="btn ghost" data-close>取消</button>' +
+            '<button type="button" id="gmConfirmNew">确定新建</button>' +
+          '</div>';
+        back.appendChild(card);
+        document.body.appendChild(back);
+        const inp = card.querySelector('#gmNewName');
+        const usedNames = new Set(state.files.map(function (r) { return String(r.baseName || r.name || ''); }));
+        let defName = '自定义分组', idx = 1;
+        while (usedNames.has(defName)) { idx++; defName = '自定义分组 ' + idx; }
+        inp.value = defName;
+        inp.focus();
+        inp.select();
+        const close = function () { back.remove(); };
+        const submit = function () {
+          const title = String(inp.value || '').trim();
+          if (!title) { toast('请输入分组名称'); inp.focus(); return; }
+          const moveOut = !!(card.querySelector('#gmMoveOut') && card.querySelector('#gmMoveOut').checked);
+          const picked = selected.map(function (x) { return x.brush; });
+          const pickedSet = new Set(picked);
+          if (moveOut) {
+            state.files.forEach(function (rec) {
+              if (!Array.isArray(rec.brushes)) return;
+              rec.brushes = rec.brushes.filter(function (b) { return !pickedSet.has(b); });
+            });
+            state.files = state.files.filter(function (rec) {
+              return rec.error || rec.parsing || (Array.isArray(rec.brushes) && rec.brushes.length > 0);
+            });
+          }
+          const rec = makeRecord(title, null, '');
+          rec.baseName = title;
+          rec.kind = picked[0] && picked[0].source ? picked[0].source : 'custom';
+          rec.kindLabel = '自定义分组';
+          rec.brushes = picked.slice();
+          rec.warnings = [];
+          close();
+          render();
+          updateConvertButton();
+          toast('已将 ' + picked.length + ' 支笔刷归入新分组「' + title + '」', 4000);
+        };
+        card.querySelector('#gmConfirmNew').addEventListener('click', submit);
+        inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+        back.addEventListener('click', function (e) {
+          if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) close();
+        });
+      });
+    }
+    const groupRenameBtn = $('#btnGroupRename');
+    if (groupRenameBtn) {
+      groupRenameBtn.addEventListener('click', function () {
+        if (isBusy()) return;
+        const valid = state.files.filter(function (r) { return r && Array.isArray(r.brushes) && r.brushes.length; });
+        if (!valid.length) { toast('当前没有可改名的笔刷分组'); return; }
+        const old = document.querySelector('.modal-backdrop');
+        if (old) old.remove();
+        const back = document.createElement('div');
+        back.className = 'modal-backdrop';
+        const card = document.createElement('div');
+        card.className = 'modal-card';
+        card.innerHTML =
+          '<h2>分组改名</h2>' +
+          '<div class="modal-body">修改分组名称后，导出打包和文件命名将同步使用新名称：' +
+            '<div class="group-modal-list" id="gmRenameList"></div>' +
+          '</div>' +
+          '<div class="modal-actions">' +
+            '<button type="button" class="btn ghost" data-close>取消</button>' +
+            '<button type="button" id="gmConfirmRename">保存改名</button>' +
+          '</div>';
+        const listEl = card.querySelector('#gmRenameList');
+        const inputs = valid.map(function (rec) {
+          const row = document.createElement('div');
+          row.className = 'group-modal-row';
+          const inp = document.createElement('input');
+          inp.type = 'text';
+          inp.maxLength = 60;
+          inp.value = rec.baseName || String(rec.name || '').replace(/\.[^.]+$/, '');
+          const cnt = document.createElement('span');
+          cnt.className = 'gm-count';
+          cnt.textContent = rec.brushes.length + ' 支';
+          row.appendChild(inp);
+          row.appendChild(cnt);
+          listEl.appendChild(row);
+          return { rec: rec, inp: inp };
+        });
+        back.appendChild(card);
+        document.body.appendChild(back);
+        if (inputs[0]) { inputs[0].inp.focus(); inputs[0].inp.select(); }
+        const close = function () { back.remove(); };
+        const submit = function () {
+          let changed = 0;
+          inputs.forEach(function (pair) {
+            const next = String(pair.inp.value || '').trim();
+            const cur = pair.rec.baseName || String(pair.rec.name || '').replace(/\.[^.]+$/, '');
+            if (next && next !== cur) {
+              pair.rec.baseName = next;
+              pair.rec.name = next;
+              changed++;
+            }
+          });
+          close();
+          if (changed) {
+            render();
+            toast('已重命名 ' + changed + ' 个分组', 3000);
+          }
+        };
+        card.querySelector('#gmConfirmRename').addEventListener('click', submit);
+        back.addEventListener('click', function (e) {
+          if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) close();
+        });
+      });
+    }
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.182';
+const APP_VERSION = '2.8.183';
 /* 检查更新总开关：已开启（顶部横幅 + 公告式下载弹窗 + 底栏手动检查）；
    放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = true;
@@ -3942,7 +4145,7 @@ const UPDATE_ENABLED = true;
     return '<h2>公告</h2>' +
       '<div class="modal-body">本工具<b>免费发布</b>，获取地址：<br>' +
       '<a href="https://xhslink.cn/o/3oISiVWckx3" target="_blank" rel="noopener">小红书发布页</a>　' +
-      '<a href="https://pan.quark.cn/s/378cf688a86b" target="_blank" rel="noopener">夸克网盘下载</a><br>' +
+      '<a href="https://pan.quark.cn/s/2c3de2001a25" target="_blank" rel="noopener">夸克网盘下载</a><br>' +
       'GitHub：<a href="https://github.com/LostinTianyi0712" target="_blank" rel="noopener">LostinTianyi0712</a><br>' +
       'QQ：<b>941034827</b><br>' +
       '如付费获取，请联系商家退款。</div>' +
@@ -4002,6 +4205,57 @@ const UPDATE_ENABLED = true;
     });
   })();
   initNotice();
+
+  /* 底部「名词解释」与「赞赏码」弹窗（与公告并列，点开查看） */
+  (function initFooterModals() {
+    function openSimpleModal(html) {
+      const old = document.querySelector('.modal-backdrop');
+      if (old) old.remove();
+      const back = document.createElement('div');
+      back.className = 'modal-backdrop';
+      const card = document.createElement('div');
+      card.className = 'modal-card';
+      card.innerHTML = html;
+      back.appendChild(card);
+      document.body.appendChild(back);
+      back.addEventListener('click', function (e) {
+        if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) back.remove();
+      });
+    }
+    const gBtn = document.getElementById('btnGlossary');
+    if (gBtn) {
+      gBtn.addEventListener('click', function () {
+        openSimpleModal(
+          '<h2>名词解释</h2>' +
+          '<dl class="glossary-modal-list">' +
+            '<div><dt>笔尖</dt><dd>笔印的形状，最大边长限制的是图片分辨率而不是线宽。</dd></div>' +
+            '<div><dt>纹理</dt><dd>笔迹里的颗粒或纸纹。同一笔尖换种纹理，质感也会变。</dd></div>' +
+            '<div><dt>间距</dt><dd>连续两个笔印相隔多远。调小更连贯，调大更像印章。</dd></div>' +
+            '<div><dt>压感</dt><dd>用力轻重对粗细、浓淡等参数的影响。</dd></div>' +
+            '<div><dt>流量</dt><dd>每次笔印带出的墨量。调低后，多次重叠才会变浓。</dd></div>' +
+            '<div><dt>不透明度</dt><dd>笔迹遮住底色的程度。数值越低，底色越明显。</dd></div>' +
+            '<div><dt>原生双笔</dt><dd>主笔和副笔分别保留，由目标软件一起绘制。</dd></div>' +
+            '<div><dt>兼容合成</dt><dd>把两层笔尖合成一个，不能再分别调整主副笔。</dd></div>' +
+            '<div><dt>烘焙</dt><dd>需要时把效果固定在笔尖图里，相应参数不能再单独调。</dd></div>' +
+          '</dl>' +
+          '<div class="modal-actions"><button type="button" data-close>我知道了</button></div>'
+        );
+      });
+    }
+    const rBtn = document.getElementById('btnReward');
+    if (rBtn) {
+      rBtn.addEventListener('click', function () {
+        openSimpleModal(
+          '<h2>赞赏作者</h2>' +
+          '<div class="reward-modal-box">' +
+            '<img src="reward.jpg" alt="微信赞赏码">' +
+            '<p>本工具永久免费开源。如果帮到了你，欢迎微信扫码随缘赞赏支持作者继续维护（完全自愿）。</p>' +
+          '</div>' +
+          '<div class="modal-actions"><button type="button" data-close>我知道了</button></div>'
+        );
+      });
+    }
+  })();
 
   function initBrushStudio() {
     const convertTab = $('#workspaceConvert'), studioTab = $('#workspaceMake');
@@ -4970,9 +5224,9 @@ const UPDATE_ENABLED = true;
   function updateReload() { try { location.reload(); } catch (e) { /* 忽略 */ } }
   /* 网盘与 GitHub 下载源：发现新版本时通过公告式弹窗展示 */
   const PAN_URLS = {
-    baidu: 'https://pan.baidu.com/s/1E2cK7Dj3xeIZzEDhV7RidQ?pwd=i782',
-    baiduCode: 'i782',
-    quark: 'https://pan.quark.cn/s/378cf688a86b',
+    baidu: 'https://pan.baidu.com/s/18i_OApPdGxrISveMVE0tCg?pwd=ykvp',
+    baiduCode: 'ykvp',
+    quark: 'https://pan.quark.cn/s/2c3de2001a25',
     github: 'https://github.com/LostinTianyi0712/brush-converter/releases/latest'
   };
   let updateBannerDismissed = false;

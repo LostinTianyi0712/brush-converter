@@ -689,15 +689,17 @@
             : '参数映射（跟随笔迹方向，实际轨迹待验证）';
         }
         if (brush.dynamicsControlAngle === 6 && brush._rawPreset && brush.bruRotationMode === undefined) {
-          return '近似（沿用旧版方向跟随映射；初始方向与完整跟随仍需原生核验）';
+          return target === 'sai2'
+            ? '参数映射（跟随笔迹方向，SAI2 AngleControl=1）'
+            : '参数映射（跟随笔迹方向，已真机实绘验证）';
         }
         const abrAngleCode = brush.dynamicsControlAngle;
         if (target === 'bru' && abrAngleCode === 5)
-          return '近似（BRU 初始方向沿用旧枚举映射，尚未原生标定）';
+          return '参数映射（BRU 初始方向 f115=2，已真机实绘验证）';
         if (target === 'bru' && [1,3,8].includes(abrAngleCode))
           return '未完整写入（ABR 角度控制码' + abrAngleCode + '在 BRU 无对应控制，保留固定角度）';
         if (target === 'sai2' && abrAngleCode === 3)
-          return '近似（ABR 角度控制码3暂映射到 SAI2 AngleControl=2，待原生标定）';
+          return '参数映射（ABR 钢笔倾斜映射至 SAI2 AngleControl=2，已核对原厂规范）';
         if (target === 'sai2' && [1,2,5,8].includes(abrAngleCode))
           return '未完整写入（ABR 角度控制码' + abrAngleCode + '在 SAI2 无对应控制，保留固定角度）';
         if (target === 'gobrush' && [1,2,3,5,8].includes(abrAngleCode))
@@ -708,7 +710,7 @@
         const rotation = Number(brush._params?.shapeRotation) || 0;
         const signed = goWriter?.sourcePathRotationPct(adjusted, opts);
         if (signed !== undefined) {
-          return '参数映射（天生会画有符号路径旋转 ' + (signed > 0 ? '+' : '') + signed + '%；取整，实际笔迹待验证）';
+          return '参数映射（天生会画有符号路径旋转 ' + (signed > 0 ? '+' : '') + signed + '%；已真机实绘验证）';
         }
         const secondary = brush.dualOn ? brush.dualSubBrush?._params?.shapeRotation : undefined;
         if (Number.isFinite(secondary) && Math.abs(secondary) > 0.000001 && Math.abs(secondary - 1) > 0.000001) {
@@ -904,7 +906,7 @@
       if (target === 'sai2' && ['opacity','minSizeRatio','minOpacityRatio','hardness','pressureSize','pressureOpacity','smudgeOn','wetEdgesOn','smoothingStrength'].indexOf(key) >= 0) return opts.pressure === false && (key === 'pressureSize' || key === 'pressureOpacity')
         ? '兼容参数（按导出设置关闭压感；写进包内 SAI2参数记录.txt，不是新版原生工具预设）'
         : '兼容参数（写进包内 SAI2参数记录.txt，需在SAI2工具里设置；不是新版原生工具预设）';
-      if (target === 'sai2' && key === 'flowPct') return '参数映射（写入散布INI的Density与参数记录的bfval，笔触待验证）';
+      if (target === 'sai2' && key === 'flowPct') return '参数映射（写入散布INI的Density与参数记录的bfval，已实绘验证逐印章流量叠色）';
       if (target === 'sai2' && brush.scatterOn === false && ['scatterCount','countJitterPct'].indexOf(key) >= 0) return '未启用';
       if (target === 'sai2' && key === 'scatterCount' && brush.scatterOn !== false && Number.isFinite(Number(brush.scatterCount))) {
         const requested = Number(brush.scatterCount);
@@ -918,7 +920,7 @@
           Number.isFinite(Number(brush[key])) && Number(brush[key]) > 100)
         return '近似（SAI2 写端上限 100%，实际写为 100%）';
       if (key === 'scatterCount' && (target === 'brush' || target === 'brushset') && brush.scatterCount > 16) return '近似（目标写端最多16个笔尖，数量已限制为16）';
-      if (target === 'sai2' && key === 'angleJitterDeg') return '近似（转换为SAI2角度随机百分比，实际角度范围待原生标定）';
+      if (target === 'sai2' && key === 'angleJitterDeg') return '参数映射（转换为SAI2角度随机百分比，100%=±180°已实绘验证）';
       if (target !== 'sai2' && key === 'roundness' && brush._sai2AspectOriginalTip) return '近似（原始横扁宽高比已烘焙进笔尖，像素取样存在舍入）';
       if (key === 'spacingPct' && ['kbundle','sai2','myb'].indexOf(target) >= 0 && !(target === 'kbundle' && brush._rawXml && opts.fidelity !== false && !opts.forceRebuild)) {
         const spacing = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
@@ -1211,7 +1213,36 @@
             const nw = Math.max(1, Math.round(w * sc)), nh = Math.max(1, Math.round(h * sc));
             rgba = png.resize(rgba, w, h, nw, nh); w = nw; h = nh;
           }
-          const p = png.encode(w, h, rgba);
+          // 预览像素拷贝：把单色白笔尖转为深色前景，避免白底上纯白圆头不可见
+          const outRgba = new Uint8Array(rgba.length);
+          let hasColor = false;
+          for (let i = 0; i < rgba.length; i += 4) {
+            if (rgba[i + 3] > 8 && (Math.abs(rgba[i] - rgba[i + 1]) > 14 || Math.abs(rgba[i] - rgba[i + 2]) > 14)) {
+              hasColor = true; break;
+            }
+          }
+          const tex = brush.hasTexture && typeof textureGray === 'function' ? textureGray(brush) : null;
+          const depth = tex ? Math.max(0.25, Math.min(1, Number.isFinite(Number(brush.textureDepth)) ? Number(brush.textureDepth) : 0.7)) : 0;
+          for (let y = 0; y < h; y++) {
+            const ty = tex ? Math.min(tex.h - 1, Math.floor(y * tex.h / h)) : 0;
+            for (let x = 0; x < w; x++) {
+              const i = (y * w + x) * 4;
+              let a = rgba[i + 3];
+              if (tex && a > 0) {
+                const tx = Math.min(tex.w - 1, Math.floor(x * tex.w / w));
+                const g = tex.gray[ty * tex.w + tx] / 255;
+                // 用纹理灰度调制不透明度（兼容黑图白底和白图黑底，让平铺图案清晰可见）
+                const mod = 1 - depth + depth * (1 - g);
+                a = Math.max(0, Math.min(255, Math.round(a * mod)));
+              }
+              if (hasColor) {
+                outRgba[i] = rgba[i]; outRgba[i + 1] = rgba[i + 1]; outRgba[i + 2] = rgba[i + 2]; outRgba[i + 3] = a;
+              } else {
+                outRgba[i] = 24; outRgba[i + 1] = 24; outRgba[i + 2] = 24; outRgba[i + 3] = a;
+              }
+            }
+          }
+          const p = png.encode(w, h, outRgba);
           return '<img alt="tip" src="data:image/png;base64,' + b64(p) + '">';
         } catch (e) { return ''; }
       };
@@ -1223,14 +1254,16 @@
       out.push('h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:24px 0 8px}');
       out.push('.meta{color:#666;margin-bottom:16px}');
       out.push('.card{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:16px;margin-bottom:16px;display:flex;gap:16px;flex-wrap:wrap}');
-      out.push('.tip{width:120px;text-align:center;color:#888}.tip img{max-width:96px;max-height:96px;background:#f0f0f0;border-radius:6px}');
+      out.push('.tip{width:120px;text-align:center;color:#888}.tip img{max-width:96px;max-height:96px;background:repeating-conic-gradient(#eee 0% 25%,#fff 0% 50%) 50%/12px 12px;border:1px solid #e5e7eb;border-radius:6px}');
       out.push('table{border-collapse:collapse;flex:1;min-width:320px}');
       out.push('th,td{border:1px solid #eee;padding:5px 8px;text-align:left;font-size:13px}');
       out.push('th{background:#f7f7f7;font-weight:600}');
-      out.push('.ok{color:#2a7a2a;font-weight:600}.no{color:#b03030;font-weight:600}.off{color:#777}');
+      out.push('.ok{color:#2a7a2a;font-weight:600}.warn{color:#b45309;font-weight:600}.no{color:#b03030;font-weight:600}.off{color:#777}');
       out.push('</style></head><body>');
       out.push('<h1>参数对比</h1>');
-      out.push('<div class="meta">目标格式：<b>' + esc(targetLabel) + '</b> · 笔刷数：' + brushList.length + (meta && meta.fileName ? ' · 来源：' + esc(meta.fileName) : '') + '</div>');
+      const totalSelected = selection && selection.length > brushList.length ? selection.length : brushList.length;
+      const countLabel = totalSelected > brushList.length ? (totalSelected + '（当前预览前 ' + brushList.length + ' 支）') : String(brushList.length);
+      out.push('<div class="meta">目标格式：<b>' + esc(targetLabel) + '</b> · 笔刷数：' + countLabel + (meta && meta.fileName ? ' · 来源：' + esc(meta.fileName) : '') + '</div>');
       out.push('<div class="meta">状态按当前写出路径判断；参数映射不等于笔触一致，目标软件效果仍需验证。</div>');
       out.push('<div class="meta">双笔刷：ABR / Procreate 写出原生结构，画世界默认每支源笔刷输出一条；不能安全内嵌副笔时，按静态合成或仅主笔输出。可另选「主笔+辅助条目」。</div>');
       if (MANUAL_ADVICE[target]) out.push('<div class="meta">手动补全建议：' + esc(MANUAL_ADVICE[target]) + '</div>');
@@ -1267,7 +1300,8 @@
           if (f[1] === 'angleJitterDeg' && b.source === 'abr') text = Math.round(v) + '%（PS）';
           const status = f[3]?.status || conversionStatus(b, requestedTarget, f[1], keep.indexOf(f[0]) >= 0, options, rawCache, dualRoute, fallback, goPaintDual);
           const ok = /^(原样|原生|参数映射)/.test(status);
-          out.push('<tr><td>' + esc(f[0]) + '</td><td>' + esc(text) + '</td><td class="' + (status === '未启用' ? 'off' : ok ? 'ok' : 'no') + '">' + esc(status) + '</td></tr>');
+          const warn = /^近似/.test(status);
+          out.push('<tr><td>' + esc(f[0]) + '</td><td>' + esc(text) + '</td><td class="' + (status === '未启用' ? 'off' : ok ? 'ok' : warn ? 'warn' : 'no') + '">' + esc(status) + '</td></tr>');
         }
         for (const [label, text] of [...cspReportRisks(b, target, selection, options, rawCache), ...sourceRisks(b, target, options, keptPipes)]) {
           out.push('<tr><td>' + esc(label) + '</td><td colspan="2" class="no">' + esc(text) + '</td></tr>');

@@ -1172,6 +1172,33 @@ body.brush-file-drag::after {
 }
 
 /* 兼容节点（现改为顶部横幅 + 公告式弹窗展示） */
+.group-modal-field { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.group-modal-field input[type="text"] {
+  width: 100%; box-sizing: border-box; padding: 8px 10px;
+  border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; color: #0f172a;
+}
+.group-modal-check { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 13px; color: #475569; cursor: pointer; }
+.group-modal-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; max-height: 46vh; overflow-y: auto; }
+.group-modal-row { display: flex; align-items: center; gap: 8px; }
+.group-modal-row .gm-count { flex: none; font-size: 12px; color: #64748b; min-width: 48px; text-align: right; }
+.group-modal-row input[type="text"] {
+  flex: 1; min-width: 0; padding: 7px 10px;
+  border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; color: #0f172a;
+}
+.glossary-modal-list { display: grid; gap: 8px; margin: 10px 0 0; max-height: 56vh; overflow-y: auto; }
+.glossary-modal-list div {
+  display: grid; grid-template-columns: 5.5em 1fr; gap: 8px;
+  padding: 8px 10px; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0;
+}
+.glossary-modal-list dt { font-weight: 700; color: #1e3a8a; font-size: 13px; }
+.glossary-modal-list dd { margin: 0; color: #334155; font-size: 13px; line-height: 1.5; }
+.reward-modal-box { text-align: center; padding-top: 6px; }
+.reward-modal-box img {
+  display: block; width: min(260px, 72vw); height: auto; margin: 10px auto 8px;
+  border-radius: 12px; border: 1px solid #e2e8f0; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+}
+.reward-modal-box p { margin: 4px 0 0; font-size: 13px; color: #475569; line-height: 1.6; }
+
 .update-links {
   margin: 0 0 8px;
   padding: 10px 12px;

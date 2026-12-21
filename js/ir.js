@@ -400,22 +400,58 @@
     }
   });
 
-  /* ibisPaint 14.1.8 实测标定画布混合模式（第702-703轮，仅收录原生实测枚举，不外推） */
+  /* ibisPaint 14.1.8 实测标定画布混合模式（第702-703轮6档 + 第715-719轮18档，共24档，仅收录原生实测枚举，不外推） */
   const IBIS_BLEND_TO_CODE = {
     normal: 0,
     add: 1, linear_dodge: 1, lineardodge: 1, plus: 1,
     multiply: 2,
+    invert: 3,
+    overlay: 5,
+    subtract: 7,
     screen: 9,
     darken: 13,
-    color_burn: 14, colorburn: 14
+    color_burn: 14, colorburn: 14,
+    linear_burn: 15, linearburn: 15,
+    darker_color: 16, darkercolor: 16,
+    soft_light: 21, softlight: 21,
+    hard_light: 22, hardlight: 22,
+    linear_light: 24, linearlight: 24,
+    pin_light: 25, pinlight: 25,
+    difference: 27,
+    exclusion: 28,
+    divide: 29,
+    luminosity: 37,
+    hue: 39,
+    saturation: 40,
+    color: 41,
+    vivid_light: 42, vividlight: 42,
+    hard_mix: 43, hardmix: 43
   };
   const IBIS_CODE_TO_BLEND = {
     0: 'normal',
     1: 'add',
     2: 'multiply',
+    3: 'invert',
+    5: 'overlay',
+    7: 'subtract',
     9: 'screen',
     13: 'darken',
-    14: 'colorBurn'
+    14: 'colorBurn',
+    15: 'linearBurn',
+    16: 'darkerColor',
+    21: 'softLight',
+    22: 'hardLight',
+    24: 'linearLight',
+    25: 'pinLight',
+    27: 'difference',
+    28: 'exclusion',
+    29: 'divide',
+    37: 'luminosity',
+    39: 'hue',
+    40: 'saturation',
+    41: 'color',
+    42: 'vividLight',
+    43: 'hardMix'
   };
   ir.IBIS_BLEND = Object.freeze({
     toCode: function (name) {

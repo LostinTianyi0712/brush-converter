@@ -1245,8 +1245,10 @@
     EXTRA.maxSizePct = maxSizePct;
     EXTRA.minSizePct = minSizePct;
     const spacingValue = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
+    // 【第713轮 MatePad Pro 16.0 真机标定】天生会画「线条→间距」滑块上限为 100%，
+    // 写入 >100（如 165/500）会被真机直接归零为 0% 导致印章糊成实心条，必须钳位到 100。
     const spacing = spacingValue === 0 && nativeSpacingAxis(brush) ? 0 :
-      Math.max(1, Math.min(1000, Math.round(spacingValue === undefined ? 25 : spacingValue)));
+      Math.max(1, Math.min(100, Math.round(spacingValue === undefined ? 25 : spacingValue)));
     const opacity = Math.max(0, Math.min(100, Math.round((brush.opacity === undefined ? 1 : brush.opacity) * 100)));
     // 原位改写和重建共用优先级：显式选项 > 改过的原生滑块 > 改过的统一缩放 > 原生值。
     // 仅在有真实纹理时按原图宽换算；未改时不对读侧舍入后的缩放做反算。

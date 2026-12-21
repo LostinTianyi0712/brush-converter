@@ -8140,6 +8140,193 @@ function makeBruPack(brushList, opts) {
     if (conflict) result.warnings.unshift('同目录 PAT 的图案 ID 有冲突，未为 ' + conflict + ' 支笔刷猜测纹理。');
   }
 
+  /* 跨记录自动匹配 ABR 与 PAT（支持同时拖入、分批追加导入与 ZIP 展开后的散装 PAT）。
+     不因大尺寸多图 PAT（如 31×2000×2000）触发小预算而整包放弃；优先按 UUID 匹配，次选无冲突名称。 */
+  function matchCompanionPatterns(abrRecords, patRecords) {
+    const wantedIds = new Set(), wantedNames = new Set();
+    for (const ar of (abrRecords || [])) {
+      for (const b of (ar && ar.brushes || [])) {
+        if (!b || b.source !== 'abr' || !b.hasTexture) continue;
+        if (b.textureId) wantedIds.add(b.textureId);
+        if (b.textureName) wantedNames.add(String(b.textureName).trim().toLowerCase());
+      }
+    }
+    if (!wantedIds.size && !wantedNames.size) {
+      return { matchedBrushes: 0, linkedBrushes: 0, conflicts: 0, matchedPats: [], touchedAbrs: [] };
+    }
+    const reader = isNode ? require('./patRead.js') : root.BC.patRead;
+    const byId = new Map(), byName = new Map();
+    for (const pr of (patRecords || [])) {
+      if (!pr || !pr.bytes) continue;
+      // 优先使用无 16M 像素硬上限的 patRead 解析，确保 2000x2000×31 等大 PAT 也能完整索引
+      let entries = null;
+      if (reader && typeof reader.readPat === 'function') {
+        try {
+          const list = reader.readPat(pr.bytes);
+          if (Array.isArray(list) && list.length) {
+            entries = list.map(p => ({ id: p.id, name: p.name, w: p.width, h: p.height, gray: p.gray, data: null, depth: 8 }));
+          }
+        } catch (e) { entries = null; }
+      }
+      if (!entries) {
+        const budget = { pixels: 256 * 1024 * 1024, limited: false };
+        entries = parseCompanionPat(pr.bytes, budget);
+      }
+      if (!entries || !entries.length) continue;
+      for (const entry of entries) {
+        const nm = String(entry.name || '').trim().toLowerCase();
+        if (!wantedIds.has(entry.id) && !(nm && wantedNames.has(nm))) continue;
+        const recEntry = { entry, patRecord: pr };
+        const sameGray = (a, b) => a && b && a.w === b.w && a.h === b.h && a.gray && b.gray &&
+          a.gray.length === b.gray.length && a.gray.every((v, idx) => v === b.gray[idx]);
+        if (entry.id) {
+          if (!byId.has(entry.id)) byId.set(entry.id, recEntry);
+          else {
+            const prev = byId.get(entry.id);
+            if (prev && !sameGray(prev.entry, entry)) byId.set(entry.id, null);
+          }
+        }
+        if (nm) {
+          if (!byName.has(nm)) byName.set(nm, recEntry);
+          else {
+            const prev = byName.get(nm);
+            if (prev && !sameGray(prev.entry, entry)) byName.set(nm, null);
+          }
+        }
+      }
+    }
+    let matchedBrushes = 0, linkedBrushes = 0, conflicts = 0;
+    const matchedPats = new Set(), touchedAbrs = new Set();
+    for (const ar of (abrRecords || [])) {
+      if (!ar || !Array.isArray(ar.brushes)) continue;
+      let arMatched = 0;
+      for (const b of ar.brushes) {
+        if (!b || b.source !== 'abr' || !b.hasTexture) continue;
+        let hit = b.textureId ? byId.get(b.textureId) : undefined;
+        if (hit === null) { conflicts++; continue; }
+        if (!hit && b.textureName) {
+          const nm = String(b.textureName).trim().toLowerCase();
+          const nameHit = nm ? byName.get(nm) : undefined;
+          if (nameHit === null) { conflicts++; continue; }
+          hit = nameHit;
+        }
+        if (!hit || !hit.entry || !hit.entry.gray || hit.entry.gray.length !== hit.entry.w * hit.entry.h) continue;
+        matchedPats.add(hit.patRecord);
+        linkedBrushes++;
+        if (b._patternPixels) continue; // ABR 已内嵌同图，仅标记 PAT 已配套即可
+        const m = hit.entry;
+        b._patternPixels = { w: m.w, h: m.h, mode: 1, data: m.gray };
+        if (m.data) b._patternRecord = { id: m.id, name: m.name, w: m.w, h: m.h, data: m.data };
+        b._patternDepth = m.depth || 8;
+        matchedBrushes++;
+        arMatched++;
+        touchedAbrs.add(ar);
+      }
+      if (arMatched && Array.isArray(ar.warnings)) {
+        const msg = '已自动从配套 PAT 补齐 ' + arMatched + ' 支 ABR 笔刷的纹理。';
+        if (!ar.warnings.includes(msg)) ar.warnings.unshift(msg);
+      }
+    }
+    return { matchedBrushes, linkedBrushes, conflicts, matchedPats: Array.from(matchedPats), touchedAbrs: Array.from(touchedAbrs) };
+  }
+
+  /* 把用户散装拖入的多文件笔刷自动合并为标准包（如 Procreate 散装 Brush.archive+Shape/Grain、
+     SAI2 散装 .ini+.bmp/toolnrm、Krita 散装 .kpp+.pat/.gbr），其它普通文件原样保留。 */
+  function mergeLooseSplitFiles(rawItems) {
+    const list = Array.isArray(rawItems) ? rawItems : [];
+    if (list.length < 2) return { items: list, mergedNotes: [] };
+    const consumed = new Set(), out = [], mergedNotes = [];
+    const byDir = new Map();
+    list.forEach((it, idx) => {
+      if (!it || !it.bytes) return;
+      const dir = String(it.relDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!byDir.has(dir)) byDir.set(dir, []);
+      byDir.get(dir).push({ it, idx, lower: String(it.name || '').toLowerCase() });
+    });
+
+    // 1) Procreate 散装解包文件：同目录含 Brush.archive + Shape/Grain 图片
+    for (const [dir, group] of byDir) {
+      const hasArchive = group.some(x => x.lower === 'brush.archive');
+      if (!hasArchive) continue;
+      const parts = group.filter(x => x.lower === 'brush.archive' || /^(shape|grain)\.(png|jpg|jpeg)$/.test(x.lower) || x.lower === 'thumbnail.png');
+      if (parts.length < 2) continue;
+      const entries = parts.map(x => ({
+        name: x.lower === 'thumbnail.png' ? 'QuickLook/Thumbnail.png' : x.it.name,
+        data: x.it.bytes
+      }));
+      const zipBytes = zip.write(entries);
+      const packName = (dir ? dir.split('/').pop() : 'Procreate合并笔刷') + '.brush';
+      parts.forEach(x => consumed.add(x.idx));
+      out.push({ name: packName, bytes: zipBytes, relDir: dir, mergedKind: 'procreate' });
+      mergedNotes.push('已自动合并 Procreate 散装文件为 ' + packName);
+    }
+
+    // 2) SAI2 散装多文件：.ini + .bmp 或 toolnrm/brushtex/blotmap/brushform 散装文件
+    const saiCandidates = [];
+    list.forEach((it, idx) => {
+      if (consumed.has(idx) || !it || !it.bytes) return;
+      const lower = String(it.name || '').toLowerCase();
+      const rel = (it.relDir ? String(it.relDir).replace(/\\/g, '/') + '/' : '') + it.name;
+      const relLower = rel.toLowerCase();
+      if (/\.ini$/i.test(lower) || /toolnrm/i.test(relLower) || /\b(blotmap|brushtex|brushform|elemap)\b/i.test(relLower) || /\.bmp$/i.test(lower)) {
+        saiCandidates.push({ it, idx, lower, rel, relLower });
+      }
+    });
+    const hasSaiConfig = saiCandidates.some(x => /\.ini$/i.test(x.lower) || /toolnrm/i.test(x.relLower));
+    const hasSaiImage = saiCandidates.some(x => /\.(bmp|png)$/i.test(x.lower));
+    if (hasSaiConfig && hasSaiImage) {
+      const entries = [];
+      for (const x of saiCandidates) {
+        let entryPath = x.rel.replace(/^\/+/, '');
+        if (!entryPath.includes('/')) {
+          if (/\.ini$/i.test(x.lower)) entryPath = 'init/brushf/' + x.it.name;
+          else if (/\.bmp$/i.test(x.lower)) entryPath = 'brushtex/' + x.it.name;
+        }
+        entries.push({ name: entryPath, data: x.it.bytes });
+        consumed.add(x.idx);
+      }
+      const saiZip = zip.write(entries);
+      out.push({ name: 'SAI2_自动合并笔刷.zip', bytes: saiZip, relDir: '', mergedKind: 'sai2' });
+      mergedNotes.push('已自动合并 ' + saiCandidates.length + ' 个 SAI2 散装笔刷/纹理文件');
+    }
+
+    // 3) Krita 散装多文件：.kpp + 同批配套 .pat/.gbr/.png
+    const kritaKpp = [], kritaAssets = [];
+    list.forEach((it, idx) => {
+      if (consumed.has(idx) || !it || !it.bytes) return;
+      const lower = String(it.name || '').toLowerCase();
+      if (/\.kpp$/i.test(lower)) kritaKpp.push({ it, idx });
+      else if (/\.(pat|gbr|gih|png)$/i.test(lower)) kritaAssets.push({ it, idx, lower });
+    });
+    if (kritaKpp.length && kritaAssets.length && !list.some((it, idx) => !consumed.has(idx) && /\.abr$/i.test(String(it.name || '')))) {
+      const entries = [{ name: 'mimetype', data: util.utf8Encode('application/x-krita-resourcebundle') }];
+      const manifestItems = [];
+      for (const x of kritaKpp) {
+        const p = 'paintoppresets/' + x.it.name;
+        entries.push({ name: p, data: x.it.bytes });
+        manifestItems.push('<manifest:file-entry manifest:media-type="paintoppresets" manifest:full-path="' + p.replace(/"/g, '&quot;') + '"/>');
+        consumed.add(x.idx);
+      }
+      for (const x of kritaAssets) {
+        const dirName = /\.pat$/i.test(x.lower) ? 'patterns' : 'brushes';
+        const p = dirName + '/' + x.it.name;
+        entries.push({ name: p, data: x.it.bytes });
+        manifestItems.push('<manifest:file-entry manifest:media-type="' + dirName + '" manifest:full-path="' + p.replace(/"/g, '&quot;') + '"/>');
+        consumed.add(x.idx);
+      }
+      const manifestXml = '<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">' +
+        '<manifest:file-entry manifest:media-type="application/x-krita-resourcebundle" manifest:full-path="/"/>' +
+        manifestItems.join('') + '</manifest:manifest>';
+      entries.push({ name: 'META-INF/manifest.xml', data: util.utf8Encode(manifestXml) });
+      const bundleBytes = zip.write(entries);
+      out.push({ name: 'Krita_自动合并笔刷.bundle', bytes: bundleBytes, relDir: '', mergedKind: 'krita' });
+      mergedNotes.push('已自动合并 ' + kritaKpp.length + ' 个 Krita 预设与 ' + kritaAssets.length + ' 个配套素材');
+    }
+
+    list.forEach((it, idx) => { if (!consumed.has(idx)) out.push(it); });
+    return { items: out, mergedNotes };
+  }
+
   function expandArchive(zipName, bytes, depth) {
     depth = depth || 0;
     const warnings = [];
@@ -9363,7 +9550,7 @@ Write-Host 'restart MediBang Paint Pro'
     return brushes.map((b, i) => nextName(sanitizeName(b.name, i)));
   }
 
-  const api = { bruGroupPrefixesSupported:true, bruMultiParentSupported:true, planBruGrouping, groupBrushBuckets, detect, parseFile, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync, makeGbr, makeMyb, makeIbisPaintIpv, makeIbisPaintPack, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
+  const api = { bruGroupPrefixesSupported:true, bruMultiParentSupported:true, planBruGrouping, groupBrushBuckets, detect, parseFile, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, matchCompanionPatterns, mergeLooseSplitFiles, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync, makeGbr, makeMyb, makeIbisPaintIpv, makeIbisPaintPack, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
   api.abrGroupPrefixesSupported = true;
   api.abrMaxGroupDepth = abrMaxGroupDepth;
   /* 写出口统一过一遍数值卫生（见 sanitizeBrushNumbers）。包装不改变函数签名：
