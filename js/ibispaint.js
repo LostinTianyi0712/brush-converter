@@ -195,11 +195,11 @@
   function sanitizeTitle(name) {
     const raw = String(name || 'Brush').replace(/[\r\n\t\x00-\x1f]/g, ' ').trim() || 'Brush';
     // Truncate cleanly to <= 60 UTF-8 bytes
-    let out = raw;
-    while (util.utf8Encode(out).length > 60 && out.length > 1) {
-      out = out.slice(0, -1);
-    }
-    return out;
+    const bytes = util.utf8Encode(raw.slice(0, 61));
+    if (bytes.length <= 60) return raw;
+    let end = 60;
+    while ((bytes[end] & 0xc0) === 0x80) end--;
+    return util.utf8Decode(bytes.subarray(0, end));
   }
 
   function squareLayerRpng(pngBytes, side) {
@@ -245,19 +245,17 @@
   function extractAlphaGrid(img) {
     const w = img.w || img.width;
     const h = img.h || img.height;
-    const out = new Uint8Array(w * h);
     const src = img.rgba || img.data;
-    if (!src) return { w: w, h: h, alpha: out };
-    if (src.length === w * h) {
-      out.set(src);
-      return { w: w, h: h, alpha: out };
-    }
+    if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w <= 0 || h <= 0 ||
+        !src || (src.length !== w * h && src.length !== w * h * 4)) throw new Error('图案尺寸与像素数据不符');
+    if (src.length === w * h) return { w: w, h: h, alpha: src };
+    const out = new Uint8Array(w * h);
     // Check if image has meaningful alpha variation; if opaque RGB, derive coverage from darkness
-    let minA = 255;
+    let useAlpha = !!img.alphaMask;
     for (let i = 3; i < src.length; i += 4) {
-      if (src[i] < minA) minA = src[i];
+      if (src[i] !== 255) { useAlpha = true; break; }
     }
-    if (minA < 250) {
+    if (useAlpha) {
       for (let i = 0; i < w * h; i++) out[i] = src[i * 4 + 3];
     } else {
       for (let i = 0; i < w * h; i++) {
@@ -279,6 +277,10 @@
     if (side > cap) side = cap;
 
     const rgba = new Uint8Array(side * side * 4);
+    if (sw === side && sh === side) {
+      for (let i = 0; i < srcA.length; i++) rgba[4 * i + 3] = invert ? 255 - srcA[i] : srcA[i];
+      return { side: side, rgba: rgba };
+    }
     const scale = Math.min(side / sw, side / sh);
     const dw = sw * scale;
     const dh = sh * scale;
@@ -303,9 +305,9 @@
           const v11 = srcA[y1 * sw + x1];
           const top = v00 + (v10 - v00) * fx;
           const bot = v01 + (v11 - v01) * fx;
-          a = Math.round(top + (bot - top) * fy);
+          const sample = top + (bot - top) * fy;
+          a = Math.round(invert ? 255 - sample : sample);
         }
-        if (invert) a = 255 - a;
         rgba[(y * side + x) * 4 + 3] = clamp(a, 0, 255);
       }
     }
@@ -450,9 +452,9 @@
       ? b.sizePx : (type === 2 ? 21 : 27);
     const spacingPct = (typeof b.spacingPct === 'number' && isFinite(b.spacingPct) && b.spacingPct > 0)
       ? b.spacingPct : 22;
-    const flow = (typeof b.flowPct === 'number' && isFinite(b.flowPct) && b.flowPct > 0)
+    const flow = (typeof b.flowPct === 'number' && isFinite(b.flowPct) && b.flowPct >= 0)
       ? (b.flowPct > 1 ? b.flowPct / 100 : b.flowPct) : 1;
-    const opacity = (typeof b.opacity === 'number' && isFinite(b.opacity) && b.opacity > 0)
+    const opacity = (typeof b.opacity === 'number' && isFinite(b.opacity) && b.opacity >= 0)
       ? b.opacity : 1;
     const startThickness = (b.taperOn && typeof b.taperSize === 'number' && isFinite(b.taperSize))
       ? b.taperSize : 0;
@@ -471,23 +473,15 @@
       ? clamp(sizePx * minSizeR, 0.3, sizePx) : 0.3;
     const speedThickness = (typeof b.speedSizeDyn === 'number' && isFinite(b.speedSizeDyn)) ? b.speedSizeDyn : 0;
     const speedOpacity = (typeof b.speedOpacityDyn === 'number' && isFinite(b.speedOpacityDyn)) ? b.speedOpacityDyn : 0;
-    const hasMix = Boolean(
-      b.smudgeOn ||
-      b.wetEdges ||
-      (typeof b.smudgeAmount === 'number' && b.smudgeAmount > 0) ||
-      (typeof b.dynamicsMix === 'number' && b.dynamicsMix > 0)
-    );
-    const wcMix = hasMix
-      ? clamp(typeof b.dynamicsMix === 'number' && b.dynamicsMix > 0 ? b.dynamicsMix
-        : (typeof b.smudgeAmount === 'number' && b.smudgeAmount > 0 ? b.smudgeAmount : 0.5), 0, 1)
-      : 0;
-    const wcWet = hasMix
-      ? clamp(b.wetEdges ? (typeof b.wetEdgesAmount === 'number' && b.wetEdgesAmount > 0 ? b.wetEdgesAmount : 0.5)
-        : (typeof b.dynamicsWet === 'number' ? b.dynamicsWet : 0), 0, 1)
-      : 0;
-    const wcDrag = hasMix
-      ? clamp(typeof b.smudgeAmount === 'number' && b.smudgeAmount > 0 ? b.smudgeAmount : 0, 0, 1)
-      : 0;
+    // A disabled slider may retain a nonzero amount. A separate mix value
+    // (including zero) controls color mixing independently of pigment drag.
+    const drag = b.smudgeOn !== false && Number.isFinite(b.smudgeAmount) ? clamp(b.smudgeAmount, 0, 1) : 0;
+    const mix = Number.isFinite(b.dynamicsMix) ? clamp(b.dynamicsMix, 0, 1) : undefined;
+    const hasMix = Boolean(b.smudgeOn || b.wetEdges || drag > 0 || mix > 0);
+    const wcMix = hasMix ? (mix === undefined ? (drag || 0.5) : mix) : 0;
+    const wcWet = b.wetEdges
+      ? (Number.isFinite(b.wetEdgesAmount) ? clamp(b.wetEdgesAmount, 0, 1) : 0.5)
+      : (hasMix && Number.isFinite(b.dynamicsWet) ? clamp(b.dynamicsWet, 0, 1) : 0);
     const startTime = (b.taperOn && typeof b.taperStartLen === 'number' && isFinite(b.taperStartLen) && b.taperStartLen > 0)
       ? clamp(b.taperStartLen * 4, 0.1, 10) : 1;
     const endTime = (b.taperOn && typeof b.taperEndLen === 'number' && isFinite(b.taperEndLen) && b.taperEndLen > 0)
@@ -526,7 +520,7 @@
       jitterSpacing: (typeof b.spacingJitterPct === 'number' && isFinite(b.spacingJitterPct)) ? (b.spacingJitterPct / 100) : 0,
       watercolorMix: wcMix,
       watercolorWet: wcWet,
-      watercolorDrag: wcDrag,
+      watercolorDrag: drag,
       speedThickness: speedThickness,
       speedOpacity: speedOpacity,
       minThickness: minThickness,
@@ -537,9 +531,27 @@
     };
   }
 
-  function serializePatternIpv(kind, rgba, side, title, params) {
+  // Only the grayscale mask is reusable. Keep the last four within this pack,
+  // compare every alpha byte and always create fresh document IDs and parameters.
+  function patternPng(rgba, side, cache) {
+    if (cache) {
+      for (const item of cache) {
+        if (item.rgba.length !== rgba.length) continue;
+        let i = 3;
+        while (i < rgba.length && rgba[i] === item.rgba[i]) i += 4;
+        if (i >= rgba.length) return item.bytes;
+      }
+    }
+    const bytes = png.encodeBlackMask(side, side, rgba);
+    if (cache) {
+      if (cache.length === 4) cache.shift();
+      cache.push({rgba, bytes});
+    }
+    return bytes;
+  }
+
+  function serializePatternIpv(kind, pngBytes, side, title, params) {
     const type = kind === 'texture' ? 4 : 2;
-    const pngBytes = png.encode(side, side, rgba);
     const docId = makeDocId();
     const safeName = sanitizeTitle(title);
     let now = (Date.now() - 1000) / 1000;
@@ -606,7 +618,7 @@
     ]);
 
     return concatBytes([
-      concatBytes(operations),
+      ...operations,
       packRecord(0x01000300, [edited, f64be(0.05)]),
       snapRec(0, 1, squareLayerRpng(pngBytes, side)),
       snapRec(-1, 1, empty),
@@ -615,13 +627,14 @@
     ]);
   }
 
-  function writeIpv(brush, opts) {
+  function writeIpv(brush, opts, cache) {
     const o = opts || {};
-    const kind = o.kind === 'texture' ? 'texture' : 'tip';
+    const kind = o.kind || (brush && !brush.tip && brush.textureImg ? 'texture' : 'tip');
     const maxSide = clamp(o.maxSize || 512, 64, 512);
     let side = 256;
     let rgba;
-    if (kind === 'texture' && brush && brush.textureImg) {
+    if (kind === 'texture') {
+      if (!brush || !brush.textureImg) throw new Error('缺少可导出的纹理图像');
       const norm = normalizeSquareAlpha(brush.textureImg, maxSide, Boolean(brush.textureInverted));
       side = norm.side;
       rgba = norm.rgba;
@@ -636,10 +649,10 @@
     const title = o.title || (brush && brush.name) || (kind === 'texture' ? 'Texture' : 'Brush');
     const type = kind === 'texture' ? 4 : 2;
     const params = mapBrushParams(brush, type, o);
-    return serializePatternIpv(kind, rgba, side, title, params);
+    return serializePatternIpv(kind, patternPng(rgba, side, cache), side, title, params);
   }
 
-  function writeIpvPack(brushes, opts) {
+  function writeIpvPack(brushes, opts, prepare) {
     const list = Array.isArray(brushes) ? brushes : (brushes ? [brushes] : []);
     if (!list.length) throw new Error('没有可导出的笔刷');
     const o = opts || {};
@@ -657,21 +670,25 @@
     }
 
     let textureCount = 0;
+    const cache = list.length > 1 ? [] : null;
     for (let i = 0; i < list.length; i++) {
-      const b = list[i];
+      const b = prepare ? prepare(list[i]) : list[i];
       const base = b && b.name ? b.name : ('brush_' + (i + 1));
-      const tipIpv = writeIpv(b, Object.assign({}, o, { kind: 'tip', title: base }));
-      files.push({ name: uniqueName(base, '.ipv'), data: tipIpv });
+      const textureOnly = b && !b.tip && b.hasTexture && b.textureImg;
+      if (!textureOnly) {
+        const tipIpv = writeIpv(b, Object.assign({}, o, { kind: 'tip', title: base }), cache);
+        files.push({ name: uniqueName(base, '.ipv'), data: tipIpv });
+      }
       if (b && b.hasTexture && b.textureImg) {
-        const texTitle = base + '_纹理';
-        const texIpv = writeIpv(b, Object.assign({}, o, { kind: 'texture', title: texTitle }));
+        const texTitle = textureOnly ? base : base + '_纹理';
+        const texIpv = writeIpv(b, Object.assign({}, o, { kind: 'texture', title: texTitle }), cache);
         files.push({ name: uniqueName(texTitle, '.ipv'), data: texIpv });
         textureCount++;
       }
     }
 
     if (files.length === 1 && !o.forceZip) {
-      return { bytes: files[0].data, ext: '.ipv', isZip: false, count: 1, textureCount: 0, files: files };
+      return { bytes: files[0].data, ext: '.ipv', isZip: false, count: 1, textureCount: textureCount, files: files };
     }
 
     const guide = [
@@ -683,8 +700,7 @@
       '   「笔刷图案已上传，可供使用。您是否要将用于测试绘图的笔刷注册为自定义笔刷？」',
       '   点击「确定」即可将带有原笔尖和已映射参数的笔刷保存为自定义笔刷。',
       '4. 如导出包内包含 *_纹理.ipv，请先打开纹理作品并返回图库完成注册，再在笔刷设置「纹理」中选用。',
-      '5. 说明：本格式为无模板本地生成，已映射厚度、不透明度、起笔粗细、间距、图案不透明度、初始角度、随路径旋转与 5 项抖动；',
-      '   压感曲线、双笔刷与混色参数暂未写入，需在爱笔思画内微调。演示模式对导入他人原创图案有次数限制。'
+      '5. 已映射基础压感、速度、起收笔、抖动、水彩混色、轮廓及部分混合模式。完整压感曲线和独立副笔需在爱笔思画中调整。'
     ].join('\r\n');
     files.push({ name: '爱笔思画导入说明.txt', data: util.utf8Encode(guide) });
     return {
@@ -709,6 +725,7 @@
     const height = head.length >= 16 ? hdv.getUint32(12, false) : 256;
     const idLen = head.length >= 18 ? hdv.getUint16(16, false) : 0;
     const artType = head.length > 18 + idLen ? head[18 + idLen] : 0;
+    if (artType !== 2 && artType !== 4) throw new Error('请选择爱笔思画单色笔尖或纹理图案作品，普通画布不能直接作为笔刷导入');
 
     let title = (fileName || 'ibisPaint').replace(/\.[^.]+$/, '');
     let penParams = null;
@@ -803,7 +820,7 @@
       }
     }
     if (!img) {
-      for (let i = 0; i < recs.length; i++) {
+      for (let i = recs.length - 1; i >= 0; i--) {
         if (recs[i].id !== 0x03000600) continue;
         const pos = indexOfSub(recs[i].data, PNG_MAGIC, 0);
         if (pos >= 4) {
@@ -820,12 +837,7 @@
       }
     }
 
-    if (artType !== 2 && artType !== 4) {
-      warnings.push('该 .ipv 不是爱笔思画笔刷图案画布（type=' + artType + '），已尝试提取画布图像作为笔尖');
-    }
-    if (!img) {
-      warnings.push('未能从 .ipv 中提取画布 PNG 图像，已回退为默认圆形笔尖');
-    }
+    if (!img) throw new Error('无法读取 .ipv 图案画布，图像缺失或损坏');
 
     const p = penParams || {};
     const isTexture = artType === 4;
@@ -858,8 +870,8 @@
       tip: isTexture ? null : img,
       sizePx: sizePx,
       spacingPct: clamp(isFinite(p.spacing) && p.spacing > 0 ? p.spacing * 100 : 22, 1, 1000),
-      opacity: clamp(isFinite(p.brushOpacity) && p.brushOpacity > 0 ? p.brushOpacity : 1, 0.01, 1),
-      flowPct: clamp(isFinite(p.patternOpacity) && p.patternOpacity > 0 ? p.patternOpacity : 1, 0.01, 1),
+      opacity: clamp(isFinite(p.brushOpacity) && p.brushOpacity >= 0 ? p.brushOpacity : 1, 0.01, 1),
+      flowPct: clamp(isFinite(p.patternOpacity) && p.patternOpacity >= 0 ? p.patternOpacity : 1, 0.01, 1),
       hardness: 1,
       angle: isFinite(p.initialAngle) ? p.initialAngle : 0,
       angleJitterDeg: isFinite(p.jitterAngle) ? clamp(p.jitterAngle * 360, 0, 360) : 0,
@@ -870,6 +882,8 @@
       scatterPct: isFinite(p.jitterPosition) ? clamp(p.jitterPosition * 100, 0, 500) : 0,
       roundness: 100,
       taperOn: hasTaper,
+      taperStartLen: isFinite(p.startTime) ? clamp(p.startTime / 4, 0, 2.5) : undefined,
+      taperEndLen: isFinite(p.endTime) ? clamp(p.endTime / 4, 0, 2.5) : undefined,
       taperSize: isFinite(p.startThickness) ? clamp(p.startThickness, 0, 1) : 0,
       taperEndSize: isFinite(p.endThickness) ? clamp(p.endThickness, 0, 1) : 0,
       taperOpacity: isFinite(p.startOpacity) ? clamp(1 - p.startOpacity, 0, 1) : 0,

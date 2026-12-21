@@ -5341,8 +5341,8 @@ function makeBruPack(brushList, opts) {
       seen[key] = 1;
       list.push({ key: key, t: t, name: (b.textureName || 'brushconv-texture'), brushName: b.name });
     }
-    // 文件名按用户要求回到「笔刷组名-纹理」：同一个组的所有纹理合成一个 .pat（多图案）
-    const groupFileBase = sanitizeName(String(opts.groupName || '').trim() || '纹理图案', 0) + '-纹理';
+    // 文件名加「先导入这个-」前缀提醒用户先载入图案：同一个组的所有纹理合成一个 .pat（多图案）
+    const groupFileBase = '先导入这个-' + sanitizeName(String(opts.groupName || '').trim() || '纹理图案', 0) + '-纹理';
     if (!list.length) {
       const made = patMod.buildGrainPat({ size: opts.size || 256, seed: opts.seed || 11 });
       return { bytes: made.bytes, count: 1, refs: new Map(), ref: { id: made.id, name: made.name }, width: made.width, height: made.height,
@@ -8388,30 +8388,26 @@ function makeBruPack(brushList, opts) {
     return { bytes: gimp.writeGbr(Object.assign({}, b2, { name })), count: 1 };
   }
 
-  /** Convert one brush to an ibisPaint .ipv brush pattern artwork (template-free). */
-  function prepareIbisPaintBrush(brush, opts) {
-    const b = withTipRGBA(withExportSettings(brush, opts), opts);
-    let textureImg = null;
-    if (b.hasTexture) {
+  function prepareIbisPaintBrush(brush, opts, includeTexture) {
+    const source = withExportSettings(brush, opts);
+    const textureOnly = !source.tip && source._ipvMeta && source._ipvMeta.artType === 4;
+    const b = textureOnly ? Object.assign({}, source) : withTipRGBA(source, opts);
+    // A solid mask converted to white RGBA still represents full coverage.
+    if (brush.tip && brush.tip.data && !brush.tip.rgba) b.tip.alphaMask = true;
+    if ((includeTexture || textureOnly) && b.hasTexture) {
       const tg = textureGray(b);
       if (tg && tg.w > 0 && tg.h > 0 && tg.gray) {
-        const alpha = new Uint8Array(tg.w * tg.h);
-        for (let i = 0; i < alpha.length; i++) alpha[i] = 255 - tg.gray[i];
-        textureImg = { w: tg.w, h: tg.h, data: alpha };
-      } else if (b.textureImg) {
-        textureImg = b.textureImg;
+        // Convert gray to coverage while sampling, without a second full-size buffer.
+        b.textureImg = { w: tg.w, h: tg.h, data: tg.gray };
+        b.textureInverted = true;
       }
     }
-    return Object.assign({}, b, {
-      textureImg: textureImg,
-      // textureGray already applied effective inversion; do not invert twice.
-      textureInverted: false
-    });
+    return b;
   }
 
   function makeIbisPaintIpv(brush, opts) {
     opts = opts || {};
-    const b = prepareIbisPaintBrush(brush, opts);
+    const b = prepareIbisPaintBrush(brush, opts, opts.kind === 'texture');
     const maxSize = Math.min(opts.maxTipSize || 2048, 512);
     const bytes = ibispaint.writeIpv(b, Object.assign({}, opts, { maxSize: maxSize }));
     return { bytes: bytes, count: 1, ext: '.ipv', warnings: [] };
@@ -8419,14 +8415,13 @@ function makeBruPack(brushList, opts) {
 
   function makeIbisPaintPack(brushList, opts) {
     opts = opts || {};
-    const list = (Array.isArray(brushList) ? brushList : [brushList]).map(function (b) {
-      return prepareIbisPaintBrush(b, opts);
-    });
     const maxSize = Math.min(opts.maxTipSize || 2048, 512);
-    const pack = ibispaint.writeIpvPack(list, Object.assign({}, opts, { maxSize: maxSize }));
+    const pack = ibispaint.writeIpvPack(brushList, Object.assign({}, opts, { maxSize: maxSize }), function (brush) {
+      return prepareIbisPaintBrush(brush, opts, true);
+    });
     const warnings = [];
     if (pack.textureCount > 0) {
-      warnings.push('爱笔思画 .ipv 导出已将 ' + pack.textureCount + ' 份自定义纹理另存为 *_纹理.ipv：请先在爱笔思画中打开纹理作品并返回图库完成注册，再在笔刷纹理中选用。');
+      warnings.push('爱笔思画 .ipv 导出已将 ' + pack.textureCount + ' 份自定义纹理保存为独立图案作品：请先在爱笔思画中打开纹理作品并返回图库完成注册，再在笔刷纹理中选用。');
     }
     return Object.assign({}, pack, { warnings: warnings });
   }

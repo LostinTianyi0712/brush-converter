@@ -2118,7 +2118,7 @@
         BC.convert.tipSourceHint(BC.convert.tipSourceAudit(list, opts)).forEach(function (m) { warnings.push(m); });
       }
     } catch (e) { /* 提示失败不影响转换 */ }
-    // ABR 目标：真实纹理按「来源笔刷组」各出一批 PAT，命名「组名-纹理.pat」（同组多张加 #2），
+    // ABR 目标：真实纹理按「来源笔刷组」各出一批 PAT，命名「先导入这个-组名-纹理.pat」（同组多张加 #2），
     // 与笔刷同包/同目录，不散出 PNG。烘焙模式仅附纹理备用；图案模式才把 PAT 的引用传给 ABR。
     let commonPatRefs = null;
     // Explicit texture off wins over Photoshop's PAT/bake sub-option.
@@ -3517,7 +3517,7 @@
         all.push({ name: dirs.get(dir) + file.name.slice(dir.length), data: file.data });
       }
     }
-    // 分批时每个组各有一批「组名-纹理.pat」：先按内容去掉完全重复的，其它保留（ABR 里的图案 ID 不会失效）
+    // 分批时每个组各有一批「先导入这个-组名-纹理.pat」：先按内容去掉完全重复的，其它保留（ABR 里的图案 ID 不会失效）
     const patKeys = new Set();
     for (let i = all.length - 1; i >= 0; i--) {
       if (!/\.pat$/i.test(all[i].name)) continue;
@@ -3930,10 +3930,10 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.181';
-/* 检查更新总开关：2026-11-09 用户要求「暂时去掉」。代码全保留（版本比较、网盘入口、三端 openUrl），
-   改回 true 即可整体恢复；放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
-const UPDATE_ENABLED = false;
+const APP_VERSION = '2.8.182';
+/* 检查更新总开关：已开启（顶部横幅 + 公告式下载弹窗 + 底栏手动检查）；
+   放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
+const UPDATE_ENABLED = true;
   let lastSavedFiles = null;
   let preparedShare = null;
   let preparedShareSource = null;
@@ -4968,12 +4968,14 @@ const UPDATE_ENABLED = false;
     try { window.open(t.url, '_blank'); } catch (e) { /* 忽略 */ }
   }
   function updateReload() { try { location.reload(); } catch (e) { /* 忽略 */ } }
-  /* 网盘兜底：GitHub Pages / 夸克偶尔被墙或限速，用户给的百度+夸克链接直接摆在「发现新版本」面板里 */
+  /* 网盘与 GitHub 下载源：发现新版本时通过公告式弹窗展示 */
   const PAN_URLS = {
     baidu: 'https://pan.baidu.com/s/1E2cK7Dj3xeIZzEDhV7RidQ?pwd=i782',
     baiduCode: 'i782',
-    quark: 'https://pan.quark.cn/s/378cf688a86b'
+    quark: 'https://pan.quark.cn/s/378cf688a86b',
+    github: 'https://github.com/LostinTianyi0712/brush-converter/releases/latest'
   };
+  let updateBannerDismissed = false;
   function openExternal(url) {
     try {
       if (window.BrushDesktop && typeof window.BrushDesktop.openUrl === 'function') { window.BrushDesktop.openUrl(url); return; }
@@ -4981,9 +4983,9 @@ const UPDATE_ENABLED = false;
     } catch (e) { /* 落到 window.open */ }
     try { window.open(url, '_blank'); } catch (e) { /* 忽略 */ }
   }
-  async function copyQuarkLink() {
+  async function copyQuarkLink(hintEl) {
     const link = PAN_URLS.quark;
-    const hint = document.getElementById('ulHint');
+    const hint = hintEl || document.getElementById('ulHint');
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(link);
@@ -4997,10 +4999,82 @@ const UPDATE_ENABLED = false;
       toast('夸克链接：' + link, 6000);
     }
   }
+  function showUpdateModal(info) {
+    const ver = (info && info.version) || (UPDATE.latest && UPDATE.latest.version) || '';
+    const old = document.querySelector('.modal-backdrop');
+    if (old) old.remove();
+    const back = document.createElement('div');
+    back.className = 'modal-backdrop';
+    const card = document.createElement('div');
+    card.className = 'modal-card';
+    card.innerHTML =
+      '<h2>发现新版本' + (ver ? ' v' + ver : '') + '</h2>' +
+      '<div class="modal-body">当前版本：<b>v' + APP_VERSION + '</b>，请选择任一方式下载最新版（电脑版 / 安卓版）：' +
+        '<div class="update-modal-list">' +
+          '<div class="update-modal-item is-rec">' +
+            '<div class="update-modal-meta">' +
+              '<div class="update-modal-title">夸克网盘 <span class="rec-tag">（推荐）</span></div>' +
+              '<div class="update-modal-sub">无需提取码，国内下载更快</div>' +
+            '</div>' +
+            '<div class="update-modal-btns">' +
+              '<button type="button" class="btn primary" data-um="quark">前往下载</button>' +
+              '<button type="button" class="btn ghost" data-um="quark-copy">复制链接</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="update-modal-item">' +
+            '<div class="update-modal-meta">' +
+              '<div class="update-modal-title">百度网盘</div>' +
+              '<div class="update-modal-sub">提取码：<b>' + PAN_URLS.baiduCode + '</b></div>' +
+            '</div>' +
+            '<div class="update-modal-btns">' +
+              '<button type="button" class="btn ghost" data-um="baidu">前往下载</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="update-modal-item">' +
+            '<div class="update-modal-meta">' +
+              '<div class="update-modal-title">GitHub 下载源</div>' +
+              '<div class="update-modal-sub">官方 Releases 完整安装包与源码</div>' +
+            '</div>' +
+            '<div class="update-modal-btns">' +
+              '<button type="button" class="btn ghost" data-um="github">前往下载</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="update-modal-hint" id="updateModalHint"></div>' +
+      '</div>' +
+      '<div class="modal-note">如使用网页版，直接刷新页面即可自动更新到最新版。</div>' +
+      '<div class="modal-actions"><button type="button" data-close>我知道了</button></div>';
+    back.appendChild(card);
+    document.body.appendChild(back);
+    const modalHint = card.querySelector('#updateModalHint');
+    card.addEventListener('click', function (e) {
+      const btn = e.target && e.target.closest ? e.target.closest('[data-um]') : null;
+      if (!btn) return;
+      const act = btn.getAttribute('data-um');
+      if (act === 'quark') openExternal(PAN_URLS.quark);
+      else if (act === 'quark-copy') copyQuarkLink(modalHint);
+      else if (act === 'baidu') openExternal(PAN_URLS.baidu);
+      else if (act === 'github') openExternal(PAN_URLS.github);
+    });
+    back.addEventListener('click', function (e) {
+      if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) back.remove();
+    });
+  }
   function renderUpdateLinks(newer, info) {
+    const banner = document.getElementById('updateBanner');
+    if (banner) {
+      const showBanner = !!(newer && !updateBannerDismissed);
+      banner.hidden = !showBanner;
+      if (newer) {
+        const bv = document.getElementById('ubVer');
+        if (bv) bv.textContent = 'v' + (info && info.version ? info.version : '');
+        const bc = document.getElementById('ubCur');
+        if (bc) bc.textContent = 'v' + APP_VERSION;
+      }
+    }
     const box = document.getElementById('updateLinks');
     if (!box) return;
-    box.hidden = !newer;
+    box.hidden = true;
     if (!newer) return;
     const ver = document.getElementById('ulVer');
     if (ver) ver.textContent = 'v' + (info && info.version ? info.version : '');
@@ -5015,7 +5089,13 @@ const UPDATE_ENABLED = false;
     bind('ulSite', function () { openDownloadPage(); });
     bind('ulBaidu', function () { openExternal(PAN_URLS.baidu); });
     bind('ulQuark', function () { openExternal(PAN_URLS.quark); });
-    bind('ulQuarkCopy', copyQuarkLink);
+    bind('ulQuarkCopy', function () { copyQuarkLink(); });
+    bind('btnUpdateDownload', function () { showUpdateModal(UPDATE.latest); });
+    bind('btnUpdateClose', function () {
+      updateBannerDismissed = true;
+      const banner = document.getElementById('updateBanner');
+      if (banner) banner.hidden = true;
+    });
   })();
   function renderUpdate(state, info, err) {
     const el = updateEls();
@@ -5063,8 +5143,9 @@ const UPDATE_ENABLED = false;
       /* 静默检查只在「有新版」时写底栏，避免每次启动都多一行字 */
       if (!opts.silent || newer) renderUpdate('done', info);
       if (newer) {
-        toast('发现新版本 v' + info.version + '（当前 v' + APP_VERSION + '）' +
-          (updateNative() ? '，可在设置里点「检查更新」打开下载页' : '，刷新页面即可更新'), 8000);
+        if (!opts.silent) updateBannerDismissed = false;
+        renderUpdate('done', info);
+        toast('发现新版本 v' + info.version + '（当前 v' + APP_VERSION + '），可点击顶部「下载」获取新版', 8000);
       } else if (!opts.silent) {
         toast('已是最新版本 v' + APP_VERSION, 2600);
       }
@@ -5079,7 +5160,7 @@ const UPDATE_ENABLED = false;
   (function initUpdateUi() {
     if (!UPDATE_ENABLED) {
       /* 暂时关闭：按钮/状态/面板一律隐藏，也不绑任何点击事件（页面底部只剩声明区） */
-      ['btnCheckUpdate', 'btnUpdateGo', 'updateText', 'updateLinks'].forEach(function (id) {
+      ['updateBanner', 'btnCheckUpdate', 'btnUpdateGo', 'updateText', 'updateLinks'].forEach(function (id) {
         const node = document.getElementById(id);
         if (node) { node.hidden = true; node.style.display = 'none'; }
       });
@@ -5090,7 +5171,7 @@ const UPDATE_ENABLED = false;
     /* 底栏自带 vX，状态行初始留空（空字符串有 :empty 样式，不占位） */
     if (el.text) el.text.textContent = '';
     if (el.btn) el.btn.addEventListener('click', function () { checkForUpdate({ silent: false }); });
-    if (el.go) el.go.addEventListener('click', function () { if (updateNative()) openDownloadPage(); else updateReload(); });
+    if (el.go) el.go.addEventListener('click', function () { if (updateNative()) showUpdateModal(UPDATE.latest); else updateReload(); });
   })();
 
   const btnShare = $('#btnShare');

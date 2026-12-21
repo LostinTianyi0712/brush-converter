@@ -54,6 +54,13 @@
   <div id="workspaceScrim" aria-hidden="true"></div>
   <div id="workspaceContent" class="workspace-main">
 <main>
+  <div id="updateBanner" class="update-banner" hidden role="region" aria-label="版本更新提示">
+    <div class="ub-msg">发现新版本 <b id="ubVer"></b>（当前 <span id="ubCur"></span>），点击右侧获取新版</div>
+    <div class="ub-ops">
+      <button id="btnUpdateDownload" type="button" class="ub-dl">下载</button>
+      <button id="btnUpdateClose" type="button" class="ub-close" title="关闭提示" aria-label="关闭提示">&times;</button>
+    </div>
+  </div>
   <div id="conversionWorkspace">
   <section id="step1" class="step">
     <div class="step-head">

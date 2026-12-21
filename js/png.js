@@ -177,7 +177,7 @@
   }
 
   /* Unified 8-bit PNG encoder (colorType: 6=RGBA, 2=RGB, 0=Grayscale) */
-  function encodeRaw(width, height, src, bpp, colorType, level) {
+  function encodeRaw(width, height, src, bpp, colorType, level, blackMask) {
     const stride = width * bpp;
     const raw = new Uint8Array((stride + 1) * height);
     const zeroRow = new Uint8Array(stride);
@@ -249,7 +249,9 @@
       for (let ft = 0; ft < 5; ft++) {
         const cb = cand[ft];
         let score = 0;
-        for (let x = 0; x < stride; x++) {
+        // Black RGBA masks have zero RGB residuals under every PNG filter.
+        // The candidate rows start at zero, so only alpha needs a score or write.
+        for (let x = blackMask ? 3 : 0; x < stride; x += blackMask ? 4 : 1) {
           const aa = x >= bpp ? row[x - bpp] : 0;
           const bb = prev[x];
           const c = x >= bpp ? prev[x - bpp] : 0;
@@ -283,6 +285,11 @@
       crcChunk('IDAT', idat),
       crcChunk('IEND', new Uint8Array(0))
     ]);
+  }
+
+  // Input must be black RGBA8 with coverage stored in alpha.
+  function encodeBlackMask(width, height, rgba) {
+    return encodeRaw(width, height, rgba, 4, 6, undefined, true);
   }
 
   /* Encode RGBA8 -> PNG bytes, with adaptive filtering (chooses best per row) */
@@ -442,7 +449,7 @@
     return util.concat([bytes.subarray(0, 8)].concat(chunks));
   }
 
-  const png = { isPng, decode, encode, encodeRgb, encodeGray, grayToRgba, resize, toMaskRgba, readTextChunks, injectText, injectZtxt };
+  const png = { isPng, decode, encode, encodeBlackMask, encodeRgb, encodeGray, grayToRgba, resize, toMaskRgba, readTextChunks, injectText, injectZtxt };
   if (isNode) module.exports = png;
   else root.BC = Object.assign(root.BC || {}, { png });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
