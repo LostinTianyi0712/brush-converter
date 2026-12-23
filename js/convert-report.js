@@ -285,7 +285,7 @@
       ? require('./gobrushWrite.js') : root.BC?.gobrushWrite;
     const {
       util, png, hsjModel, zip, abr, tpl, procreate, bru, mypaint, krita, medibang, gobrush, sai2,
-      pressureSizeOn, abrTaperFade, bruTaperLength, rawBrushUnchanged, nativeGimpTipFits, rawSutGroup, sutPatchGroup, sutRibbonLoss, withExportSettings, flowCurveInfluence,
+      pressureSizeOn, abrTaperFade, bruTaperLength, rawBrushUnchanged, nativeGimpTipFits, rawSutGroup, sutPatchGroup, sutRibbonLoss, withExportSettings, resolveDualInfo, flowCurveInfluence,
       builtinTipKey, synthTip, BRU_AUTO_SPACING_PCT, BRU_MIN_SPACING_PCT,
       bruIndependentTexture, textureGray, usesBruDabTexture, dualBlendCode, abrDualBlendName, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus,
       goPaintEditableForeignTip, editableAbrComputedMain, goPaintNativeDualStructureCandidate
@@ -340,10 +340,17 @@
           'if (-not (Test-Path $brushes)) { New-Item -ItemType Directory -Path $brushes | Out-Null }',
           'Get-ChildItem -Path (Join-Path $PSScriptRoot \'*\') -Include *.gbr,*.gih -File | Copy-Item -Destination $brushes -Force',
           'Write-Host ("已复制到 " + $brushes)',
+          '$tools = Get-ChildItem -LiteralPath $PSScriptRoot -Filter "*.gtp" -File',
+          'if ($tools) {',
+          '  $presets = Join-Path $dir.FullName "tool-presets"',
+          '  New-Item -ItemType Directory -Path $presets -Force | Out-Null',
+          '  $tools | Copy-Item -Destination $presets -Force',
+          '  Write-Host ("已复制工具预设到 " + $presets)',
+          '}',
           'Write-Host "重启 GIMP 后生效"'
         ].join(NL));
         mk('安装到GIMP.bat', ['@echo off', 'chcp 65001 >nul', 'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0安装到GIMP.ps1"', 'pause', ''].join(NL));
-        mk('安装说明.txt', 'GIMP 笔刷安装说明' + NL + '运行「安装到GIMP.bat」，然后重启 GIMP；画笔面板里即可看到。' + NL + '（.gbr 是单支位图笔刷，.gih 是一支可含多帧的管道笔刷）');
+        mk('安装说明.txt', 'GIMP 笔刷安装说明' + NL + '运行「安装到GIMP.bat」，然后重启 GIMP；画笔面板里即可看到。如有 .gtp，请再选择同名工具预设以应用不透明度、笔径和间距。带流量的新预设使用喷枪，关闭定时喷涂，停笔不会持续出墨。' + NL + '（.gbr 是单支位图笔刷，.gih 是一支可含多帧的管道笔刷）');
       } else if (target === 'myb') {
         mk('安装到MyPaint.ps1', [
           '$ErrorActionPreference = "SilentlyContinue"',
@@ -486,11 +493,17 @@
       return Number((value * 100).toPrecision(6)) + '%';
     }
 
+    // 面向用户的易读精度：常规值最多保留两位小数，极小非零值保留两位有效数字，避免 6 位浮点噪音。
+    function reportNumber(value, scale, unit) {
+      const v = Number(value) * scale;
+      return (v !== 0 && Math.abs(v) < 0.01 ? Number(v.toPrecision(2)) : Number(v.toFixed(2))) + unit;
+    }
+
     function formatSpacingPercent(value) {
       if (value === undefined || value === null || value === '') return '未提供';
       if (!Number.isFinite(Number(value))) return '无效';
       const spacing = Number(value);
-      const rounded = spacing > 0 && spacing < 0.1 ? Number(spacing.toPrecision(3)) : Math.round(spacing * 10) / 10;
+      const rounded = spacing > 0 && spacing < 0.1 ? Number(spacing.toPrecision(2)) : Number(spacing.toFixed(2));
       return rounded + '%';
     }
   
@@ -591,6 +604,7 @@
         opts=Object.assign({},opts,{pressure:opts.pressureMode==='on'});
       }
       const isPhotoshopAbr = target === 'abr';
+      const subPercentAbr = target === 'udongman' ? opts.allowSubOneSpacing !== false : opts.allowSubOneSpacing;
       target = reportTarget(target);
       if (target === 'gobrush' && key === 'dualOn') return goPaintDualStatus(goPaintDual);
       const nativeGimpSize = (target === 'gbr' || target === 'gih') && nativeGimpTipFits(brush, opts.maxTipSize ?? opts.tipSize);
@@ -614,6 +628,37 @@
         if(sub.flipX||sub.flipY)return '未完整写入（副笔缺少内置原图，引用已保留，固定翻转未写出）';
         return '原生副笔引用保留（缺少副笔原图，笔触待验证）';
       }
+      if (target === 'prbr') {
+        if (key === 'roundness' || key === 'flipX' || key === 'flipY')
+          return brush._rawPrbrProps && !brush.tip ? '保留内置笔尖引用，未映射独立形状控件' : '近似（烘入内嵌笔尖，无独立圆度控件）';
+        if (key === 'spacingPct') {
+          const value = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
+          if (value === 0 && brush._rawPrbrProps?.['head-properties']?.spacing === 0)
+            return '参数映射（零间距按 0% 写入，实际叠色待核对）';
+          if (value > 200 || (value < 0.1 && brush._rawPrbrProps?.['head-properties']?.spacing * 100 !== value))
+            return '近似（间距限制为 ' + (value > 200 ? 200 : 0.1) + '%）';
+        }
+      }
+      if (target === 'ibispaint' && (key === 'roundness' || key === 'flipX' || key === 'flipY'))
+        return '近似（烘入笔尖图像，角度仍由原生字段控制）';
+      if ((target === 'gbr' || target === 'gih') && ['sizePx','spacingPct','opacity','flowPct','angle','roundness','scatterPct'].includes(key)) {
+        if (raw && brush._gimpTool)
+          return opts.gimpPreset ? '原样保留（随附原 .gtp 工具预设）' : '未写入原 .gtp 工具预设（仅保留笔尖文件）';
+        if (!raw && opts.gimpPreset && !(target === 'gih' && brush._rawKind === 'gih' &&
+            brush._rawGroup && opts.mode !== 'single')) {
+          if (key === 'flowPct') return '参数映射（配套 .gtp 喷枪流量，关闭定时喷涂，仅随移动出墨）';
+          if (key === 'opacity') return '参数映射（选择配套 .gtp 工具预设后应用画笔不透明度）';
+          if (key === 'angle') return '参数映射（.gtp 画笔角度按整圈换算至 ±180°）';
+          if (key === 'roundness') return brush.roundness < 5
+            ? '近似（.gtp 画笔圆度下限按 5% 处理）' : '参数映射（.gtp 纵横比控制纵向缩放）';
+          if (key === 'scatterPct') return brush.scatterOn && brush.scatterPct > 0
+            ? '近似（.gtp 使用画笔位置抖动，分布和多点数量可能不同）' : '未启用';
+          const value = withExportSettings(brush, opts)[key];
+          if (!Number.isFinite(value) || value < 1 || value > (key === 'sizePx' ? 10000 : 5000))
+            return '近似（.gtp 工具预设使用默认值或限制在 GIMP 可用范围内）';
+          return '参数映射（.gtp 工具预设保留小数，单独笔尖仍受像素和整数间距限制）';
+        }
+      }
       if ((target === 'gbr' || target === 'gih') && brush._rawKind === target &&
           ['hardness','opacity','minSizeRatio','angle','roundness'].includes(key) &&
           (raw || (!nativeGimpSize && rawBrushUnchanged(brush, opts)))) {
@@ -626,6 +671,36 @@
       }
       if (raw) return '原样保留';
       if (rawCache && rawCache.get(brush) === 'patch') return '原生参数局部更新（原位改写，保留未改动字段）';
+      if (key === 'spacingPct') {
+        const sp = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
+        if (Number.isFinite(sp)) {
+          if (target === 'gobrush' && brush.source !== 'gopaint') {
+            if (sp === 0) return '参数映射（连续档 0%，实际点距待验证）';
+            const rounded = Math.max(1, Math.min(100, Math.round(sp)));
+            if (rounded !== sp) return '近似（天生会画正间距为整数，写为' + rounded + '%）';
+          }
+          if (target === 'abr' && subPercentAbr && sp > 0 && sp < 1)
+            return '参数映射（写入 ' + formatSpacingPercent(Math.max(0.01, sp)) + '，低于 1% 的间距需核对宿主兼容性）';
+          if (target === 'abr' && (sp <= 0 || (!subPercentAbr && sp < 1)))
+            return '近似（避免关闭间距，按 1% 写出）';
+          if (isSutTarget(target) && sp < 0.1) return '近似（手动间距下限为 0.1%）';
+          if (target === 'painter' && sp === 0) return '近似（零间距按 1% 步进写出）';
+          if (target === 'sai2' && !brush._sai2ini && sp >= 1 && sp <= 1000 && !Number.isInteger(sp))
+            return '近似（散布图案间距取整为' + Math.round(sp) + '%）';
+          if (target === 'ibispaint' && (sp < 1 || sp > 500))
+            return '近似（爱笔思画间距范围为 1–500%，写为' + (sp < 1 ? 1 : 500) + '%）';
+        }
+      }
+      if (key === 'sizePx' && (target === 'medibang' || target === 'mbini')) {
+        const px = withExportSettings(brush, opts).sizePx;
+        const width = Math.max(1, Math.min(1000, px));
+        if (width !== px && Number.isFinite(px) &&
+            !(target === 'mbini' && Number(brush._medibangEntry?.width) === px))
+          return '近似（按 PC 版笔径范围限制为' + width + 'px）';
+      }
+      if (target === 'sai2' && key === 'angle' && Number.isFinite(brush.angle) &&
+          !Number.isInteger(brush.angle) && !brush._sai2ini)
+        return '近似（散布图案角度取整，保留整圈等价方向）';
       if (isPhotoshopAbr && key === 'hardness' && editableAbrComputedMain(withExportSettings(brush, opts), opts))
         return '参数映射（原生计算主笔硬度可编辑，不生成笔尖位图；笔触待验证）';
       if ((target === 'sut' || target === 'mtd') && (key === 'flipX' || key === 'flipY')) {
@@ -784,9 +859,25 @@
       }
       if (target === 'kbundle' && ['roundness','flipX','flipY'].indexOf(key) >= 0 &&
           !(brush._rawXml && opts.fidelity !== false && !opts.forceRebuild) && brush.tip)
-        return '近似（采样笔尖圆度/翻转已烘焙，角度由原生字段表达）';
+        return key !== 'roundness' ? '近似（采样笔尖翻转已烘焙，角度由原生字段表达）'
+          : brush.paintop === 'colorsmudge' ? '近似（采样涂抹笔尖圆度已烘焙）'
+          : brush.roundness < 5 ? '近似（采样笔尖 Ratio 最小按 5% 写出）'
+          : '参数映射（采样笔尖 Ratio 控制纵向缩放，独立于角度）';
       if (target === 'abr' && (key === 'flipX' || key === 'flipY')) return '参数映射（PS笔尖翻转字段，笔触待验证）';
-      if (['medibang','mbini'].indexOf(target) >= 0 && key === 'spacingPct') return '未写入（当前位图INI没有等价间距映射，需在目标软件手动设置）';
+      if (['medibang','mbini'].includes(target) && key === 'flowPct' && Number.isFinite(brush.flowPct)) {
+        if (target === 'mbini' && brush._medibangEntry && !/^bitmap$/i.test(brush._medibangEntry.type))
+          return '未映射（保留原生笔刷类型）';
+        return '近似（逐印章流量烘焙进笔尖透明通道，非独立滑块）';
+      }
+      if (['medibang','mbini'].indexOf(target) >= 0 && key === 'spacingPct') {
+        const entry = target === 'mbini' && brush._medibangEntry;
+        if (entry && !/^bitmap$/i.test(entry.type)) return '未映射绘图间隔（保留原类型选项）';
+        const sp = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
+        if (entry && !(opts.spacingOverride > 0) && Number(entry.option) === sp)
+          return '原样保留（绘图间隔 ' + sp + '）';
+        const step = Math.max(2, Math.min(100, Math.round(Number.isFinite(sp) ? sp : 5)));
+        return (step === sp ? '参数映射' : '近似') + '（位图绘图间隔 ' + step + '%，编辑器范围 2–100%）';
+      }
       if (target === 'gobrush' && key === 'textureDepth' && brush.hasTexture) {
         if (opts.noTextureBake === true) return '未写出（已关闭纹理输出）';
         if (opts.grainMode === 'tip') return '近似（按选项用笔尖生成纹理，未保留独立原纹理）';
@@ -828,13 +919,30 @@
           }
         };
         reportSpacing('主笔', brush.spacingPct);
+        if (brush.source !== 'bru' && !brush._bruExtra) {
+          const requested = override ?? brush.spacingPct;
+          const size = withExportSettings(brush, opts).sizePx;
+          const adjusted = hsjModel.spacingForBrushSize(requested, size);
+          if (requested >= BRU_MIN_SPACING_PCT && adjusted > requested)
+            changes.push('为保留笔径，主笔间距提高到' + formatSpacingPercent(adjusted));
+        }
         const nativeDual = dualRoute !== 'bake' && dualRoute !== 'main' &&
           (opts.embedSubTip === true || opts.bruEmbed === true || opts.dualPair !== false);
         if (nativeDual && brush.dualOn && brush.dualTip) {
-          const info = brush.dualBrush || {};
+          const info = resolveDualInfo(brush);
           reportSpacing('副笔', info.spacing === undefined ? brush.spacingPct : info.spacing);
         }
         if (changes.length) return '近似（' + changes.join('，') + '）';
+      }
+      if (key === 'spacingPct' && ['kbundle','sai2','myb'].indexOf(target) >= 0 && !(target === 'kbundle' && brush._rawXml && opts.fidelity !== false && !opts.forceRebuild)) {
+        const spacing = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
+        if (target === 'kbundle' && spacing < 2) return '近似（Krita 加载时将低于 2% 的间距提高至 2%，预设文件值与实际点距可能不同）';
+        if (target === 'myb' && spacing < 0.25)
+          return spacing > 0 ? '近似（按基准半径写为' + formatSpacingPercent(Math.max(0.125, spacing)) + '，轻压时点距可能变化）'
+            : '近似（零间距按 1% 步进写出）';
+        const min = target === 'kbundle' ? 0.1 : target === 'myb' ? 0.125 : 1;
+        const max = target === 'kbundle' ? 500 : target === 'myb' ? 200 : 1000;
+        if (spacing < min || spacing > max) return '近似（间距超出当前写端范围，已限制为' + min + '–' + max + '%）';
       }
       if (brush.source === 'procreate' && target !== 'brush' && target !== 'brushset') {
         if (key === 'angle') {
@@ -870,6 +978,9 @@
         if (key === 'roundness' && pressureSizeOn(adjusted) && adjusted.roundness < (adjusted.minSizeRatio || 0) * 100)
           return '近似（Procreate尺寸下限限制最小圆度，无法完全压扁）';
       }
+      if (target === 'myb' && key === 'flowPct' && Number.isFinite(brush.flowPct) &&
+          (!brush._rawMyb || brush._mybFlowEditable))
+        return '参数映射（opaque_multiply 控制逐印章流量，叠色与整笔不透明度上限受引擎影响）';
       if (target === 'myb' && key === 'roundness' &&
           (brush.roundness < 5 || brush.roundness > 100))
         return '近似（MyPaint 椭圆比对应的可表达圆度约 5–100%，已限制为 ' +
@@ -890,19 +1001,31 @@
             return '近似（笔尖为' + actual + 'px，生成散布副本时单元会扩大，显示尺寸包含留白）';
           if (actual !== requested) return '近似（受笔尖最大边长' + limit + 'px及整数像素限制，当前单笔资源为' + actual + 'px）';
         }
+        if (target === 'sai2' && (opts.sai2Native || opts.sai2Profile) && Number.isFinite(requested)) {
+          const active = Math.max(1, Math.min(50000, Math.round(requested * 10))) / 10;
+          return (active === requested ? '参数映射' : '近似') + '（原生工具当前笔径 ' + active + 'px，散布图案尺寸另设）';
+        }
+        if (target === 'sai2' && requested >= 1 && requested <= 5000 && !Number.isInteger(requested) && !brush._sai2ini)
+          return '近似（散布图案尺寸取整为' + Math.round(requested) + 'px，工具直径另设）';
         if (target === 'sai2' && requested > 5000) return '近似（SAI2 写端上限 5000px，实际写为 5000px）';
         if ((target === 'sai2' || target === 'myb') && requested < 1) return '近似（当前写端最小尺寸1px）';
       }
-      if (key === 'sizePx' && (target === 'brush' || target === 'brushset')) {
+      if ((key === 'sizePx' || key === 'spacingPct') && (target === 'brush' || target === 'brushset')) {
         const adjusted = withExportSettings(brush, opts);
         const spacing = procreate.plotSpacingForBrush(adjusted);
         const limit = 256 * (1 + 15 * Math.min(1, spacing / 0.02));
-        if (adjusted.sizePx > limit) return '近似（超过Procreate当前间距下的尺寸上限，已缩小至上限）';
+        if (key === 'sizePx' && adjusted.sizePx > limit) return '近似（超过Procreate当前间距下的尺寸上限，已缩小至上限）';
       }
       if (key === 'eraser' && target === 'kbundle' && brush.eraserAmount > 0 && brush.eraserAmount < 1) return '近似（连续橡皮强度映射为橡皮开关）';
       if (target === 'sai2' && (key === 'smudgeOn' || key === 'wetEdgesOn') && brush[key] === true &&
           !(Number(key === 'smudgeOn' ? brush.smudgeAmount : brush.wetEdgesAmount) > 0))
         return '未写出（已开启但强度为 0；SAI2 只按强度写入 blend/water=0，回读为关闭）';
+      if (target === 'sai2' && opts.sai2Native && key === 'opacity')
+        return '原生工具浓度（实绘验证与逐印章流量相乘）';
+      if (target === 'sai2' && opts.sai2Native && key === 'flowPct')
+        return '原生散布流量（实绘验证 30% 流量与 60% 工具浓度叠加约为 18%）';
+      if (target === 'sai2' && opts.sai2Native && ['minSizeRatio','minOpacityRatio','hardness','pressureSize','pressureOpacity'].includes(key))
+        return '原生散布工具近似映射（.saitdat，待实绘核对）';
       if (target === 'sai2' && ['opacity','minSizeRatio','minOpacityRatio','hardness','pressureSize','pressureOpacity','smudgeOn','wetEdgesOn','smoothingStrength'].indexOf(key) >= 0) return opts.pressure === false && (key === 'pressureSize' || key === 'pressureOpacity')
         ? '兼容参数（按导出设置关闭压感；写进包内 SAI2参数记录.txt，不是新版原生工具预设）'
         : '兼容参数（写进包内 SAI2参数记录.txt，需在SAI2工具里设置；不是新版原生工具预设）';
@@ -922,12 +1045,6 @@
       if (key === 'scatterCount' && (target === 'brush' || target === 'brushset') && brush.scatterCount > 16) return '近似（目标写端最多16个笔尖，数量已限制为16）';
       if (target === 'sai2' && key === 'angleJitterDeg') return '参数映射（转换为SAI2角度随机百分比，100%=±180°已实绘验证）';
       if (target !== 'sai2' && key === 'roundness' && brush._sai2AspectOriginalTip) return '近似（原始横扁宽高比已烘焙进笔尖，像素取样存在舍入）';
-      if (key === 'spacingPct' && ['kbundle','sai2','myb'].indexOf(target) >= 0 && !(target === 'kbundle' && brush._rawXml && opts.fidelity !== false && !opts.forceRebuild)) {
-        const spacing = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
-        const min = target === 'kbundle' ? (brush.tip ? 0.5 : 1) : 1;
-        const max = target === 'kbundle' ? 500 : target === 'myb' ? 200 : 1000;
-        if (spacing < min || spacing > max) return '近似（间距超出当前写端范围，已限制为' + min + '–' + max + '%）';
-      }
       if (key === 'smudgeOn' && target === 'kbundle') {
         // Native Krita fidelity keeps the preset XML (paintopid + ColorRateValue untouched);
         // only the rebuild path drops the engine back to the pixel brush.
@@ -1017,6 +1134,7 @@
           if (!tex) return '未写出（缺少原纹理图）';
           if (tex.gray && tex.gray.length && tex.gray.every(function (v) { return v === tex.gray[0]; }))
             return '未写出（纹理为纯色图，已跳过 brushtex）';
+          if (opts.sai2Native) return '纹理 BMP 与原生引用（条纹样本已验证自动绑定，复杂纹理需核对）';
           return '配套纹理BMP（需在SAI2手动选择纹理，未自动绑定新版工具预设）';
         }
         if (target === 'kbundle') {
@@ -1149,14 +1267,14 @@
       });
       const NL = String.fromCharCode(10);
       const fields = [
-        ['尺寸', 'sizePx', function (v) { return Math.round(v) + 'px'; }],
+        ['尺寸', 'sizePx', function (v) { return reportNumber(v, 1, 'px'); }],
         ['间距', 'spacingPct', formatSpacingPercent],
-        ['角度', 'angle', function (v) { return Math.round(v) + '°'; }],
-        ['圆度', 'roundness', function (v) { return Math.round(v) + '%'; }],
+        ['角度', 'angle', function (v) { return reportNumber(v, 1, '°'); }],
+        ['圆度', 'roundness', function (v) { return reportNumber(v, 1, '%'); }],
         ['水平翻转', 'flipX', function () { return '开'; }],
         ['垂直翻转', 'flipY', function () { return '开'; }],
-        ['不透明度', 'opacity', function (v) { return Math.round(v * 100) + '%'; }],
-        ['流量', 'flowPct', function (v) { return Math.round(v * 100) + '%'; }],
+        ['不透明度', 'opacity', function (v) { return reportNumber(v, 100, '%'); }],
+        ['流量', 'flowPct', function (v) { return reportNumber(v, 100, '%'); }],
         ['硬度', 'hardness', function (v) { return Math.round(v * 100) + '%'; }],
         ['最小直径', 'minSizeRatio', function (v) { return Math.round(v * 100) + '%'; }],
         ['最小不透明度', 'minOpacityRatio', function (v) { return Math.round(v * 100) + '%'; }],
@@ -1186,6 +1304,7 @@
         brush: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理深度','锥度','湿边','混色/涂抹','颜色动态','平滑'],
         kbundle: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','散布','纹理深度','混色/涂抹','颜色动态'],
         gbr: ['尺寸','间距'], gih: ['尺寸','间距'],
+        prbr: ['尺寸','间距','角度','不透明度','硬度','流量','压感尺寸','最小直径','散布','湿边','混色/涂抹'],
         myb: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','硬度','最小直径','最小不透明度','大小随机','散布','混色/涂抹','颜色动态'],
         painter: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','大小随机','散布'], sai2: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','数量随机','圆度随机','湿边','混色/涂抹','颜色动态','前背景色随机','色相随机','饱和度随机','亮度随机','平滑','纹理深度'], png: ['尺寸','间距','角度','圆度','不透明度'],
         medibang: ['尺寸','不透明度','最小直径','压感尺寸','压感不透明度'], mbini: ['尺寸','不透明度','最小直径','压感尺寸','压感不透明度'],
@@ -1266,7 +1385,8 @@
       out.push('<div class="meta">目标格式：<b>' + esc(targetLabel) + '</b> · 笔刷数：' + countLabel + (meta && meta.fileName ? ' · 来源：' + esc(meta.fileName) : '') + '</div>');
       out.push('<div class="meta">状态按当前写出路径判断；参数映射不等于笔触一致，目标软件效果仍需验证。</div>');
       out.push('<div class="meta">双笔刷：ABR / Procreate 写出原生结构，画世界默认每支源笔刷输出一条；不能安全内嵌副笔时，按静态合成或仅主笔输出。可另选「主笔+辅助条目」。</div>');
-      if (MANUAL_ADVICE[target]) out.push('<div class="meta">手动补全建议：' + esc(MANUAL_ADVICE[target]) + '</div>');
+      if (target === 'sai2' && options?.sai2Native) out.push('<div class="meta">原生工具组为实验功能，请按包内说明在设置副本中登记并验证。</div>');
+      else if (MANUAL_ADVICE[target]) out.push('<div class="meta">手动补全建议：' + esc(MANUAL_ADVICE[target]) + '</div>');
       brushList.forEach(function (b, idx) {
         out.push('<div class="card">');
         out.push('<div class="tip">' + thumb(b) + '<div>' + esc(b.name || ('笔刷 ' + (idx + 1))) + '</div></div>');
@@ -1331,14 +1451,15 @@
       brushset: '双笔刷写入 Sub01，倾斜/速度动态分别映射；请在 Procreate 验证笔触',
       brush: '双笔刷写入 Sub01，倾斜/速度动态分别映射；请在 Procreate 验证笔触',
       kbundle: '不透明度/流量曲线：在 Krita「画笔设置」里手动调；双笔刷：已合成近似',
-      gbr: '不透明度和散布需在 GIMP 中另设；重建时静态圆度体现在笔尖图中',
-      gih: '不透明度需在 GIMP 中另设；使用散布副本时请核对显示尺寸',
+      gbr: '如有 .gtp 请选用同名工具预设。仅导出位图时请核对画笔设置',
+      gih: '如有 .gtp 请选用同名工具预设。仅导出管道时请核对显示尺寸',
+      prbr: '可选原生组 .przp。若未识别笔尖，可逐支导出并在 Head 页导入备用 .head.png',
       myb: '当前仅输出参数化圆形/椭圆笔尖，不写入自定义采样笔尖、双笔或纹理图；速度/倾斜需手动配置',
       painter: '笔尖/半径：Painter 里按 PNG/nib 手动微调；双笔刷：已合成近似',
       sai2: '输出可直接拖进 文档\\SYSTEMAX Software Development 的 SAIv2/settings 目录；包内 SAI2参数记录.txt 是兼容参数文本，不是新版.saitdat原生预设。工具尺寸/浓度/压感与配套纹理需在SAI2中设置',
       png: '仅笔尖图 + 参数文本，需在目标软件里手动建笔刷',
       medibang: '位图笔刷导入后可在 MediBang 里调间距/压感',
-      mbini: '复制到 CloudAlpaca 后重启；程序笔刷已转成位图笔刷',
+      mbini: '在备份中合并 Brush2.ini 后重启，普通位图请核对绘图间隔',
       gobrush: '压力曲线按模板写入，可在天生会画里手动调曲线',
       gopaint_set: '压力曲线按模板写入，可在天生会画里手动调曲线',
       gopaint_abr: '文本参数有限，需在目标软件里补全'
@@ -1613,14 +1734,14 @@
       const NL = String.fromCharCode(10);
       if (!Array.isArray(targets)) targets = [targets]; // 防呆：传字符串时按字符迭代会生成逐字符假报告
       const fields = [
-        ['尺寸', 'sizePx', function (v) { return Math.round(v) + 'px'; }],
+        ['尺寸', 'sizePx', function (v) { return reportNumber(v, 1, 'px'); }],
         ['间距', 'spacingPct', formatSpacingPercent],
-        ['角度', 'angle', function (v) { return Math.round(v) + '°'; }],
-        ['圆度', 'roundness', function (v) { return Math.round(v) + '%'; }],
+        ['角度', 'angle', function (v) { return reportNumber(v, 1, '°'); }],
+        ['圆度', 'roundness', function (v) { return reportNumber(v, 1, '%'); }],
         ['水平翻转', 'flipX', function () { return '开'; }],
         ['垂直翻转', 'flipY', function () { return '开'; }],
-        ['不透明度', 'opacity', function (v) { return Math.round(v * 100) + '%'; }],
-        ['流量', 'flowPct', function (v) { return Math.round(v * 100) + '%'; }],
+        ['不透明度', 'opacity', function (v) { return reportNumber(v, 100, '%'); }],
+        ['流量', 'flowPct', function (v) { return reportNumber(v, 100, '%'); }],
         ['硬度', 'hardness', function (v) { return Math.round(v * 100) + '%'; }],
         ['最小直径', 'minSizeRatio', function (v) { return Math.round(v * 100) + '%'; }],
         ['最小不透明度', 'minOpacityRatio', function (v) { return Math.round(v * 100) + '%'; }],
@@ -1652,6 +1773,7 @@
         brush: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','大小随机','角度随机','散布','散布数量','纹理','压感尺寸','压感不透明度','锥度','湿边','混色/涂抹','颜色动态','平滑'],
         kbundle: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','散布','纹理','压感尺寸','压感不透明度','混色/涂抹','颜色动态'],
         gbr: ['尺寸','间距'], gih: ['尺寸','间距'],
+        prbr: ['尺寸','间距','角度','不透明度','硬度','流量','压感尺寸','最小直径','散布','湿边','混色/涂抹'],
         myb: ['橡皮模式','尺寸','间距','角度','圆度','不透明度','硬度','最小直径','最小不透明度','大小随机','散布','压感尺寸','压感不透明度','混色/涂抹','颜色动态'],
         ibispaint: ['尺寸','间距','角度','不透明度','流量','最小直径','最小不透明度','大小随机','角度随机','散布','压感尺寸','压感不透明度','锥度','湿边','混色/涂抹'],
         painter: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','大小随机','散布'], sai2: ['尺寸','间距','角度','圆度','不透明度','流量','硬度','最小直径','最小不透明度','压感尺寸','压感不透明度','大小随机','角度随机','散布','散布数量','数量随机','圆度随机','湿边','混色/涂抹','颜色动态','前背景色随机','色相随机','饱和度随机','亮度随机','平滑','纹理深度'], png: ['尺寸','间距','角度','圆度','不透明度'],
@@ -1667,10 +1789,11 @@
         kbundle: 'Krita 重建时优先保留源压感曲线；颜色随机按像素画笔近似，其他颜色驱动需手动调整',
         gbr: 'GBR 保存笔尖图像，v2 单元头记录整数间距，不保存独立硬度',
         gih: '完整原管道整包导出可保留选帧方式；按支导出或只选部分会拆分。GIH 不保存独立硬度',
+        prbr: '圆度烘入内嵌笔尖，双笔和纹理未完整映射',
         myb: '当前MyPaint导出不写入自定义采样笔尖、双笔或纹理图；速度/倾斜未映射',
-        ibispaint: '爱笔思画无模板 .ipv 导出笔尖图（最大 512px 灰阶）与试画参数（含基础压感、速度、起收笔、水彩混色、抖动、轮廓和部分混合模式）；返回图库时触发官方原创图案上传并可注册为自定义笔刷；自定义纹理另存为 *_纹理.ipv；副笔可烘焙到主笔尖，不能独立调整',
+        ibispaint: '爱笔思画无模板 .ipv 导出笔尖图（最大 512px 灰阶）与试画参数（含基础压感、速度、起收笔、水彩混色、抖动、轮廓和部分混合模式）；返回图库时触发官方原创图案上传并可注册为自定义笔刷；自定义纹理另存为 *_纹理.ipv；副笔可烘焙到主笔尖，不能独立调整。部分 Procreate 密集双笔会模拟起收笔，部分湿边会沿笔迹加强边缘，无法模拟颜料实际扩散',
         painter: 'Painter写出基础XML和有损JPEG笔尖；独立材质及复杂引擎未还原',
-        sai2: 'SAI2输出 SAIv2/settings 目录树（拖进去即用）；参数记录仅为兼容文本，新版原生.saitdat工具预设尚未验证',
+        sai2: opts?.sai2Native ? '原生散布工具组，基础尺寸和浓度已实绘验证，数位笔压感待验证' : 'SAI2输出 SAIv2/settings 目录树（拖进去即用）；参数记录仅为兼容文本，新版原生.saitdat工具预设尚未验证',
         png: 'PNG 只导出笔尖图 + 参数文本',
         medibang: 'MediBang 只写基础字段', mbini: 'MediBang 云笔刷只写基础字段',
         gobrush: '天生会画保留原样单支，重建映射主要数值和已知独立压力曲线；原生笔触待验证',
@@ -1765,6 +1888,7 @@
         if (requestedTarget === 'udongman') lines.push('  手动补全建议：通过子工具/工具组面板导入ABR后检查尺寸、间距与纹理，不把PS图案安装步骤视为优动漫原生流程。');
         else if (requestedTarget === 'udongman_sut' && !brushList.every(b => rawCache.get(b))) lines.push('  手动补全建议：重建的笔刷导入后核对素材、纹理强度/比例，压感等动态在「子工具详情」面板手动开启。');
         else if (requestedTarget === 'udongman_mtd') lines.push('  手动补全建议：双击 .mtd 用绘画助手导入，核对素材及动态；如绘画助手拒绝导入请改用 .sut 或 ABR 兼容目标。');
+        else if (target === 'sai2' && opts?.sai2Native) lines.push('  按包内说明在设置副本中登记原生工具组。');
         else if (MANUAL_ADVICE[target]) lines.push('  手动补全建议：' + MANUAL_ADVICE[target]);
         lines.push('');
       }

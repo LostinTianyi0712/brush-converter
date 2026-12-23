@@ -720,6 +720,13 @@
     return out;
   }
 
+  // Avoid an extra endpoint when division lands a few ulps above an integer.
+  function diameterUnits(px, dpi) {
+    const raw = px / 2.3 * 300 / dpi;
+    const nearest = Math.round(raw);
+    return Math.abs(raw - nearest) < 1e-10 ? nearest : raw;
+  }
+
   function constrainNativeSize(info, size, extra, label, warnings) {
     const [hiKey, loKey] = SIZE_BOUND_PROPS;
     const own = (obj, name) => obj && Object.prototype.hasOwnProperty.call(obj, name);
@@ -819,6 +826,7 @@
           }
         }
         const base = sub.gopaintPropBase;
+        let subOpacity = null, subDiameter = sub.sizePx, sizeEdited = false;
         if (base) {
           // 两个编辑入口都指向同一支原生副笔；仅写回实际改动的图表轴。
           const edited = function (key, alias = key) {
@@ -826,8 +834,37 @@
             const alt = brush.dualBrush && brush.dualBrush[alias];
             return Number.isFinite(alt) && alt !== base[key] ? alt : undefined;
           };
+          // Native GoPaint layers retain independent spacing when the main slider changes.
           const spacing = edited('spacingPct', 'spacing');
-          if (nativeSpacingAxis(sub) && (spacing === 0 || (spacing >= 1 && spacing <= 100))) plan.strokeSpacing = Math.round(spacing);
+          if (Number.isFinite(base.sizePx)) {
+            const alias = brush.dualBrush?.diameter;
+            if (sub.sizePx === base.sizePx && Number.isFinite(alias) && alias > 0 && alias !== base.diameter)
+              subDiameter = alias;
+            sizeEdited = subDiameter !== base.sizePx || sub.minSizeRatio !== base.minSizeRatio;
+            const opacityEdit = edited('opacity'), flowEdit = edited('flowPct');
+            const minEdit = edited('minOpacityRatio');
+            if (opacityEdit !== undefined || minEdit !== undefined || flowEdit !== undefined) {
+              const {meta} = gobrush.extractProps(data);
+              const axis = (key, group) => meta[key]?.type === 'VALUE' && meta[key].group === group;
+              const percent = value => Math.max(0, Math.min(100, Math.round(value * 100)));
+              if (opacityEdit !== undefined || minEdit !== undefined) {
+                if (axis('propertiesMaxAlpha','propertiesAction') && axis('propertiesMinAlpha','propertiesAction')) {
+                  const alpha = percent(opacityEdit ?? sub.opacity);
+                  if (opacityEdit !== undefined) subOpacity = plan.propertiesMaxAlpha = alpha;
+                  plan.propertiesMinAlpha = Math.max(0, Math.min(alpha, Math.round(alpha * (minEdit ?? sub.minOpacityRatio))));
+                } else warnings.push('天生会画「' + name + '」缺少可确认的副笔不透明度控件，已保留原值。');
+              }
+              if (flowEdit !== undefined) {
+                if (axis('renderingFlow','renderingBlend')) plan.renderingFlow = percent(flowEdit);
+                else warnings.push('天生会画「' + name + '」缺少可确认的副笔流量控件，已保留原值。');
+              }
+            }
+          }
+          if (nativeSpacingAxis(sub) && spacing >= 0) {
+            plan.strokeSpacing = spacing === 0 ? 0 : Math.max(1, Math.min(100, Math.round(spacing)));
+            if (spacing > 100 || (spacing > 0 && spacing < 1))
+              warnings.push('天生会画「' + name + '」副笔间距 ' + spacing + '% 超出正间距范围，已写为 ' + plan.strokeSpacing + '%。');
+          }
           const angle = edited('angle'), roundness = edited('roundness');
           if (angle !== undefined && base.angle !== undefined) plan.shapeRotationAngle = graphAngle(angle);
           if (roundness !== undefined && base.roundness !== undefined) plan.shapeCompression = graphCompression(roundness);
@@ -840,8 +877,8 @@
         }
         // 整体尺寸倍数必须同样作用到原生副笔，保持主副比例。
         let subSize = null;
-        const scale = Number(extra.sizeScale);
-        if (Number.isFinite(scale) && scale > 0 && scale !== 1 && Number(sub.sizePx) > 0) {
+        const scale = Number.isFinite(extra.sizeScale) && extra.sizeScale > 0 ? extra.sizeScale : 1;
+        if ((sizeEdited || scale !== 1) && Number(subDiameter) > 0) {
           const cur = gobrush.extractProps(data);
           const hi = cur.meta.propertiesMaxSize, lo = cur.meta.propertiesMinSize;
           const curMax = cur.values.propertiesMaxSize, curMin = cur.values.propertiesMinSize;
@@ -851,8 +888,8 @@
               Number.isInteger(hi.max) && hi.max >= 1 && hi.max === lo.max) {
             const dpiRaw = Number(extra.canvasDpi === undefined ? 300 : extra.canvasDpi);
             const dpi = Number.isFinite(dpiRaw) && dpiRaw > 0 ? dpiRaw : 300;
-            const px = Number(sub.sizePx) * scale;
-            const diameterPct = px / 2.3 * 300 / dpi;
+            const px = Number(subDiameter) * scale;
+            const diameterPct = diameterUnits(px, dpi);
             const maxSizePct = Math.max(1, Math.ceil(diameterPct), curMax);
             const ratio = Number.isFinite(sub.minSizeRatio) ? Math.max(0, Math.min(1, sub.minSizeRatio)) : 0.1;
             const minSizePct = Math.min(maxSizePct, Math.round(diameterPct * ratio));
@@ -860,13 +897,13 @@
               Math.max(0, Math.min(100, Math.round((diameterPct - minSizePct) / (maxSizePct - minSizePct) * 100)));
             plan.propertiesMaxSize = maxSizePct;
             plan.propertiesMinSize = minSizePct;
-          }
+          } else warnings.push('天生会画「' + name + '」缺少可确认的副笔笔径控件，已保留原值。');
         }
         if (Object.keys(plan).length) {
-          const subExtra = {propPlan:plan};
+          const subExtra = {propPlan:plan, opacityTouched:subOpacity !== null};
           if (subSize !== null) subExtra.sizeTouched = true;
           const constrained = constrainNativeSize(data, subSize, subExtra, '天生会画「' + name + '」副笔', warnings);
-          data = patchInfoInPlace(data, null, null, constrained.size, null, constrained.extra) || data;
+          data = patchInfoInPlace(data, null, null, constrained.size, subOpacity, constrained.extra) || data;
         }
       }
       const old = brush && brush.gopaintPropBase && brush.gopaintPropBase.opacity;
@@ -1237,19 +1274,68 @@
     // Inverse of the native interpolation, calibrated empirically at 300dpi.
     // Keep native bounds when possible; choose a close bound for foreign
     // brushes so the integer toolbar percentage retains small-size detail.
-    const diameterPct = px / 2.3 * 300 / dpi;
+    const diameterPct = diameterUnits(px, dpi);
     const minRatio = EXTRA.minSizeRatio === undefined ? 0.1 : Math.max(0, Math.min(1, EXTRA.minSizeRatio));
-    const maxSizePct = Math.max(1, Math.ceil(diameterPct), Math.round(EXTRA.maxSizePct > 0 ? EXTRA.maxSizePct : 0));
-    const minSizePct = Math.min(maxSizePct, Math.round(diameterPct * minRatio));
-    const size = maxSizePct === minSizePct ? 100 : Math.max(0, Math.min(100, Math.round((diameterPct - minSizePct) / (maxSizePct - minSizePct) * 100)));
+    let maxSizePct = Math.max(1, Math.ceil(diameterPct), Math.round(EXTRA.maxSizePct > 0 ? EXTRA.maxSizePct : 0));
+    // With size pressure explicitly disabled the two neighbouring stops
+    // can encode a fractional fixed diameter. Never loosen an active floor.
+    const autoRange = brush.source !== 'gopaint' && EXTRA.maxSizePct === undefined && !EXTRA.prop18;
+    const sizePressureOff = USER.pressure === false || (USER.pressure === undefined && brush.pressureSize === false);
+    const fixed = autoRange && USER.minSizeRatio === undefined && minRatio === 1 && sizePressureOff &&
+      diameterPct >= 1 && diameterPct < 1600 && !Number.isInteger(diameterPct);
+    const minSizePct = fixed ? Math.floor(diameterPct) : Math.min(maxSizePct, Math.round(diameterPct * minRatio));
+    const position = high => high === minSizePct ? 100 :
+      Math.max(0, Math.min(100, Math.round((diameterPct - minSizePct) / (high - minSizePct) * 100)));
+    let size = position(maxSizePct);
+    // The toolbar interpolates integer endpoints in 100 steps. Keep the
+    // physical minimum. First try up to twice the initial span. A wider
+    // range must also preserve or improve any active/requested pressure ratio.
+    if (autoRange && minRatio < 1 && diameterPct > minSizePct) {
+      const limit = Math.min(1600, maxSizePct + (maxSizePct - minSizePct));
+      let best = minSizePct + (maxSizePct - minSizePct) * size / 100;
+      for (let high = maxSizePct + 1; high <= limit && Math.abs(best - diameterPct) > 1e-9; high++) {
+        const step = position(high);
+        const value = minSizePct + (high - minSizePct) * step / 100;
+        if (value <= 0 || Math.abs(value - diameterPct) + 1e-9 >= Math.abs(best - diameterPct)) continue;
+        if ((!sizePressureOff || USER.minSizeRatio !== undefined) && best > 0 &&
+            Math.abs(minSizePct / value - minRatio) > Math.abs(minSizePct / best - minRatio)) continue;
+        maxSizePct = high;
+        size = step;
+        best = value;
+      }
+      // Spend slider resolution only for a substantial accuracy gain.
+      // For a positive floor require at least 25 usable steps, a fourfold
+      // improvement and no increase in the minimum pressure ratio error.
+      const zeroFloor = minRatio === 0 && minSizePct === 0;
+      if (zeroFloor || minSizePct > 0) {
+        const maxError = Math.abs(best - diameterPct) / (zeroFloor ? 2 : 4);
+        const minPosition = zeroFloor ? 0.4 : 0.25;
+        const end = Math.min(1600, Math.floor(minSizePct + (diameterPct - minSizePct) / minPosition));
+        for (let high = limit + 1; high <= end && maxError > 1e-9; high++) {
+          const step = position(high);
+          const value = minSizePct + (high - minSizePct) * step / 100;
+          if (!zeroFloor && Math.abs(minSizePct / value - minRatio) > Math.abs(minSizePct / best - minRatio)) continue;
+          const error = Math.abs(value - diameterPct);
+          if (error > maxError || error + 1e-9 >= Math.abs(best - diameterPct)) continue;
+          maxSizePct = high;
+          size = step;
+          best = value;
+        }
+      }
+    }
     EXTRA.maxSizePct = maxSizePct;
     EXTRA.minSizePct = minSizePct;
     const spacingValue = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
     // 【第713轮 MatePad Pro 16.0 真机标定】天生会画「线条→间距」滑块上限为 100%，
     // 写入 >100（如 165/500）会被真机直接归零为 0% 导致印章糊成实心条，必须钳位到 100。
-    const spacing = spacingValue === 0 && nativeSpacingAxis(brush) ? 0 :
+    // The foreign rebuild template has a 0..100 VALUE axis. Zero denotes
+    // continuous stamping. A positive interval must never round down to it.
+    const spacing = spacingValue === 0 && (brush.source !== 'gopaint' || nativeSpacingAxis(brush)) ? 0 :
       Math.max(1, Math.min(100, Math.round(spacingValue === undefined ? 25 : spacingValue)));
     const opacity = Math.max(0, Math.min(100, Math.round((brush.opacity === undefined ? 1 : brush.opacity) * 100)));
+    const spacingWarning = Number.isFinite(spacingValue) && spacingValue > 0 &&
+      (spacingValue < 1 || spacingValue > 100) && USER.prop18?.strokeSpacing === undefined
+      ? '天生会画「' + name + '」间距 ' + spacingValue + '% 超出正间距范围，已写为 ' + spacing + '%。' : null;
     // 原位改写和重建共用优先级：显式选项 > 改过的原生滑块 > 改过的统一缩放 > 原生值。
     // 仅在有真实纹理时按原图宽换算；未改时不对读侧舍入后的缩放做反算。
     if (EXTRA.grainScale === undefined && brush.source === 'gopaint') {
@@ -1270,6 +1356,8 @@
       if (EXTRA.grainScale !== undefined) EXTRA.grainScale = Math.max(1, Math.min(100, Math.round(Number(EXTRA.grainScale) || 25)));
       populatePropPlan(brush, USER, spacing, opacity);
       const patched = patchGobrushContainer(brush._rawGobrush, brush.gopaintUuid, name, size, opacity, EXTRA, brush);
+      if (patched && spacingWarning && EXTRA.propPlan?.strokeSpacing === spacing)
+        patched.warnings = (patched.warnings || []).concat(spacingWarning);
       if (patched || opts._verifyNativeDual) return patched;
     }
     const tip = limitImage(whiteShape(tipRgba(brush)), Math.max(1, Math.min(2048, opts.maxTipSize || 2048)));
@@ -1307,6 +1395,26 @@
     populatePropPlan(brush, USER, spacing, opacity, true, foreignGraph);
     const nativeSizeLimit = originalSizeLimit(brush, tip, EXTRA);
     EXTRA.nativeSizeLimit = nativeSizeLimit;
+    const warnings = [spacingWarning].filter(Boolean);
+    if (nativeSizeLimit === undefined) {
+      // The rebuild template describes a 0..1600 scale in C015.
+      const plan = Object.assign({}, EXTRA.propPlan, EXTRA.prop18);
+      const high = plan.propertiesMaxSize, low = plan.propertiesMinSize;
+      if (Number.isFinite(high) && Number.isFinite(low)) {
+        const end = Math.max(0, Math.min(1600, Math.round(high)));
+        const start = Math.max(0, Math.min(end, Math.round(low)));
+        if (end !== high || start !== low) {
+          const current = low + (high - low) * size / 100;
+          size = start === end ? 100 : Math.max(0, Math.min(100, Math.round((current - start) * 100 / (end - start))));
+          plan.propertiesMaxSize = end;
+          plan.propertiesMinSize = start;
+          EXTRA.propPlan = plan;
+          EXTRA.prop18 = undefined;
+          warnings.push('天生会画「' + name + '」笔径范围超出模板限制，已调整。当前画布上限约 ' +
+            Number((3680 * dpi / 300).toFixed(3)) + ' px。');
+        }
+      }
+    }
 
     const info = buildInfo(uuid, name, size, spacing, opacity, tip, grain, shapeBytes, grainBytes);
     const files = [
@@ -1319,6 +1427,7 @@
     ];
     void opts;
     return { bytes: zip.writeGopaint(files, uuid), name: name, uuid: uuid,
+      ...(warnings.length ? {warnings} : {}),
       nativeSizeRangeRetained: nativeSizeLimit !== undefined };
   }
 

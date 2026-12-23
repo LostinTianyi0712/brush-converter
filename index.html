@@ -109,11 +109,12 @@
             <option value="gopaint">华为天生会画 .gobrush（画世界不认）</option>
             <option value="gopaint_set">华为天生会画 .gobrushes（成组）</option>
             <option value="ibispaint">爱笔思画 .ipv（笔刷图案）</option>
-            <option value="sai2">SAI2 散布（可直接拖入 SAI2）</option>
+            <option value="sai2">SAI2 散布（素材 / 原生工具组）</option>
             <option value="kbundle">Krita .bundle</option>
             <option value="gbr">GIMP .gbr</option>
             <option value="gih">GIMP .gih</option>
             <option value="myb">MyPaint .myb</option>
+            <option value="prbr">Infinite Painter .prbr / .przp（实验）</option>
             <option value="painter">Corel Painter</option>
             <option value="medibang">MediBang 笔刷包</option>
             <option value="mbini">MediBang 云包</option>
@@ -159,12 +160,38 @@
                 </div>
                 <div class="opt">
                   <label for="optSpacing">间距（%）</label>
-                  <input id="optSpacing" type="number" min="1" max="1000" step="1" placeholder="沿用原间距">
+                  <input id="optSpacing" type="number" min="0.1" max="1000" step="any" placeholder="沿用原间距">
                 </div>
               </div>
             </div>
             <div class="og-sec">
               <div class="opt-section">格式专属</div>
+              <div class="fmt-panel" data-for="prbr">
+                <div class="fmt-title">Infinite Painter</div>
+                <div class="opt-row">
+                  <div class="opt">
+                    <label for="optIpPack">整包模式</label>
+                    <select id="optIpPack">
+                      <option value="files" selected>逐支 .prbr 和备用笔尖</option>
+                      <option value="native">原生笔刷组 .przp</option>
+                    </select>
+                    <small>原生组可在 Infinite Painter 中一次导入。圆度写入内嵌笔尖，角度由 PRBR 控制；如未自动识别笔尖，请在 Head 页导入同名 .head.png。</small>
+                  </div>
+                </div>
+              </div>
+              <div class="fmt-panel" data-for="gbr gih all">
+                <div class="fmt-title">GIMP 位图笔刷</div>
+                <div class="opt-row">
+                  <div class="opt">
+                    <label for="optGimpPreset">附带工具预设（.gtp）</label>
+                    <select id="optGimpPreset">
+                      <option value="1" selected>重建笔尖时附带 .gtp 工具预设（保留不透明度/流量/笔径等）</option>
+                      <option value="0">只导出笔尖</option>
+                    </select>
+                    <small>把 .gbr 或 .gih 放入 brushes，把 .gtp 放入 tool-presets，重启 GIMP 后选择同名工具预设生效。原样导出时仅保留已配对的预设。</small>
+                  </div>
+                </div>
+              </div>
               <div class="fmt-panel" data-for="bru all">
                 <div class="fmt-title">画世界 .bru 专属</div>
                 <div class="opt-row">
@@ -194,7 +221,7 @@
                   <div class="opt">
                     <label for="optBruDensity">笔迹浓度</label>
                     <select id="optBruDensity">
-                      <option value="off" selected>保持原不透明度（默认）</option>
+                      <option value="off" selected>按笔刷特性补偿（默认）</option>
                       <option value="auto">自动平衡笔迹浓度</option>
                     </select>
                   </div>
@@ -246,6 +273,18 @@
               <div class="fmt-panel" data-for="sai2 all">
                 <div class="fmt-title">SAI2 专属</div>
                 <div class="opt-row">
+                  <div class="opt opt-sai2dir" id="sai2NativeRow" hidden>
+                    <label for="optSai2Native">SAI2 导出内容</label>
+                    <select id="optSai2Native">
+                      <option value="assets">笔尖与纹理素材</option>
+                      <option value="tools">原生散布工具组（实验）</option>
+                    </select>
+                    <div id="sai2ProfilePanel" hidden>
+                      <label for="sai2SettingsFolder">选择 SAIv2 下的 settings 文件夹</label>
+                      <input id="sai2SettingsFolder" type="file" webkitdirectory multiple>
+                      <div class="hint">先退出 SAI2。仅读取本机工具与索引，使用第一支散布工具作模板。所有勾选项合并为一个 ZIP，不自动安装。包内含个人模板参数与索引，请勿直接分享。按包内说明在设置副本上测试。</div>
+                    </div>
+                  </div>
                   <div class="opt opt-sai2dir" id="sai2DirRow" hidden>
                     <label>SAI2 笔刷文件夹（桌面版）</label>
                     <div class="shapelib-btns">

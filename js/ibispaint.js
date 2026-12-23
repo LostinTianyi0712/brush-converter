@@ -381,7 +381,9 @@
     const minThickness = clamp(params.minThickness, 0.3, Math.max(0.3, thickness));
     const startTime = clamp(params.startTime, 0, 10);
     const endTime = clamp(params.endTime, 0, 10);
-    const texOpacity = hasTexRef ? clamp(params.textureOpacity, 0, 1) : (type === 4 ? 1 : 0);
+    const texOpacity = (hasTexRef || (type === 2 && params.hasCompanionTexture))
+      ? clamp(params.textureOpacity, 0, 1)
+      : (type === 4 ? 1 : 0);
 
     function makeBrushChunk(outer) {
       return packRecord(0x01000202, [
@@ -440,6 +442,136 @@
     return packRecord(0x01000605, [words(1, 1), makeBrushChunk(true), u16be(0)]);
   }
 
+  // A wet edge is pigment concentrated near a contour, not a color-mixing mode.
+  // Approximate it on the normalized stamp, keeping the source and grain intact.
+  function wetStamp(rgba, side, amount) {
+    // Integrate coverage along the direction of travel. Concentrating pigment
+    // across the path avoids repeatedly darkening the centre with a full ring.
+    const row = new Float32Array(side);
+    let peak = 0;
+    for (let y = 0; y < side; y++) {
+      for (let x = 0; x < side; x++) row[y] += rgba[(y * side + x) * 4 + 3];
+      peak = Math.max(peak, row[y]);
+    }
+    if (!peak) return false;
+    // Only use this profile when a soft transition exists on both sides.
+    const middle = row.indexOf(peak);
+    const shoulder = v => v >= peak * 0.35 && v <= peak * 0.55;
+    // Use the half-coverage span to keep a soft fringe outside the pigment.
+    // The rim bends inwards at the ends of each dab so turns overlap gradually.
+    const first = row.findIndex(shoulder);
+    if (first < 0 || first >= middle) return false;
+    let last = side - 1;
+    while (last > middle && !shoulder(row[last])) last--;
+    if (last <= middle) return false;
+    const radius = (last - first) / 2;
+    if (radius < side * 0.12) return false;
+    const centre = first + radius;
+    // Separate the two Gaussian fades so only the curved rim needs a
+    // per-pixel exponential on 512 px stamps.
+    const offset = new Float64Array(side);
+    const fade = new Float64Array(side);
+    const pigment = new Float64Array(side);
+    for (let x = 0; x < side; x++) {
+      const u = (x + 0.5 - side / 2) / radius;
+      offset[x] = 0.32 * u * u;
+      fade[x] = Math.exp(-0.85 * offset[x]);
+      pigment[x] = 0.72 * Math.exp(-1.9 * u * u);
+    }
+    for (let y = 0; y < side; y++) {
+      const v = (y - centre) / radius;
+      const wash = 0.10 * Math.exp(-0.85 * v * v);
+      for (let x = 0; x < side; x++) {
+        const i = (y * side + x) * 4 + 3;
+        const a = rgba[i];
+        if (!a) continue;
+        const dist = v * v + offset[x];
+        const rim = Math.exp(-Math.pow((dist - 0.58) / 0.13, 2));
+        const gain = wash * fade[x] + rim * pigment[x];
+        rgba[i] = Math.round(a * (1 + amount * (gain - 1)));
+      }
+    }
+    return true;
+  }
+
+  // A registered ibisPaint stamp has one motion track. Transfer only a
+  // fraction of the sub-brush scatter so the primary silhouette stays legible.
+  function adaptDualDynamics(b, p, rgba, opts) {
+    const sub = b.dualBrush;
+    if (!sub || !b.dualOn || !b.dualTip || !(b.dualTip.rgba || b.dualTip.data) ||
+        opts.dualBake === false || opts.noDualBake || opts.bakeDualBlendLegacy ||
+        p.watercolor || b.wetEdgesOn || !Number.isFinite(b.spacingPct) ||
+        b.spacingPct < 0 || b.spacingPct > 10) return;
+
+    // A zero source interval means continuous deposition, not the 22%
+    // fallback used for unknown spacing. Keep the native one-percent floor.
+    const continuous = b.spacingPct === 0;
+    if (continuous) p.spacing = 0.01;
+    if (Number.isFinite(b.flowPct) || !(p.pressureOpacity > 0)) return;
+    const step = Math.max(0.01, p.spacing);
+    const scatter = sub.scatterOn && Number.isFinite(sub.scatterPct)
+      ? clamp(sub.scatterPct / 100, 0, 1) : 0;
+    const copies = sub.scatterOn ? clamp(sub.scatterCount || 1, 1, 8) : 1;
+    const spread = scatter + (copies - 1) * 0.05;
+    let sum = 0;
+    for (let i = 3; i < rgba.length; i += 4) sum += rgba[i];
+    const density = sum / (rgba.length / 4 * 255);
+    if (!density) return;
+    // Thin streaks need less sideways movement than a broad wash.
+    const drift = Math.min(0.09, Math.sqrt(density) * 0.24, spread * 0.23);
+    // Fine parallel marks lose their gaps if full scatter is applied at
+    // every sample of a continuous stroke.
+    p.jitterPosition = Math.max(p.jitterPosition, continuous ? drift * 0.35 : drift);
+    p.jitterSpacing = Math.max(p.jitterSpacing, Math.min(0.28, spread * 0.65));
+    p.jitterOpacity = Math.max(p.jitterOpacity, Math.min(0.32, spread * 0.8));
+
+    // Leave some low-alpha gaps between overlapping impressions. With fewer
+    // layers near the ends these gaps expose the original tip's grain.
+    const layers = density / step;
+    const target = p.pressureThickness > 0 ? 1.4 : 0.72;
+    p.patternOpacity = clamp(target / Math.max(1, layers), 0.06, 1);
+    if (!b.taperOn) {
+      p.startOpacity = p.endOpacity = 1 - 0.97 * p.pressureOpacity;
+      // In ibisPaint zero width with a long fade pinches both ends to a
+      // point. Keep full width for opacity-only pressure.
+      p.startThickness = p.endThickness = 1 - p.pressureThickness;
+      p.startTime = p.endTime = 1 + 2.2 * p.pressureOpacity;
+    }
+  }
+
+  function adaptProcreateStamp(b, params, rgba, side, opts) {
+    if (!b || b.source !== 'procreate' || !b.tip || params.doubleOutline) return;
+    const wet = b.wetEdgesOn && Number.isFinite(b.wetEdgesAmount) ? clamp(b.wetEdgesAmount, 0, 1) : 0;
+    if (b.hasTexture && wet > 0 && !params.watercolor && !Number.isFinite(b.flowPct) && params.spacing <= 0.1 &&
+        !params.jitterAngle && !params.initialAngle && wetStamp(rgba, side, wet)) {
+      params.jitterPosition *= 1 - 0.84 * wet;
+      params.patternOpacity *= 1 - 0.55 * wet;
+      params.followRotation = true;
+      if (!b.taperOn) {
+        params.startOpacity = params.endOpacity = 1 - 0.93 * wet;
+        params.startThickness = params.endThickness = 0.13 * wet;
+        params.startTime = params.endTime = 1 + 2.45 * wet;
+      }
+      return;
+    }
+    // A dense dual stamp repeatedly fills the dry gaps on a pressureless screen.
+    if (b.hasTexture && opts.dualBake !== false && !opts.noDualBake && b.dualOn && b.dualTip &&
+        (b.dualTip.rgba || b.dualTip.data) &&
+        params.pressureThickness > 0 && params.pressureOpacity > 0 && !Number.isFinite(b.flowPct) &&
+        params.spacing <= 0.01 && params.jitterThickness > 0 && !params.watercolor) {
+      // Keep more ink in the belly while the longer taper thins the ends.
+      params.spacing = 0.026;
+      params.patternOpacity *= 0.92;
+      if (!b.taperOn) {
+        params.startThickness = params.endThickness = 0.22;
+        params.startOpacity = params.endOpacity = 0.08;
+        params.startTime = params.endTime = 3.65;
+      }
+      return;
+    }
+    adaptDualDynamics(b, params, rgba, opts);
+  }
+
   function mapBrushParams(brush, type, opts) {
     const b = brush || {};
     const o = opts || {};
@@ -450,8 +582,9 @@
     );
     const sizePx = (typeof b.sizePx === 'number' && isFinite(b.sizePx) && b.sizePx > 0)
       ? b.sizePx : (type === 2 ? 21 : 27);
-    const spacingPct = (typeof b.spacingPct === 'number' && isFinite(b.spacingPct) && b.spacingPct > 0)
-      ? b.spacingPct : 22;
+    // 显式 0% 表示连续描边，按爱笔思画 1% 连续下限写出；仅在间距缺失或无效时回退默认 22%。
+    const spacingPct = (typeof b.spacingPct === 'number' && isFinite(b.spacingPct) && b.spacingPct >= 0)
+      ? (b.spacingPct === 0 ? 1 : b.spacingPct) : 22;
     const flow = (typeof b.flowPct === 'number' && isFinite(b.flowPct) && b.flowPct >= 0)
       ? (b.flowPct > 1 ? b.flowPct / 100 : b.flowPct) : 1;
     const opacity = (typeof b.opacity === 'number' && isFinite(b.opacity) && b.opacity >= 0)
@@ -482,10 +615,18 @@
     const wcWet = b.wetEdges
       ? (Number.isFinite(b.wetEdgesAmount) ? clamp(b.wetEdgesAmount, 0, 1) : 0.5)
       : (hasMix && Number.isFinite(b.dynamicsWet) ? clamp(b.dynamicsWet, 0, 1) : 0);
-    const startTime = (b.taperOn && typeof b.taperStartLen === 'number' && isFinite(b.taperStartLen) && b.taperStartLen > 0)
-      ? clamp(b.taperStartLen * 4, 0.1, 10) : 1;
-    const endTime = (b.taperOn && typeof b.taperEndLen === 'number' && isFinite(b.taperEndLen) && b.taperEndLen > 0)
-      ? clamp(b.taperEndLen * 4, 0.1, 10) : 1;
+    const taperLen = function (aliasVal, stdVal) {
+      if (typeof aliasVal === 'number' && isFinite(aliasVal) && aliasVal > 0) return aliasVal;
+      if (typeof stdVal === 'number' && isFinite(stdVal) && stdVal > 0) {
+        if (b.source === 'csp' || b.source === 'mtd') return 0; // CSP 起收笔为像素长度，不按 0–1 比例换算
+        return b.source === 'bru' ? clamp(stdVal / 8, 0, 1) : stdVal;
+      }
+      return 0;
+    };
+    const startLen = b.taperOn ? taperLen(b.taperStartLen, b.taperStartLength) : 0;
+    const endLen = b.taperOn ? taperLen(b.taperEndLen, b.taperEndLength) : 0;
+    const startTime = startLen > 0 ? clamp(startLen * 4, 0.1, 10) : 1;
+    const endTime = endLen > 0 ? clamp(endLen * 4, 0.1, 10) : 1;
     const blendModeCode = ir && ir.IBIS_BLEND
       ? ir.IBIS_BLEND.toCode(b.blendMode || b.canvasBlendMode) : 0;
     const doubleOutline = Boolean(b.hollowPct > 0 || b.ibisDoubleOutline);
@@ -527,7 +668,15 @@
       startTime: startTime,
       endTime: endTime,
       textureKey: o.textureKey || null,
-      textureOpacity: typeof o.textureOpacity === 'number' ? o.textureOpacity : 0.6
+      hasCompanionTexture: Boolean(b.hasTexture && b.textureImg),
+      textureOpacity: typeof o.textureOpacity === 'number'
+        ? o.textureOpacity
+        : (function () {
+          if (typeof b.textureDepth === 'number' && isFinite(b.textureDepth) && b.textureDepth > 0.01) {
+            return clamp(b.textureDepth, 0.05, 1);
+          }
+          return 0.6;
+        })()
     };
   }
 
@@ -649,6 +798,7 @@
     const title = o.title || (brush && brush.name) || (kind === 'texture' ? 'Texture' : 'Brush');
     const type = kind === 'texture' ? 4 : 2;
     const params = mapBrushParams(brush, type, o);
+    if (type === 2) adaptProcreateStamp(brush, params, rgba, side, o);
     return serializePatternIpv(kind, patternPng(rgba, side, cache), side, title, params);
   }
 
@@ -699,8 +849,8 @@
       '3. 返回图库时，爱笔思画会将该原创图案上传注册并弹出提示：',
       '   「笔刷图案已上传，可供使用。您是否要将用于测试绘图的笔刷注册为自定义笔刷？」',
       '   点击「确定」即可将带有原笔尖和已映射参数的笔刷保存为自定义笔刷。',
-      '4. 如导出包内包含 *_纹理.ipv，请先打开纹理作品并返回图库完成注册，再在笔刷设置「纹理」中选用。',
-      '5. 已映射基础压感、速度、起收笔、抖动、水彩混色、轮廓及部分混合模式。完整压感曲线和独立副笔需在爱笔思画中调整。'
+      '4. 如导出包内包含 *_纹理.ipv，请先打开纹理作品并返回图库完成注册，再在笔刷设置「类型 -> 纹理图案」中选用（已按原笔刷预填纹理不透明度，选上即可生效，按需微调即可）。',
+      '5. 已映射基础压感、速度、起收笔、抖动、水彩混色、轮廓及部分混合模式。部分 Procreate 双笔会用合成笔尖的抖动近似副笔散布，用起收笔渐变模拟触控压力。无法保留完整压感曲线和独立副笔轨迹。'
     ].join('\r\n');
     files.push({ name: '爱笔思画导入说明.txt', data: util.utf8Encode(guide) });
     return {
@@ -884,6 +1034,8 @@
       taperOn: hasTaper,
       taperStartLen: isFinite(p.startTime) ? clamp(p.startTime / 4, 0, 2.5) : undefined,
       taperEndLen: isFinite(p.endTime) ? clamp(p.endTime / 4, 0, 2.5) : undefined,
+      taperStartLength: hasTaper && isFinite(p.startTime) ? clamp(p.startTime / 4, 0, 1) : undefined,
+      taperEndLength: hasTaper && isFinite(p.endTime) ? clamp(p.endTime / 4, 0, 1) : undefined,
       taperSize: isFinite(p.startThickness) ? clamp(p.startThickness, 0, 1) : 0,
       taperEndSize: isFinite(p.endThickness) ? clamp(p.endThickness, 0, 1) : 0,
       taperOpacity: isFinite(p.startOpacity) ? clamp(1 - p.startOpacity, 0, 1) : 0,

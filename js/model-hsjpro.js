@@ -549,7 +549,7 @@
         return b.source === 'procreate' && !b._bruExtra && !!b._params &&
           ctx.cnt >= 5 && Number(b.spacingPct) >= 15 && (!!b.dualOn || Number(b.scatterPct || 0) >= 40);
       },
-      apply: function (b, ctx) { return Math.max(0.05, ctx.effFlow * 0.65); }
+      apply: function (b, ctx) { return b._pcScatterFlowApplied ? ctx.effFlow : reducedInk(ctx.effFlow, ctx.effFlow * 0.65); }
     },
     {
       id: 'multi-count-cloud',
@@ -612,9 +612,13 @@
     return baseFlow;
   };
 
-  // 5% 下限只保护已有的淡墨；显式关闭的通道不能凭空产生墨量。
+  // The 5% floor limits reduction. It must never create or increase ink.
+  function reducedInk(value, scaled) {
+    return Math.min(value, Math.max(0.05, scaled));
+  }
+
   function lowLoadGlaze(value) {
-    return value === 0 ? 0 : Math.max(0.05, value * 0.65);
+    return reducedInk(value, value * 0.65);
   }
 
   m.OPACITY_RULES = [
@@ -630,7 +634,7 @@
           Number(p.dynamicsLoad) <= 0.15 && Number(p.dynamicsPressureOpacity) > 0.1 &&
           !(match && match.grainLayer);
       },
-      apply: function (b, baseOp) { return lowLoadGlaze(baseOp); }
+      apply: function (b, baseOp) { return b._pcGlazeOpacityApplied ? baseOp : lowLoadGlaze(baseOp); }
     },
     {
       id: 'dense-light-glaze-grain',
@@ -649,7 +653,7 @@
         const p = b._params || {};
         const dynLoad = Number(p.dynamicsLoad) || 0, pOp = Number(p.dynamicsPressureOpacity) || 0;
         const glazeScale = Math.max(0.45, Math.min(0.82, 1 - 0.95 * pOp * (1 - dynLoad)));
-        return Math.max(0.05, Math.round(baseOp * glazeScale * 1000) / 1000);
+        return reducedInk(baseOp, Math.round(baseOp * glazeScale * 1000) / 1000);
       }
     },
     {
@@ -902,7 +906,7 @@
       },
       apply: function (c, out) {
         if (out.matched.indexOf('low-load-glaze-pair') >= 0 || out.matched.indexOf('linear-burn-synth-main') >= 0) return;
-        out.secOpacity = Math.max(0.05, Math.round(c.secOpacityBase * (c.isSparkleSub ? 0.65 : 0.45) * 1000) / 1000);
+        out.secOpacity = reducedInk(c.secOpacityBase, Math.round(c.secOpacityBase * (c.isSparkleSub ? 0.65 : 0.45) * 1000) / 1000);
       }
     },
     {
@@ -915,7 +919,8 @@
       },
       apply: function (c, out) {
         if (out.matched.indexOf('low-load-glaze-pair') >= 0 || out.matched.indexOf('linear-burn-synth-main') >= 0) return;
-        out.secFlow = Math.max(0.05, c.secFlowBase * 0.65);
+        out.secFlow = reducedInk(c.secFlowBase, c.secFlowBase * 0.65);
+        out.scatterFlowApplied = true;
       }
     }
   ];
@@ -952,7 +957,7 @@
       subSecPressure: isNativeProDual ? Number(sp.dynamicsPressureSecondaryColor) : 0,
       priOpacityBase: brush && brush.opacity !== undefined ? brush.opacity : 1,
       priFlowBase: brush && brush.flowPct !== undefined ? brush.flowPct : 1,
-      secOpacityBase: sub.opacity === undefined ? 1 : sub.opacity,
+      secOpacityBase: info.opacity ?? sub.opacity ?? 1,
       secFlowBase: sub.flowPct === undefined ? 1 : sub.flowPct
     };
     const out = {

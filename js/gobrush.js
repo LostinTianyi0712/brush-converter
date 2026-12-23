@@ -800,7 +800,11 @@
           opacity: subOpacity,
           flowPct: subParams.flowPct !== undefined ? subParams.flowPct : 1,
           ...subGeometry,
-          gopaintPropBase: {...subGeometry, spacingPct:subSpacing},
+          gopaintPropBase: {
+            ...subGeometry, spacingPct:subSpacing, sizePx:subSizePx, diameter:Math.max(1, Math.round(subSizePx)),
+            minSizeRatio:subParams.minSizeRatio ?? 1, opacity:subOpacity, minOpacityRatio:subParams.minOpacityRatio ?? 1,
+            flowPct:subParams.flowPct ?? 1
+          },
           gopaintPropMeta: {strokeSpacing:subRecords.meta.strokeSpacing},
           scatterOn: subScatter > 0,
           scatterPct: subScatter,

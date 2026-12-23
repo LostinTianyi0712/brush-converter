@@ -90,8 +90,11 @@
   function flag(v) { return v === true || v === 1 || v === '1'; }
 
   // CSP writes 0.1 for a 0.1% manual gap (e.g. SAH_BrushSmear), not 1%.
-  function modelSpacing(interval) {
+  function modelSpacing(interval, autoMode) {
     const n = finiteNumber(interval, NaN);
+    // A manual interval is a stored parameter, including an explicit
+    // zero. Auto modes may contain inactive zero placeholders.
+    if (finiteNumber(autoMode, NaN) === 0 && n >= 0) return Math.min(n, 1000);
     return Number.isFinite(n) && n > 0 ? clamp(n, 0.1, 1000) : 10;
   }
 
@@ -116,11 +119,11 @@
     const sprayDensity = finiteNumber(v.DualSprayDensity, NaN);
     const out = {
       dualOn: true,
-      dualSizePx: Math.max(0, Math.round(sizePx)),
+      dualSizePx: Math.max(0, sizePx),
       dualSizeUnit: unit,
       dualFlowPct: Number.isFinite(flowRaw) ? clamp(flowRaw / 100, 0, 1) : 1,
       dualHardness: Number.isFinite(hardRaw) ? clamp(hardRaw / 100, 0, 1) : 1,
-      dualSpacingPct: modelSpacing(v.DualInterval),
+      dualSpacingPct: modelSpacing(v.DualInterval, v.DualAutoIntervalType),
       dualThickness: Number.isFinite(thickRaw) ? clamp(thickRaw, 1, 100) : 100,
       dualAngle: Number.isFinite(angleRaw) ? modelAngle(angleRaw) : 0,
       dualCompositeMode: Number.isFinite(blendRaw) ? blendRaw : 0,
@@ -387,9 +390,9 @@
     const dualActive = flag(v.UseDualBrush);
     const dualStroke = dualActive && cspReportStroke(v, 'Dual');
     const dualGap = finiteNumber(v.DualInterval, NaN);
-    if (dualStroke && dualGap >= 0.1 && dualGap <= 1000) {
+    if (dualStroke && (dualGap >= 0.1 || (dualGap >= 0 && finiteNumber(v.DualAutoIntervalType, NaN) === 0)) && dualGap <= 1000) {
       dualStroke.interval = dualGap;
-      dualStroke.spacingPct = modelSpacing(dualGap);
+      dualStroke.spacingPct = modelSpacing(dualGap, v.DualAutoIntervalType);
     }
     const inLen = finiteNumber(v.BrushInLength, NaN), outLen = finiteNumber(v.BrushOutLength, NaN);
     return {
@@ -565,7 +568,7 @@
           name: brushName + ' (副)',
           tip: db.tip || null,
           sizePx: db.diameter || 30,
-          spacingPct: db.spacing || 10,
+          spacingPct: db.spacing ?? 10,
           opacity: db.opacity === undefined ? 1 : db.opacity,
           hardness: db.hardness === undefined ? 1 : db.hardness,
           roundness: db.roundness === undefined ? 100 : db.roundness,
@@ -580,7 +583,7 @@
       if (unit === 1) sizePx = sizeRaw * 10; // percent-ish unit -> rough px
       sizePx = clamp(sizePx, 1, 4000);
       // Native CSP exports preserve 1% as BrushInterval=1, not a fraction.
-      const spacingPct = modelSpacing(v.BrushInterval);
+      const spacingPct = modelSpacing(v.BrushInterval, v.BrushAutoIntervalType);
       const opacityRaw = finiteNumber(v.Opacity, NaN);
       const opacityBase = Number.isFinite(opacityRaw) ? opacityRaw / 100 : 1;
       const flowRaw = finiteNumber(v.BrushFlow, NaN);
@@ -737,7 +740,7 @@
       let sizePx = rawSize;
       if (finiteNumber(p.BrushSizeUnit, 0) === 1) sizePx = rawSize * 10;
       sizePx = clamp(sizePx, 1, 4000);
-      const spacingPct = modelSpacing(p.BrushInterval);
+      const spacingPct = modelSpacing(p.BrushInterval, p.BrushAutoIntervalType);
       const opacityRaw = finiteNumber(p.Opacity, NaN);
       const opacityBase = Number.isFinite(opacityRaw) ? opacityRaw / 100 : 1;
       const flowRaw = finiteNumber(p.BrushFlow, NaN);

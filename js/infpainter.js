@@ -1,4 +1,4 @@
-/* Infinite Painter brush: .prbr = zip { preview (PNG), properties.json }
+/* Infinite Painter brush: .prbr = zip { properties.json, preview?, head?, texture? }
    properties.json layout (observed on real files):
      display-name, head-properties{spacing, softness, angle, flow, structure, ...},
      stroke-properties{paint-size, paint-opacity, size-maximum, ...},
@@ -10,12 +10,13 @@
   const zip = isNode ? require('./zip.js') : root.BC.zip;
   const png = isNode ? require('./png.js') : root.BC.png;
 
+  const HEAD_ENTRY = 'head';
+
   function isPrbr(bytes) {
     if (!bytes || !zip.isZip(bytes)) return false;
     try {
       const entries = zip.read(bytes);
       const hasProps = entries.some(function (e) { return /(^|\/)properties\.json$/i.test(e.name); });
-      const hasPreview = entries.some(function (e) { return /(^|\/)preview$/i.test(e.name) || /preview\.png$/i.test(e.name); });
       return hasProps;
     } catch (e) {
       return false;
@@ -56,20 +57,29 @@
     return { lo: lo, hi: hi };
   }
 
+  function safeResource(name) {
+    return typeof name === 'string' && !/[\\:\x00-\x1f]/.test(name) &&
+      name.split('/').every(p => p && !/[. ]$/.test(p)) &&
+      !/(^|\/)(properties\.json|preview(?:\.png)?)$/i.test(name);
+  }
+
   function parsePrbr(bytes, fileName) {
     const entries = zip.read(bytes);
     const warnings = [];
     let props = null;
     let propsRawText = null;
     let preview = null;
+    const resources = [];
     for (const e of entries) {
       if (e.dir) continue;
-      if (/properties\.json$/i.test(e.name)) {
+      if (/(^|\/)properties\.json$/i.test(e.name)) {
         propsRawText = util.utf8Decode(e.data());
         try { props = JSON.parse(propsRawText); } catch (err) { throw new Error('.prbr 的 properties.json 解析失败'); }
-      } else if (/preview$/i.test(e.name) || /preview\.png$/i.test(e.name)) {
+      } else if (/(^|\/)preview(?:\.png)?$/i.test(e.name)) {
         preview = e.data();
-      }
+      } else if (safeResource(e.name)) {
+        resources.push({name:e.name, data:e.data()});
+      } else warnings.push('Infinite Painter 已跳过路径异常的附件。');
     }
     if (!props) throw new Error('.prbr 缺少 properties.json');
     const head = props['head-properties'] || {};
@@ -85,10 +95,8 @@
        paint-size 缺失/≤0 时用默认像素尺寸，不能把 1~3 倍当成 1~3px 笔刷。 */
     let sizePx = sizeRaw > 0 ? sizeRaw : 40;
     // very large values are likely relative units; clamp to sane brush px
-    sizePx = clamp(sizePx, 1, 2000);
-    let spacing = num(head, ['spacing'], 0.1);
-    if (spacing > 0 && spacing <= 2) spacing = spacing * 100; // always a fraction -> percent
-    const spacingPct = clamp(isFinite(spacing) ? spacing : 10, 1, 1000);
+    sizePx = clamp(sizePx, 0.1, 2000);
+    const spacingPct = readSpacing(num(head, ['spacing'], 0.1));
     const opacity = clamp(num(stroke, ['paint-opacity'], 1), 0, 1);
     const softness = clamp(num(head, ['softness'], 0), 0, 1);
     const hardness = 1 - softness;
@@ -108,10 +116,25 @@
     if (pressureFlow && flowProfile && flowProfile.hi > flowProfile.lo) {
       minOpacityRatio = clamp(flowProfile.lo / Math.max(0.001, flowProfile.hi), 0, 1);
     }
-    // Infinite Painter brush heads are built-in shapes (round/bristle/charcoal...);
-    // they are not embedded in .prbr, so synthesize a round tip from hardness/softness.
-    const headName = (props['source-properties'] && props['source-properties'].head) || 'round';
-    warnings.push('Infinite Painter 笔尖是内置形状（' + headName + '），未随文件保存；转换时用硬度/柔边参数生成圆头笔尖');
+    // Custom brushes can contain a root-level black RGBA 'head' PNG.
+    // The profile affects rendering, not the source alpha mask itself.
+    const source = props['source-properties'] || {};
+    const headName = source.head || (source['custom-head'] ? 'custom' : 'round');
+    const image = resources.find(item => item.name === HEAD_ENTRY);
+    let tip = null;
+    if (source['custom-head'] && image) {
+      try {
+        const bitmap = png.decode(image.data);
+        const color = source['head - color'] === true;
+        const rgba = color ? bitmap.rgba : png.toMaskRgba(bitmap.rgba);
+        tip = {w:bitmap.width, h:bitmap.height, rgba};
+        if (color || JSON.stringify(source['head - profile'] || [0,1,1,0]) !== '[0,1,1,0]')
+          warnings.push('Infinite Painter 已读取自定义笔尖，颜色及色调曲线跨格式效果待核对。');
+      } catch (err) { warnings.push('Infinite Painter 自定义笔尖解码失败，保留原资源。'); }
+    }
+    if (!tip) warnings.push(source['custom-head']
+      ? 'Infinite Painter 自定义笔尖缺失或不可读，跨格式暂用合成圆头。'
+      : 'Infinite Painter 内置笔尖（' + headName + '）未随文件保存，转换时根据硬度合成圆头。');
     /* 【minor-fix】smudge-amount 过去只出现在告警文案里，值本身没有进 brush：
        「读了但没落到任何字段」等于跨格式必然丢。这里落到通用的混色字段上，
        写侧再按同一个键写回（见 writePrbr），本格式往返与跨格式都能带上。 */
@@ -129,7 +152,8 @@
     return {
       brushes: [{
         name: name,
-        tip: null,
+        tip,
+        ...(tip ? {_prbrTipState:util.brushFingerprint({tip})} : {}),
         sizePx: sizePx,
         spacingPct: spacingPct,
         opacity: opacity,
@@ -148,13 +172,14 @@
         wetEdgesAmount: clamp(wetEdges, 0, 1),
         sizeJitterPct: clamp(jitSize, 0, 1) * 100,
         angleJitterDeg: clamp(Math.abs(jitAngle), 0, 360),
-        scatterOn: jitScatter > 0.001,
+        scatterOn: jitScatter > 0,
         scatterPct: clamp(jitScatter, 0, 1) * 100,
         textureDepth: clamp(num(tex, ['structure'], 0), 0, 1),
         source: 'infpainter',
         headName: headName,
         /* 【minor-fix】源 properties.json 全量快照：写侧只覆盖自己映射过的键，
            其余原样写回（第 232 轮纪律：只透传未知、不覆盖已知）。 */
+        ...(resources.length ? {_rawPrbrResources:resources} : {}),
         _rawPrbrProps: props,
         _rawPrbrPropsText: propsRawText,
         /* 【minor-fix 2】源 preview 原图（512×512 缩略图）。写侧以前总是用合成笔尖重新渲染，
@@ -271,6 +296,7 @@
   function overlayUnknown(target, source) {
     if (!source || typeof source !== 'object') return target;
     for (const section of Object.keys(source)) {
+      if (section === '__proto__' || section === 'constructor' || section === 'prototype') continue;
       const val = source[section];
       if (val === null || typeof val !== 'object' || Array.isArray(val)) {
         /* 顶层标量（display-name / parent）不受 MANAGED 段落表约束：
@@ -284,44 +310,92 @@
       }
       const managed = MANAGED[section] || [];
       for (const key of Object.keys(val)) {
-        if (managed.indexOf(key) >= 0) continue;
+        if (key === '__proto__' || managed.indexOf(key) >= 0) continue;
         target[section][key] = cloneProps(val[key]);
       }
     }
     return target;
   }
-  /* 把源曲线按新的下限等比缩放：形状（中间控制点）保留，端点落到 min..1。
-     源曲线缺失或退化时退回过去的两点近似，保证行为与旧版一致。 */
+  // The minimum is a ratio of the observed peak. A rename or an edit to
+  // another control must leave both the peak and all control points intact.
   function rescaleProfile(profile, min) {
-    if (!Array.isArray(profile) || profile.length < 6) return null;
-    let lo = Infinity, hi = -Infinity;
-    for (let i = 1; i < profile.length; i += 2) {
-      const y = profile[i];
-      if (typeof y !== 'number' || !isFinite(y)) return null;
-      if (y < lo) lo = y;
-      if (y > hi) hi = y;
-    }
-    if (!(hi > lo)) return null;
-    /* 形状已经在目标区间里就一个点都别动：归一化会把 hi≠1 的源曲线整体平移，
-       未编辑的笔刷重新导出后曲线也跟着变，等于静默改笔刷。 */
-    if (Math.abs(lo - min) <= 1e-6 && Math.abs(hi - 1) <= 1e-6) return profile.slice();
-    const out = profile.slice();
-    for (let i = 1; i < out.length; i += 2) out[i] = min + (out[i] - lo) / (hi - lo) * (1 - min);
-    return out;
+    if (!Array.isArray(profile) || profile.length < 4 || profile.length % 2 ||
+        !profile.every(Number.isFinite)) return null;
+    const { lo, hi } = profileRange(profile);
+    if (lo < 0 || hi > 1) return null;
+    if (hi === lo) return min === 1 ? profile.slice() : null;
+    if (Math.abs(lo / Math.max(0.001, hi) - min) < 1e-9) return profile.slice();
+    const floor = min * hi;
+    return profile.map((value, i) => i % 2 === 0 ? value :
+      floor + (value - lo) / (hi - lo) * (hi - floor));
   }
 
-  function writePrbr(brush) {
+  // Infinite Painter Head / Spacing is 0–200%. Keep the legacy reader
+  // for files storing percentages directly, outside the fraction range.
+  function readSpacing(value) {
+    return value < 0 ? 1 : value <= 2 ? value * 100 : Math.min(value, 1000);
+  }
+
+  function spacingForExport(brush) {
+    const pct = Number.isFinite(brush.spacingPct) ? brush.spacingPct : 10;
+    const native = brush._rawPrbrProps?.['head-properties']?.spacing;
+    if (Number.isFinite(native) && native >= 0 && native <= 2 && readSpacing(native) === pct) return native;
+    return clamp(pct / 100, 0.001, 2);
+  }
+
+  // Scale the original canvas, not the bounds of non-transparent pixels.
+  // On a small head a fractional row can be a large part of the brush.
+  // Integrate alpha over each output row and keep the horizontal samples
+  // intact. Integer magnification gives small stamps room for subpixel edges.
+  function headMask(tip, roundness, limit) {
+    const ratio = Number.isFinite(roundness) ? clamp(roundness / 100, 0.01, 1) : 1;
+    const span = Math.max(tip.w, tip.h);
+    const scale = ratio === 1 ? 1 : Math.max(1, Math.floor(Math.min(256, limit || 256) / span));
+    const side = span * scale, height = scale * ratio;
+    const gray = new Uint8Array(side * side);
+    const left = Math.floor((side - tip.w * scale) / 2), top = ratio === 1 ? Math.floor((side - tip.h) / 2) : (side - tip.h * height) / 2;
+    const row = new Float64Array(tip.w);
+    for (let y = Math.floor(top); y < side - top; y++) {
+      row.fill(0);
+      const start = Math.max(0, Math.floor((y - top) / height));
+      const end = Math.min(tip.h, Math.ceil((y + 1 - top) / height));
+      for (let j = start; j < end; j++) {
+        const edge = top + j * height;
+        const weight = Math.min(y + 1, edge + height) - Math.max(y, edge);
+        const offset = j * tip.w;
+        for (let i = 0; i < tip.w; i++) row[i] += weight * tip.rgba[(offset + i) * 4 + 3];
+      }
+      let pos = y * side + left;
+      for (let i = 0; i < tip.w; i++, pos += scale) {
+        const value = Math.round(row[i]);
+        if (scale === 1) gray[pos] = value;
+        else gray.fill(value, pos, pos + scale);
+      }
+    }
+    return {side, gray};
+  }
+
+  function writePrbr(brush, opts, headBytes) {
     const src = cloneProps(brush && brush._rawPrbrProps);
     const props = src ? overlayUnknown(defaultProps(), src) : defaultProps();
     /* 段落缺失（截断/外来文件）时补壳，避免下行直接抛错 */
     for (const section of ['blend-properties', 'dynamics-properties', 'head-properties', 'jitter-properties', 'source-properties', 'stroke-properties', 'texture-properties']) {
       if (!props[section] || typeof props[section] !== 'object') props[section] = defaultProps()[section];
     }
+    if (headBytes) {
+      // Observed custom heads use a separate 128-hex resource identifier.
+      // Allocate a new ID only for a new bitmap, never for a scalar edit.
+      const source = props['source-properties'];
+      source['custom-head'] = Array.from(util.randomBytes(64), b => b.toString(16).padStart(2, '0')).join('');
+      source.head = '';
+      source['head - color'] = false;
+      source['head - conversion format'] = 1;
+    }
     props['display-name'] = String(brush.name || 'brush');
     if (brush.textureDepth !== undefined && Number.isFinite(Number(brush.textureDepth))) {
       props['texture-properties']['structure'] = clamp(Number(brush.textureDepth), 0, 1);
     }
-    const sizePx = clamp(brush.sizePx || 16, 1, 2000);
+    const sizePx = clamp(brush.sizePx || 16, 0.1, 2000);
     props['stroke-properties']['paint-size'] = sizePx;
     /* size-maximum 是「最大尺寸倍数」，本工具不映射它：
        源里有就原样保留（不动源数值才谈得上往返一致），没有则用中性 1。 */
@@ -329,8 +403,7 @@
       props['stroke-properties']['size-maximum'] = 1;
     }
     props['stroke-properties']['paint-opacity'] = clamp(brush.opacity === undefined ? 1 : brush.opacity, 0, 1);
-    const spacingPctVal = (brush.spacingPct === undefined || !isFinite(brush.spacingPct)) ? 10 : brush.spacingPct;
-    props['head-properties']['spacing'] = Math.max(0.001, Math.min(2, spacingPctVal / 100));
+    props['head-properties']['spacing'] = spacingForExport(brush, opts);
     props['head-properties']['softness'] = Math.max(0, Math.min(1, 1 - (brush.hardness === undefined ? 1 : brush.hardness)));
     props['head-properties']['angle'] = ((brush.angle || 0) * Math.PI / 180);
     props['head-properties']['flow'] = clamp(brush.flowPct === undefined ? 1 : brush.flowPct, 0, 1);
@@ -359,7 +432,7 @@
     // 只有跨格式转进来的笔刷（没有源预览）才用笔尖渲染一张。
     const tip = brush.tip;
     let previewPng = null;
-    if (brush._rawPrbrPreview && brush._rawPrbrPreview.length) {
+    if (!headBytes && brush._rawPrbrPreview && brush._rawPrbrPreview.length) {
       previewPng = brush._rawPrbrPreview;
     } else if (tip && tip.rgba) {
       try { previewPng = renderPreview(tip); } catch (e) { previewPng = null; }
@@ -373,6 +446,11 @@
     if (propsText === null) propsText = JSON.stringify(props, null, 3);
     const entries = [{ name: 'properties.json', data: util.utf8Encode(propsText) }];
     if (previewPng) entries.push({ name: 'preview', data: previewPng });
+    if (headBytes) entries.push({name:HEAD_ENTRY, data:headBytes});
+    if (src) for (const item of brush._rawPrbrResources || []) {
+      if (headBytes && item.name === HEAD_ENTRY) continue;
+      if (safeResource(item.name) && ArrayBuffer.isView(item.data)) entries.push(item);
+    }
     return zip.write(entries);
   }
 
@@ -410,7 +488,24 @@
     return png.encode(W, H, rgba);
   }
 
-  const api = { isPrbr, parsePrbr, writePrbr };
+  // Native .przp packs use the index names as paths relative to Brushes/.
+  // Keep a complete standalone PRBR (including its head and texture) per entry.
+  function writePack(name, files) {
+    if (!files.length) throw new Error('Infinite Painter 笔刷组为空');
+    const used = new Set();
+    const brushes = files.map(function (file) {
+      const key = file.name.normalize('NFC').toLowerCase();
+      if (!key || /[\\/\x00-\x1f]/.test(key) || /^\.+$/.test(key) || used.has(key))
+        throw new Error('Infinite Painter 笔刷名称无效或重复');
+      used.add(key);
+      return { hidden:false, id:0, name:file.name };
+    });
+    const index = { 'brush-folders':[{brushes, name, selected:0, version:3}], version:1 };
+    return zip.write([{name:'index.json', data:util.utf8Encode(JSON.stringify(index))},
+      ...files.map(f => ({name:'Brushes/' + f.name + '.prbr', data:f.data}))]);
+  }
+
+  const api = { writePack, isPrbr, parsePrbr, writePrbr, spacingForExport, headMask };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { infpainter: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -10,19 +10,63 @@
   const zip = isNode ? require('./zip.js') : root.BC.zip;
   const jpeg = isNode ? require('./jpeg.js') : root.BC.jpeg;
 
-  function isLibraryZip(bytes) {
-    if (!zip.isZip(bytes)) return false;
-    let entries;
-    try { entries = zip.read(bytes); } catch (e) { return false; }
-    const hasInner = entries.some(function (e) { return /\.(brushlibrary|brushcategory)$/i.test(e.name); });
-    const hasXml = entries.some(function (e) { return /\.xml$/i.test(e.name); });
-    const hasNib = entries.some(function (e) { return /\.nib$/i.test(e.name); });
-    return hasInner || hasXml || hasNib;
+  const generic = isNode ? require('./genericbrush.js') : root.BC.genericBrush;
+
+  function isLegacyDefinition(bytes) {
+    return generic.isPainterXml(bytes) &&
+      /<(?:brush|brushvariant|variant)(?=[\s/>])/i.test(util.utf8Decode(bytes.subarray(0, 8192)));
   }
 
-  function attr(attrs, name) {
-    const m = attrs.match(new RegExp('(?:^|\\s)' + name + '="([^"]*)"'));
-    return m ? m[1] : undefined;
+  function hasDefinitions(entries) {
+    const files = entries.filter(e => !e.dir);
+    const paths = new Set(files.map(e => e.name.toLowerCase()));
+    const xml = files.filter(e => /\.xml$/i.test(e.name));
+    if (xml.some(e => paths.has(e.name.slice(0, -4).toLowerCase() + '.nib'))) return true;
+    // A library can start with a manifest. Bound decompression during detection.
+    let budget = 4 * 1024 * 1024;
+    for (const e of xml) {
+      if (e.size > Math.min(budget, 1024 * 1024)) continue;
+      budget -= e.size;
+      try {
+        const bytes = e.data();
+        if (isDefinition(bytes) || isLegacyDefinition(bytes)) return true;
+      } catch (_) { /* Another entry can still carry a usable brush. */ }
+    }
+    return false;
+  }
+
+  function isLibraryZip(bytes, entries) {
+    if (!zip.isZip(bytes)) return false;
+    try { entries = entries || zip.read(bytes); } catch (e) { return false; }
+    return entries.some(e => !e.dir && /\.(brushlibrary|brushcategory)$/i.test(e.name)) || hasDefinitions(entries);
+  }
+
+  // Keep the original XML for editing. Match complete quoted values so
+  // comments and vendor strings cannot supply brush parameters.
+  const tags = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<([\w:.-]+)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g;
+  const attributes = /\s([\w:.-]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
+  function isDefinition(bytes) {
+    const text = util.utf8Decode(bytes.subarray(0, 8192));
+    const head = text.replace(/<!--[\s\S]*?-->|<\?[\s\S]*?\?>/g, '');
+    return /^\s*(?:<!DOCTYPE\s+painter-brush-definition[^>]*>\s*)?<painter-brush-definition(?=[\s/>])/.test(head);
+  }
+
+  function parameterSections(xml) {
+    const sections = Object.create(null);
+    for (const [tag, name] of xml.matchAll(tags)) {
+      if (!name || sections[name]) continue;
+      const fields = Object.create(null);
+      for (const [, key, , double, single] of tag.matchAll(attributes)) fields[key] = double ?? single;
+      sections[name] = fields;
+    }
+    // Flat fragments are also accepted by the legacy parameter reader.
+    const fallback = sections['painter-brush-definition'] || Object.values(sections)[0] || {};
+    return {
+      format: sections['format-control-parameters'] || fallback,
+      physical: sections['physical-brush-parameters'] || fallback,
+      dab: sections['dab-application-parameters'] || fallback,
+      stroke: sections['stroke-path-parameters'] || fallback
+    };
   }
   function num(v, d) { const n = Number(v); return isFinite(n) ? n : d; }
   function flowPctOf(v) {
@@ -67,35 +111,35 @@
   }
 
   function parseXml(xml, categories) {
-    const x = String(xml);
-    const cat = attr(x, 'variant-name') || '';
-    const radius = num(attr(x, 'radius'), 8);
-    const minFrac = num(attr(x, 'min-radius-fraction'), 1);
-    const advance = num(attr(x, 'advance'), 0.1);
-    const opacity = num(attr(x, 'opacity'), 1);
-    const flow = num(attr(x, 'flow'), 100);
-    const angle = num(attr(x, 'base-angle'), 0);
-    const thinness = num(attr(x, 'thinness'), 1);
-    const spread = num(attr(x, 'spread'), 1);
-    const jitter = num(attr(x, 'jitter'), 0);
-    const randomSize = num(attr(x, 'random-size'), 0);
-    const hardness = num(attr(x, 'hardness'), 1);
-    const smoothing = num(attr(x, 'smoothing'), 1);
-    const grain = num(attr(x, 'grain'), 0);
-    const wetness = num(attr(x, 'wetness'), 0);
-    const sizePx = Math.max(2, Math.min(3000, radius * 2));
+    const {format, physical, dab, stroke} = parameterSections(String(xml));
+    const cat = format['variant-name'] || '';
+    const radius = num(physical.radius, 8);
+    const minFrac = num(physical['min-radius-fraction'], 1);
+    const advance = String(stroke.advance ?? '').trim() === '' ? 0.1 : num(stroke.advance, 0.1);
+    const opacity = num(dab.opacity, 1);
+    const flow = num(stroke.flow, 100);
+    const angle = num(physical['base-angle'], 0);
+    const thinness = num(physical.thinness, 1);
+    const spread = num(physical.spread, 1);
+    const jitter = num(stroke.jitter, 0);
+    const randomSize = num(physical['random-size'], 0);
+    const hardness = num(physical.hardness, 1);
+    const smoothing = num(dab.smoothing, 1);
+    const grain = num(dab.grain, 0);
+    const wetness = num(dab.wetness, 0);
+    const sizePx = Math.max(1, Math.min(3000, radius * 2));
     return {
-      sizePx: Math.round(sizePx),
-      spacingPct: Math.max(1, Math.min(1000, Math.round(advance * 100 * 10) / 10)),
+      sizePx,
+      spacingPct: advance >= 0 ? Math.min(1000, advance * 100) : 1,
       opacity: Math.max(0, Math.min(1, opacity)),
       flowPct: flowPctOf(flow),
       minSizeRatio: Math.max(0, Math.min(1, minFrac)),
       minOpacityRatio: 0,
       angle: angle,
-      roundness: Math.max(1, Math.min(100, Math.round(thinness * 100))),
+      roundness: Math.max(1, Math.min(100, thinness * 100)),
       hardness: Math.max(0, Math.min(1, hardness)),
-      sizeJitterPct: Math.max(0, Math.min(200, Math.round(randomSize * 100))),
-      scatterPct: Math.max(0, Math.min(1000, Math.round(jitter * 100))),
+      sizeJitterPct: Math.max(0, Math.min(200, randomSize * 100)),
+      scatterPct: Math.max(0, Math.min(1000, jitter * 100)),
       scatterOn: jitter > 0.01,
       smoothingStrength: Math.max(0, Math.min(1, smoothing / 2)),
       hasTexture: grain > 0.01,
@@ -107,6 +151,15 @@
     };
   }
 
+  function parseDefinition(bytes, fileName) {
+    const name = (fileName || 'Painter').split(/[\\/]/).pop().replace(/\.[^.]+$/, '');
+    const brush = Object.assign(parseXml(util.utf8Decode(bytes)), {
+      name, source:'painter', tip:null, _painterXml:bytes, _painterRaw:{xml:bytes}
+    });
+    brush._rawBrushState = util.brushFingerprint(brush);
+    return {brushes:[brush], warnings:['单独的 Painter XML 缺少配套 NIB，转换时按参数生成笔尖']};
+  }
+
   function parseLibrary(bytes, fileName) {
     let z = bytes;
     let entries = zip.read(z);
@@ -116,19 +169,31 @@
       z = innerEntry.data();
       entries = zip.read(z);
     }
-    const files = {};
-    for (const e of entries) if (!e.dir) files[e.name] = e.data();
+    const files = Object.create(null), nibNames = new Map(), warnings = [];
+    for (const e of entries) {
+      if (e.dir || !/\.(xml|nib)$/i.test(e.name)) continue;
+      if (/\.nib$/i.test(e.name)) nibNames.set(e.name.toLowerCase(), e.name);
+      files[e.name] = e.data();
+    }
     const brushes = [];
     const names = Object.keys(files).filter(function (n) { return /\.xml$/i.test(n); });
     for (const path of names) {
       const base = path.replace(/^.*\//, '').replace(/\.xml$/i, '');
       const dir = path.indexOf('/') >= 0 ? path.slice(0, path.lastIndexOf('/')) : '';
       const category = dir.replace(/^\d+\s*/, '') || 'Painter';
-      let params;
-      try { params = parseXml(util.utf8Decode(files[path]), null); } catch (e) { continue; }
-      const nibPath = path.replace(/\.xml$/i, '.nib');
-      let tip = null;
-      if (files[nibPath]) tip = nibAlpha(files[nibPath]);
+      const nibKey = path.replace(/\.xml$/i, '.nib');
+      const nibPath = files[nibKey] ? nibKey : nibNames.get(nibKey.toLowerCase());
+      const tip = files[nibPath] ? nibAlpha(files[nibPath]) : null;
+      if (!isDefinition(files[path])) {
+        if (isLegacyDefinition(files[path])) {
+          const parsed = generic.parsePainter(files[path], path);
+          for (const b of parsed.brushes) brushes.push({...b, category, tip});
+          for (const warning of parsed.warnings) if (!warnings.includes(warning)) warnings.push(warning);
+          continue;
+        }
+        if (!nibPath) continue;
+      }
+      const params = parseXml(util.utf8Decode(files[path]));
       const one = Object.assign({
         name: base,
         category: category,
@@ -152,15 +217,29 @@
     brushes.forEach(function (b) { b._rawBrushState = util.brushFingerprint(b); });
     return {
       brushes: brushes,
-      warnings: brushes.length ? [] : ['Painter 库里没有读到笔刷 XML']
+      warnings: brushes.length ? warnings : ['Painter 库里没有读到笔刷 XML']
     };
+  }
+
+  // A zero step cannot advance the stroke. Keep the legacy 1% fallback
+  // for zero, but retain positive sub-percent advances in the XML.
+  function strokeAdvance(brush) {
+    const pct = brush.spacingPct === undefined ? 25 : brush.spacingPct;
+    return pct > 0 ? Math.max(0.001, pct / 100) : 0.01;
+  }
+
+  // Preserve the usual decimal spelling for simple settings, with extra
+  // places when truncation would move a slider or zero a weak setting.
+  function decimal(value, places) {
+    const short = value.toFixed(places);
+    return Math.abs(Number(short) - value) < 1e-9 ? short : value.toFixed(8);
   }
 
   /* 生成 Painter 真实结构的笔刷 XML（subset；nib 无法凭空生成，写入时附 PNG 素材） */
   function brushXml(brush) {
-    const radius = Math.max(1, (brush.sizePx || 40) / 2);
+    const radius = Math.max(0.5, (brush.sizePx || 40) / 2);
     const minFrac = brush.minSizeRatio === undefined ? 1 : brush.minSizeRatio;
-    const advance = Math.max(0.01, (brush.spacingPct === undefined ? 25 : brush.spacingPct) / 100);
+    const advance = strokeAdvance(brush);
     const opacity = brush.opacity === undefined ? 1 : brush.opacity;
     const flow = encodeFlow(brush.flowPct);
     const angle = brush.angle || 0;
@@ -180,30 +259,30 @@
       '	<brush-type-parameters dab-type="Circular" dab-flags="NewFormat" brush-source="Color" stroke-type="Single" pen-type="Drop" behavior-flags="' + (grain > 0 ? 'Grain' : '') + '" pen-control-flags="">',
       '	</brush-type-parameters>',
       '	<physical-brush-parameters',
-      a('radius', radius.toFixed(2)),
-      a('min-radius-fraction', minFrac.toFixed(3)),
+      a('radius', decimal(radius, 2)),
+      a('min-radius-fraction', decimal(minFrac, 3)),
       a('radius-log', '1.05'),
-      a('base-angle', angle.toFixed(1)),
+      a('base-angle', decimal(angle, 1)),
       a('delta-angle', '0.0'),
-      a('thinness', thin.toFixed(2)),
+      a('thinness', decimal(thin, 2)),
       a('spread', '1.0'),
       a('bristle-fraction', '0.5'),
-      a('random-size', randSize.toFixed(2)),
-      a('hardness', hardness.toFixed(2)),
-      '		dab-opacity="' + opacity.toFixed(2) + '">',
+      a('random-size', decimal(randSize, 2)),
+      a('hardness', decimal(hardness, 2)),
+      '		dab-opacity="' + decimal(opacity, 2) + '">',
       '	</physical-brush-parameters>',
       '	<dab-application-parameters',
-      '		opacity="' + opacity.toFixed(2) + '"',
-      '		grain="' + grain.toFixed(2) + '"',
+      '		opacity="' + decimal(opacity, 2) + '"',
+      '		grain="' + decimal(grain, 2) + '"',
       '		min-grain="0.0" max-grain="1.0"',
       '		smoothing="1.0"',
       '		wet="False"',
       '		merge-mode="0" stroke-opacity="1.0">',
       '	</dab-application-parameters>',
       '	<stroke-path-parameters',
-      '		advance="' + advance.toFixed(3) + '"',
+      '		advance="' + decimal(advance, 3) + '"',
       '		flow="' + flow + '"',
-      '		jitter="' + jitter.toFixed(2) + '"',
+      '		jitter="' + decimal(jitter, 2) + '"',
       '		damping="0.5">',
       '	</stroke-path-parameters>',
       '</painter-brush-definition>'
@@ -212,80 +291,51 @@
 
   function esc(x) { return String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
 
-  /* 在指定元素的开始标签内改一个属性。value 未变（数值在 1e-9 相对误差内相等）
-     时保持原文本一字不动——这样「没改参数的往返」仍然是逐字节一致的。 */
-  function patchAttr(xml, element, attrName, current, encoded) {
-    const re = new RegExp('<' + element + '\\b([^>]*)>');
-    const m = re.exec(xml);
-    if (!m) return xml;
-    let attrs = m[1];
-    const ar = new RegExp('(^|[\\s])' + attrName + '="([^"]*)"');
-    const am = ar.exec(attrs);
-    if (am) {
-      const was = current === null ? null : Number(am[2]);
-      const same = current === null
-        ? am[2] === encoded
-        : (isFinite(was) && Math.abs(was - current) <= Math.max(1e-9, Math.abs(current) * 1e-9));
-      if (same) return xml;
-      attrs = attrs.slice(0, am.index) + am[1] + attrName + '="' + encoded + '"' + attrs.slice(am.index + am[0].length);
-    } else {
-      attrs = attrs + ' ' + attrName + '="' + encoded + '"';
-    }
-    return xml.slice(0, m.index) + '<' + element + attrs + '>' + xml.slice(m.index + m[0].length);
-  }
-
-  /* Painter 的 flow 属性有两种历史写法（0–1 小数或 0–400 刻度），解析侧按 >1 区分；
-     这里比较时也按同一口径换算，避免只改 size 时把未动的 flow 重写成另一刻度。 */
-  function patchFlowAttr(xml, flowPct) {
-    const re = /<stroke-path-parameters\b([^>]*)>/;
-    const m = re.exec(xml);
-    if (!m) return xml;
-    let attrs = m[1];
-    const ar = /(^|[\s])flow="([^"]*)"/;
-    const am = ar.exec(attrs);
-    const wanted = flowPct === undefined ? 1 : Math.max(0, Math.min(1, flowPct));
-    const encoded = encodeFlow(wanted);
-    if (am) {
-      const was = flowPctOf(am[2]);
-      if (isFinite(was) && Math.abs(was - wanted) <= Math.max(1e-9, Math.abs(wanted) * 1e-9)) return xml;
-      attrs = attrs.slice(0, am.index) + am[1] + 'flow="' + encoded + '"' + attrs.slice(am.index + am[0].length);
-    } else {
-      attrs = attrs + ' flow="' + encoded + '"';
-    }
-    return xml.slice(0, m.index) + '<stroke-path-parameters' + attrs + '>' + xml.slice(m.index + m[0].length);
-  }
-
-  /* 把通用笔刷模型「回写」进原始 Painter XML：
-     只动本工具真正映射的属性，控件/引擎私有属性与子元素原样保留；
-     某个属性在源 XML 里不存在时补在对应元素上，不新建元素。 */
+  // Only patch changed controls. In particular, a missing optional
+  // attribute is not an invitation to write the reader's fallback value.
   function patchPainterXml(xmlText, brush) {
-    let xml = String(xmlText);
-    const radius = Math.max(0.5, (brush.sizePx || 40) / 2);
-    const minFrac = brush.minSizeRatio === undefined ? 1 : brush.minSizeRatio;
-    const angle = brush.angle || 0;
-    const thin = (brush.roundness === undefined ? 100 : brush.roundness) / 100;
-    const hardness = brush.hardness === undefined ? 1 : brush.hardness;
-    const grain = brush.textureDepth === undefined ? 0 : brush.textureDepth;
-    const randSize = (brush.sizeJitterPct || 0) / 100;
-    const jitter = (brush.scatterPct || 0) / 100;
-    const opacity = brush.opacity === undefined ? 1 : brush.opacity;
-    const advance = Math.max(0.01, (brush.spacingPct === undefined ? 25 : brush.spacingPct) / 100);
-    /* variant-name 是 Painter 的「变体/分类名」，不是笔刷名（笔刷名就是文件名）。
-       原 XML 里它多半是 Airbrushes 这类分类值，patch 它会平白改掉源语义，
-       所以这里不动它；画笔改名的落点是文件名（writeLibrary 的 dir/nm）。 */
-    xml = patchAttr(xml, 'physical-brush-parameters', 'radius', radius, radius.toFixed(2));
-    xml = patchAttr(xml, 'physical-brush-parameters', 'min-radius-fraction', minFrac, minFrac.toFixed(3));
-    xml = patchAttr(xml, 'physical-brush-parameters', 'base-angle', angle, angle.toFixed(1));
-    xml = patchAttr(xml, 'physical-brush-parameters', 'thinness', thin, thin.toFixed(2));
-    xml = patchAttr(xml, 'physical-brush-parameters', 'random-size', randSize, randSize.toFixed(2));
-    xml = patchAttr(xml, 'physical-brush-parameters', 'hardness', hardness, hardness.toFixed(2));
-    xml = patchAttr(xml, 'dab-application-parameters', 'opacity', opacity, opacity.toFixed(2));
-    xml = patchAttr(xml, 'dab-application-parameters', 'grain', grain, grain.toFixed(2));
-    xml = patchAttr(xml, 'stroke-path-parameters', 'advance', advance, advance.toFixed(3));
-    /* 只改确实变了的 flow；解析侧把 0–1 与 0–400 两种存法视为同一语义。 */
-    xml = patchFlowAttr(xml, brush.flowPct === undefined ? undefined : brush.flowPct);
-    xml = patchAttr(xml, 'stroke-path-parameters', 'jitter', jitter, jitter.toFixed(2));
-    return xml;
+    const original = parseXml(xmlText);
+    const changes = new Map();
+    function put(section, key, field, encode) {
+      const value = brush[field];
+      if (!Number.isFinite(value) || Math.abs(value - original[field]) < 1e-9) return;
+      if (!changes.has(section)) changes.set(section, new Map());
+      changes.get(section).set(key, encode(value));
+    }
+    const physical = 'physical-brush-parameters';
+    const dab = 'dab-application-parameters';
+    const stroke = 'stroke-path-parameters';
+    put(physical, 'radius', 'sizePx', v => decimal(Math.max(0.5, v / 2), 2));
+    put(physical, 'min-radius-fraction', 'minSizeRatio', v => decimal(v, 3));
+    put(physical, 'base-angle', 'angle', v => decimal(v, 1));
+    put(physical, 'thinness', 'roundness', v => decimal(v / 100, 2));
+    put(physical, 'random-size', 'sizeJitterPct', v => decimal(v / 100, 2));
+    put(physical, 'hardness', 'hardness', v => decimal(v, 2));
+    put(dab, 'opacity', 'opacity', v => decimal(v, 2));
+    put(dab, 'grain', 'textureDepth', v => decimal(v, 2));
+    put(stroke, 'advance', 'spacingPct', () => decimal(strokeAdvance(brush), 3));
+    put(stroke, 'flow', 'flowPct', encodeFlow);
+    put(stroke, 'jitter', 'scatterPct', v => decimal(v / 100, 2));
+    if (!changes.size) return xmlText;
+
+    function additions(fields) {
+      return Array.from(fields, ([key, value]) => ' ' + key + '="' + value + '"').join('');
+    }
+    const xml = xmlText.replace(tags, (tag, name) => {
+      const fields = changes.get(name);
+      if (!fields) return tag;
+      changes.delete(name);
+      const patched = tag.replace(attributes, (attr, key, quoted) => {
+        if (!fields.has(key)) return attr;
+        const value = fields.get(key);
+        fields.delete(key);
+        return attr.slice(0, 1 - quoted.length) + value + quoted[0];
+      });
+      return patched.replace(/\/?>$/, end => additions(fields) + end);
+    });
+    if (!changes.size) return xml;
+    const sections = Array.from(changes, ([name, fields]) => '<' + name + additions(fields) + '/>').join('');
+    return xml.replace(/<\/painter-brush-definition\s*>/, end => sections + end);
   }
 
   /* 把笔尖 alpha 画成 Painter nib 约定：浅灰底 + 深色 dab，再编码成 JPEG */
@@ -329,7 +379,7 @@
          ③ 无源（外来笔刷）→ brushXml 骨架。 */
       const srcXml = (raw && raw.xml) || b._painterXml || null;
       if (srcXml) {
-        const xmlOut = (raw && raw.xml && raw.nib)
+        const xmlOut = (raw && raw.xml)
           ? raw.xml                                   // ① 逐字节原样
           : util.utf8Encode(patchPainterXml(util.utf8Decode(srcXml), b));
         files.push({ name: dir + '/' + nm + '.xml', data: xmlOut });
@@ -359,7 +409,7 @@
     return zipMod.write(files);
   }
 
-  const api = { isLibraryZip, parseLibrary, parseXml, nibAlpha, writeLibrary, brushXml, nibFromTip, patchPainterXml };
+  const api = { hasDefinitions, isLegacyDefinition, isDefinition, parseDefinition, isLibraryZip, parseLibrary, parseXml, nibAlpha, writeLibrary, brushXml, nibFromTip, patchPainterXml };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { painterlib: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

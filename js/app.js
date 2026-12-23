@@ -856,6 +856,7 @@
       gbr: 'GIMP GBR',
       gih: 'GIMP GIH',
       myb: 'MyPaint MYB',
+      prbr: 'Infinite Painter PRBR',
       ibispaint: '爱笔思画 IPV',
       painter: 'Corel Painter',
       painterlib: 'Painter 笔刷库',
@@ -1715,9 +1716,10 @@
       const leaf = parts.pop();
       const relDir = [outerDir].concat(parts).filter(Boolean).join('/');
       const rec = makeRecord(name + ' / ' + inner.name, inner.bytes, relDir);
+      rec.archiveScope = inner.archiveScope;
       if (parts.some(Boolean)) rec.hasSourceSubfolders = true;
-      const innerOpts = inner.decrypted || inner.abrCompanionPatterns
-        ? { decrypted: inner.decrypted, abrCompanionPatterns: inner.abrCompanionPatterns } : null;
+      const innerOpts = inner.decrypted || inner.abrCompanionPatterns || inner.gimpTool
+        ? { gimpTool: inner.gimpTool, decrypted: inner.decrypted, abrCompanionPatterns: inner.abrCompanionPatterns } : null;
       // 大文件会走 Worker/异步分块解析：必须 await 后重新 render，否则卡片停在「解析中」
       // 且首次导入时转换按钮一直禁用。
       rec.parsing = true;
@@ -1768,7 +1770,11 @@
     const patRecs = state.files.filter(function (r) { return r && r.kind === 'pat' && r.bytes; });
     if (!abrRecs.length || !patRecs.length) return null;
     // 按相对目录分组匹配，保证 ZIP/文件夹导入时不跨子目录误借同名或同 ID 纹理；散文件同属根目录 '' 正常匹配
-    const dirKey = function (r) { return String((r && r.relDir) || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''); };
+    const scopes = new Map();
+    const dirKey = function (r) {
+      if (!scopes.has(r.archiveScope)) scopes.set(r.archiveScope, scopes.size);
+      return scopes.get(r.archiveScope) + '/' + String(r.relDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    };
     const abrByDir = new Map(), patByDir = new Map();
     abrRecs.forEach(function (r) { const k = dirKey(r); if (!abrByDir.has(k)) abrByDir.set(k, []); abrByDir.get(k).push(r); });
     patRecs.forEach(function (r) { const k = dirKey(r); if (!patByDir.has(k)) patByDir.set(k, []); patByDir.get(k).push(r); });
@@ -1826,7 +1832,7 @@
     // 散装多文件拆包自动合并（如 Procreate 散装解包、SAI2 散装 .ini+.bmp、Krita 散装 .kpp+.pat/.gbr）
     let workList = arr.map(function (it) { return { file: it.file, name: it.file.name, relDir: it.relDir || '', bytes: null }; });
     const hasSplitCandidates = workList.length >= 2 && workList.some(function (it) {
-      return /(?:^|\/)(?:brush\.archive|toolnrm)|\.(?:ini|bmp|kpp)$/i.test((it.relDir ? it.relDir + '/' : '') + it.name);
+      return /(?:^|\/)(?:brush\.archive|toolnrm)|\.(?:ini|bmp|kpp|gtp)$/i.test((it.relDir ? it.relDir + '/' : '') + it.name);
     });
     if (hasSplitCandidates && BC.convert && typeof BC.convert.mergeLooseSplitFiles === 'function') {
       const totalLooseSize = workList.reduce(function (s, it) { return s + (it.file && it.file.size ? it.file.size : 0); }, 0);
@@ -1873,7 +1879,7 @@
         } catch (e) {
           kind = null;
         }
-        let opts = null;
+        let opts = item.gimpTool ? {gimpTool:item.gimpTool} : null;
         if (kind === 'sut' && f.path && window.BrushDesktop && window.BrushDesktop.sutDecrypted) {
           try {
             const dec = await window.BrushDesktop.sutDecrypted(f.path);
@@ -1905,7 +1911,7 @@
         if (token !== state.importToken) break;
         if (!kind) {
           rec.parsing = false;
-          rec.error = '无法识别的文件格式（支持 .abr/.tpl/.bru/.brush/.brushset/.sut/.mtd/.gobrush/.gbr/.gih/.myb/.kpp/.bundle/.brushcategory、toolnrm 等，或包含笔刷的 ZIP）';
+          rec.error = '无法识别的文件格式（支持 .abr/.tpl/.bru/.brush/.brushset/.sut/.mtd/.gobrush/.gbr/.gih/.myb/.prbr/.kpp/.bundle/.brushcategory、toolnrm 等，或包含笔刷的 ZIP）';
           render(rec);
           continue;
         }
@@ -1975,7 +1981,8 @@
     const target = $('#optTarget') ? $('#optTarget').value : 'bru';
     const library = selection === 'library' && target === 'brushset';
     const goGroups = selection === 'gogroups' && target === 'gopaint_set';
-    const mode = selection === 'native' || selection === 'library' || goGroups ? 'pack' : selection;
+    const sai2Native = target === 'sai2' && $('#optSai2Native')?.value === 'tools';
+    const mode = sai2Native || selection === 'native' || selection === 'library' || goGroups ? 'pack' : selection;
     const nativeFolders = selection === 'native' && canWriteNativeFolders(target);
     const packOut = $('#optPack') ? $('#optPack').value !== 'files' : true;
     const goScatter = $('#optGoScatter') ? $('#optGoScatter').value : 'auto';
@@ -1995,7 +2002,8 @@
     const bruEmbed = !dualPair || $('#optBruEmbed')?.value !== '0';
     const compareReport = $('#optCompareReport') ? $('#optCompareReport').value === '1' : false;
     const burntOutline = $('#optBurntOutline') && $('#optBurntOutline').value === 'off' ? 'off' : 'outline';
-    return { tipSize, sizeScale, spacingOverride, pressureMode, prefix, groupBySource, mode, nativeFolders, library, goGroups, target, packOut, goScatter, tipEdgeGamma, grainBake, fidelity, textureMode, bruTexAsset, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, bruSingleEntry, compareReport, burntOutline };
+    const gimpPreset = $('#optGimpPreset')?.value === '1';
+    return { ipPack:$('#optIpPack')?.value === 'native', gimpPreset, sai2Native, tipSize, sizeScale, spacingOverride, pressureMode, prefix, groupBySource, mode, nativeFolders, library, goGroups, target, packOut, goScatter, tipEdgeGamma, grainBake, fidelity, textureMode, bruTexAsset, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, bruSingleEntry, compareReport, burntOutline };
   }
 
   /* 提示条（toast）：停留时间统一收短——默认 2.2s、最长 3.2s，点一下也能立刻关。
@@ -2031,6 +2039,7 @@
       case 'kbundle': return 'Krita笔刷';
       case 'gbr': case 'gih': return 'GIMP笔刷';
       case 'myb': return 'MyPaint笔刷';
+      case 'prbr': return 'Infinite Painter笔刷';
       case 'ibispaint': return '爱笔思画笔刷';
       case 'painter': return 'Painter笔刷';
       case 'gopaint': case 'gopaint_set': return '天生会画笔刷';
@@ -2118,7 +2127,12 @@
 
   async function convertAllOnce(sink, force, recordsOverride, optionsOverride, directoryMap) {
     if (state.converting && !force) return;
-    const opts = optionsOverride || getOpts();
+    const opts = optionsOverride ? { ...optionsOverride } : getOpts();
+    if (opts.sai2Native) {
+      const files = $('#sai2SettingsFolder')?.files;
+      if (!files?.length) throw new Error('原生工具组需要先选择 SAIv2 下的 settings 文件夹');
+      opts.sai2Profile = await BC.sai2settings.nativeProfile(files, readFileBytes);
+    }
     // 分批转换只传入本批记录，不改 state.files：否则卡片列表会整体变成本批、
     // 勾选计数与进度条反复归零（#258）。
     const records = (recordsOverride || state.files).filter(r => r.brushes && r.brushes.some(b => b.enabled !== false));
@@ -2249,6 +2263,24 @@
     const ALL_FORMATS = ['bru', 'abr', 'tpl', 'udongman', 'gopaint', 'gopaint_set', 'brushset', 'brush', 'gbr', 'gih',
       'myb', 'kbundle', 'sai2', 'png', 'painter', 'medibang', 'mbini'];
     const uniqueFile = BC.util.createOutputFileNamer();
+    const gimpKey = '\0gimp-names';
+    const gimpNames = directoryMap || new Map();
+    if (opts.gimpPreset && !gimpNames.has(gimpKey))
+      gimpNames.set(gimpKey, BC.util.createExportNamer(120, { underscore: true }));
+    const gimpNamer = opts.gimpPreset && gimpNames.get(gimpKey);
+    const nextGimpStem = gimpNamer && BC.util.createExportNamer(120);
+    function appendPrbr(made, base, allocate) {
+      const name = allocate(base, '.prbr');
+      outFiles.push({name, data:made.bytes});
+      if (made.headPng) outFiles.push({name:uniqueFile(name.slice(0, -5), '.head.png'), data:made.headPng});
+    }
+    function appendGimp(made, base, ext, allocate) {
+      // GBR and GIH share one tool-presets folder, even across output batches.
+      const stem = nextGimpStem ? nextGimpStem(base) : base;
+      const name = allocate(stem, ext);
+      outFiles.push({ name, data: made.bytes });
+      if (made.toolPreset) outFiles.push({ name: uniqueFile(name.slice(0, -4), '.gtp'), data: made.toolPreset });
+    }
     let hasFolders = false, splitGroups = false;
     function groupPath(b) {
       return Array.isArray(b.groupPath) ? b.groupPath : (b.group ? [b.group] : []);
@@ -2473,6 +2505,9 @@
       // "全部格式" 中的优动漫兼容包也用 .abr 扩展名，但不读 Photoshop 的 PAT 设置。
       const photoshop = format === 'abr' || format === 'tpl';
       return {
+        ...(gimpNamer && (format === 'gbr' || format === 'gih') ? { gimpPreset: true, gimpNamer } : {}),
+        sai2Profile: opts.sai2Profile,
+        sai2Native: opts.sai2Native,
         maxTipSize: opts.tipSize,
         sizeScale: opts.sizeScale,
         spacingOverride: opts.spacingOverride,
@@ -2537,6 +2572,10 @@
 
     // 只合并输出任务。原记录和指纹不动，纹理、报告仍按真实来源收集。
     let outputRecords = records;
+    if (opts.sai2Native) {
+      const label = opts.sai2Profile.label + '_SAI2原生工具组';
+      outputRecords = [{ name: label, baseName: label, brushes: records.flatMap(r => r.brushes) }];
+    }
     let folderFallback = false;
     const nativeAbr = opts.nativeFolders && opts.target === 'abr' && opts.mode === 'pack' &&
       BC.convert.abrGroupPrefixesSupported === true;
@@ -2657,7 +2696,7 @@
       let fallback;
       try {
         const result = await BC.convert.makeProcreateLibraryAsync(brushes,
-          { ...commonOpts(first), libraryName, librarySources }, {
+          { ...commonOpts(first, 'brushset'), libraryName, librarySources }, {
             shouldAbort:() => state.cancelRequested,
             onBrush:(i, n, name) => setProgress(0.9 * (i + 1) / n, '正在整理笔刷库 ' + (i + 1) + '/' + n + '：' + name)
           });
@@ -2744,7 +2783,7 @@
             if (fmt === 'brushset') {
               // 组名必须用包名（文件名），否则会回落到 brushList[0].name，
               // 导入 Procreate 后整包显示成第一支笔刷的名字（如「感谢支持」）。
-              const bsOpts = Object.assign(commonOpts(rec), { setName: job.setName || base });
+              const bsOpts = Object.assign(commonOpts(rec, fmt), { setName: job.setName || base });
               /* 【第285轮】整包 brushset 改走逐支 await 的异步版：建包逻辑同一套（产出与同步版逐字节相同，
                  见 _probe/abr-async285/compare2.js 的分进程验证），但每支之间让出线程，取消按钮才点得动。 */
               let made;
@@ -2762,22 +2801,40 @@
               }
               outFiles.push({ name: uniqueFile(base, '.brushset'), data: made.bytes });
               for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
-            } else if (fmt === 'brush' || fmt === 'gbr' || fmt === 'myb') {
+            } else if (fmt === 'prbr' && opts.ipPack) {
+              const nextName = BC.util.createExportNamer(60);
+              const presets = [];
+              for (const b of list) {
+                await sleep(0);
+                if (state.cancelRequested) break;
+                const name = nextName(BC.convert.sanitizeName(opts.prefix + (b.name || 'brush'), 0, false));
+                const made = BC.convert.makePrbr({...b, name}, { ...commonOpts(rec, fmt), ipPack:true });
+                presets.push({ name, data:made.bytes });
+                for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
+              }
+              if (!state.cancelRequested && presets.length) {
+                const file = uniqueFile(base, '.przp');
+                const group = file.split('/').pop().slice(0, -5);
+                outFiles.push({name:file, data:BC.convert.packPrbrFiles(group, presets)});
+              }
+            } else if (fmt === 'brush' || fmt === 'gbr' || fmt === 'myb' || fmt === 'prbr') {
               for (const b of list) {
                 if (state.cancelRequested) break;
                 await sleep(0);
                 if (state.cancelRequested) break;
-                const co = commonOpts(rec);
+                const co = commonOpts(rec, fmt);
                 const made = fmt === 'brush'
                   ? BC.convert.makeProcreateBrush(b, co)
                   : fmt === 'gbr' ? BC.convert.makeGbr(b, co)
                   : fmt === 'myb' ? BC.convert.makeMyb(b, co)
-                  : BC.convert.makeIpcfg(b, co);
+                  : BC.convert.makePrbr(b, co);
                 const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'brush'), 0, true);
                 const path = fmt === 'brush' ? groupDir(groupPath(b), outer) : '';
                 if (path) hasFolders = true;
-                outFiles.push({ name: uniqueFile(path + bname, '.' + fmt), data: made.bytes });
-                if (fmt === 'brush') {
+                if (fmt === 'gbr') appendGimp(made, job.dir + path + bname, '.gbr', allocate);
+                else if (fmt === 'prbr') appendPrbr(made, job.dir + bname, allocate);
+                else outFiles.push({ name: uniqueFile(path + bname, '.' + fmt), data: made.bytes });
+                if (fmt === 'brush' || fmt === 'prbr') {
                   for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
                 }
               }
@@ -2785,7 +2842,7 @@
               const made = BC.convert.makeSai2Pack(list, commonOpts(rec));
               outFiles.push({ name: uniqueFile(base, '.zip'), data: made.bytes });
               if (made.warnings && made.warnings.length) warnings.push(...made.warnings);
-              autoSaveSai2ToFolder(list, commonOpts(rec)).catch(function () { /* 已在内部记日志 */ });
+              if (!opts.sai2Native) autoSaveSai2ToFolder(list, commonOpts(rec)).catch(function () { /* 已在内部记日志 */ });
             } else if (fmt === 'kbundle') {
               const made = BC.convert.makeKritaBundle(list, commonOpts(rec));
               outFiles.push({ name: uniqueFile(base, '.bundle'), data: made.bytes });
@@ -2796,10 +2853,10 @@
                  以前把整组塞进一个 pipe，用户在 GIMP 里只拿到一支「每次落笔换图案」的笔刷，
                  不是 N 支笔刷。改成逐支输出（同名自动加 _2 后缀）。
                  单支笔刷若开了散布，makeGih 内部会做成「N 个偏移副本 + sel0:random」。 */
-              const made = BC.convert.makeGihFiles(list, commonOpts(rec));
+              const made = BC.convert.makeGihFiles(list, commonOpts(rec, fmt));
               for (const f of made.files) {
                 const name = opts.prefix ? BC.convert.sanitizeName(opts.prefix + f.name, 0, true) : f.name;
-                outFiles.push({ name: uniqueFile(name, '.gih'), data: f.bytes });
+                appendGimp(f, job.dir + name, '.gih', allocate);
               }
               if (made.warnings && made.warnings.length) warnings.push(...made.warnings);
             } else if (fmt === 'painter') {
@@ -2819,6 +2876,7 @@
             } else if (fmt === 'medibang') {
               for (const b of list) {
                 const made = BC.convert.makeMediBangBrush(b, commonOpts(rec));
+                for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
                 const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'medibang'), 0, true);
                 outFiles.push({ name: uniqueFile(bname, '.zip'), data: made.bytes });
               }
@@ -2958,7 +3016,7 @@
               /* 【第293轮 R293-01（WorkBuddy 真机）】颗粒要写成独立纹理层的笔刷**不拆双笔**——
                  拆出来的辅助笔是不透明无纹理的实心尖，会把颗粒整片压平（0.0622 → 0.0232）。
                  判据要看 bruGrainLayer / fidelity / sizeScale，所以把 commonOpts 传进去。 */
-              const coForPair = commonOpts(rec);
+              const coForPair = commonOpts(rec, fmt);
               if (!opts.dualPair) coForPair.dualBake = true;
               const autoPair = opts.dualPair !== false && BC.convert.dualNeedsPair &&
                 list.some(function (b) { return singleDual(b) || BC.convert.dualNeedsPair(b, coForPair); });
@@ -2978,7 +3036,7 @@
                   const shouldSplit = b && b.dualOn && b.dualTip &&
                     (compact ? !fallback : splitAllDual || (BC.convert.dualNeedsPair && BC.convert.dualNeedsPair(b, coForPair)));
                   if (shouldSplit) {
-                    const pair = BC.convert.buildBruDualPairBrushes(b);
+                    const pair = BC.convert.buildBruDualPairBrushes(b, coForPair);
                     if (pair) {
                       packList.push(pair.primary, pair.secondary);
                       if (compact) {
@@ -3213,6 +3271,7 @@
               : fmt === 'brushset' ? BC.convert.makeProcreateBrushset([b], Object.assign({}, co, { setName: groups[groups.length - 1] }))
               : fmt === 'brush' ? BC.convert.makeProcreateBrush(b, co)
               : fmt === 'gbr' ? BC.convert.makeGbr(b, co)
+              : fmt === 'prbr' ? BC.convert.makePrbr(b, co)
               : fmt === 'myb' ? BC.convert.makeMyb(b, co)
               : fmt === 'ibispaint' ? BC.convert.makeIbisPaintPack([b], co)
               : fmt === 'sai2' ? BC.convert.makeSai2Pack([b], co)
@@ -3226,7 +3285,9 @@
             const extOut = { painter: '.brushcategory', kbundle: '.bundle', sai2: '.zip', medibang: '.zip', mbini: '.zip',
               ibispaint: made.ext || '.ipv',
               udongman: '.abr', udongman_sut: '.sut', udongman_mtd: '.mtd', gopaint: '.gobrush', gopaint_abr: '.abr', gopaint_set: '.gobrushes' }[fmt] || ('.' + fmt);
-            outFiles.push({ name: uniqueFile(folder + base, extOut), data: made.bytes });
+            if (fmt === 'gbr' || fmt === 'gih') appendGimp(made, folder + base, extOut, uniqueFile);
+            else if (fmt === 'prbr') appendPrbr(made, folder + base, uniqueFile);
+            else outFiles.push({ name: uniqueFile(folder + base, extOut), data: made.bytes });
             if (fmt === 'bru') {
               noteBruTexture([b], made);
               if (made.meta?.bruStaticDualOutcome) noteBruFallback(b, made.meta.bruStaticDualOutcome, made.meta);
@@ -3576,9 +3637,39 @@
       for (const file of batch.payload) if (file.batchSutDir) reservedDirs.add(nameKey(file.batchSutDir));
     }
     const uniqueDir = BC.util.createOutputFileNamer(reservedDirs);
+    // Reserve numbered originals before allocating a common stem for a
+    // resource and its optional preset. A raw tip can share the base name.
+    const prbrStems = new Set();
+    for (const batch of sink) for (const file of batch.payload)
+      if (/\.prbr$/i.test(file.name)) prbrStems.add(nameKey(file.name.slice(0, -5)));
+    const uniquePrbr = BC.util.createExportNamer(120, {reserved:prbrStems});
+    const gimpStems = new Set();
+    for (const batch of sink) for (const file of batch.payload)
+      if (/\.(?:gbr|gih|gtp)$/i.test(file.name)) gimpStems.add(nameKey(file.name.slice(0, -4)));
+    const uniqueGimp = BC.util.createExportNamer(120, {reserved:gimpStems});
+    const pairedGimp = sink.some(batch => batch.payload.some(f => /\.gtp$/i.test(f.name)));
     for (const batch of sink) {
-      const dirs = new Map();
+      const heads = new Map();
       for (const file of batch.payload) {
+        if (!/\.prbr$/i.test(file.name)) continue;
+        const stem = file.name.slice(0, -5);
+        heads.set(stem, uniquePrbr(stem));
+      }
+      const dirs = new Map(), stamps = new Map();
+      for (const file of batch.payload) {
+        // Keep the resource suffix after the duplicate counter, even
+        // when only some brushes have an embedded head.
+        const pair = /^(.*)\.(prbr|head\.png)$/i.exec(file.name);
+        if (pair && heads.has(pair[1])) {
+          all.push({name:heads.get(pair[1]) + '.' + pair[2], data:file.data});
+          continue;
+        }
+        if (pairedGimp && /\.(?:gbr|gih|gtp)$/i.test(file.name)) {
+          const stem = file.name.slice(0, -4);
+          if (!stamps.has(stem)) stamps.set(stem, uniqueGimp(stem));
+          all.push({name:stamps.get(stem) + file.name.slice(-4), data:file.data});
+          continue;
+        }
         const dir = file.batchSutDir;
         if (!dir) { all.push(file); continue; }
         if (!dirs.has(dir)) dirs.set(dir, uniqueDir(dir.slice(0, -1), '/'));
@@ -3719,6 +3810,7 @@
     updateConvertButton();
     try {
       if (records) await convertAllOnce(null, false, records, options);
+      else if (getOpts().sai2Native) await convertAllOnce();
       else await convertAllBatches();
     } catch (e) {
       pushLog('CONVERT ' + (e && e.message ? e.message : e));
@@ -4133,7 +4225,7 @@
   })();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.183';
+const APP_VERSION = '2.8.184';
 /* 检查更新总开关：已开启（顶部横幅 + 公告式下载弹窗 + 底栏手动检查）；
    放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = true;
@@ -7285,6 +7377,26 @@ const UPDATE_ENABLED = true;
   })();
 
   /* SAI2 笔刷文件夹：桌面版启动时检测一次，按钮可重新检测/手动指定 */
+  (function initSai2Native() {
+    const mode = $('#optSai2Native'), target = $('#optTarget'), row = $('#sai2NativeRow');
+    if (!mode || !target || !row) return;
+    function sync() {
+      row.hidden = target.value !== 'sai2';
+      const active = !row.hidden && mode.value === 'tools';
+      $('#sai2ProfilePanel').hidden = !active;
+      for (const id of ['#chkSai2Auto', '#optBatchN', '#optMode']) {
+        const auto = $(id);
+        if (!auto) continue;
+        auto.dataset.depOff = active ? '1' : '';
+        auto.disabled = active || isBusy();
+      }
+      schedulePrecheck();
+    }
+    mode.addEventListener('change', sync);
+    target.addEventListener('change', sync);
+    sync();
+  })();
+
   (function initSai2DirUi() {
     if (!sai2Desktop()) return;
     const el = sai2DirEls();
@@ -7454,7 +7566,7 @@ const UPDATE_ENABLED = true;
       setHidden($('#optGroupHint'), !!single);
 
       setText($('#advSum'), (names.length ? names.join(' / ') + ' 专属 · ' : '') + '还原与近似 · 素材库');
-      setText($('#outSum'), [shortText('optMode'), shortText('optPack'), shortText('optBatchN')].filter(Boolean).join(' · '));
+      setText($('#outSum'), t === 'sai2' && $('#optSai2Native')?.value === 'tools' ? '原生工具组 · 合并为一个 ZIP' : [shortText('optMode'), shortText('optPack'), shortText('optBatchN')].filter(Boolean).join(' · '));
 
       root.querySelectorAll('.opt-group').forEach(function (g) {
         const n = fields.filter(function (el) { return g.contains(el) && isChanged(el); }).length;

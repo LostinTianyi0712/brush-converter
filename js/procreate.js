@@ -129,6 +129,12 @@
       slider: Math.max(0, toRatio(params.paintSize, 0.25))
     };
   }
+  // Retain continuous slider values. Suppress only float32 noise near an
+  // integer, rather than quantising the active diameter or its ceiling.
+  function nativePixelValue(px) {
+    const nearest = Math.round(px);
+    return Math.abs(px - nearest) <= Math.max(1e-6, px * 3e-7) ? nearest : px;
+  }
   function nativeSizeDiameter(range, factor) {
     const radius = Math.min(range.high * 128, Math.max(range.low,
       128 * (range.low + (range.high - range.low) * range.slider * factor)));
@@ -302,8 +308,7 @@
     return {strength:1 - r};
   }
 
-  function sizeArchiveParams(brush, abrGeometry) {
-    const spacing = plotSpacingForBrush(brush);
+  function sizeArchiveParams(brush, abrGeometry, spacing = plotSpacingForBrush(brush)) {
     const limit = 1 + 15 * Math.min(1, spacing / 0.02);
     const size = typeof brush.sizePx === 'number' && isFinite(brush.sizePx) && brush.sizePx > 0 ? brush.sizePx : 100;
     const targetHigh = Math.min(limit, Math.max(0.2, size) / 256);
@@ -320,7 +325,7 @@
     }
     // 保持 maxSize >= minMax 并按 nativeSizeDiameter 公式反解 paintSize，避免小笔径被 Procreate 下限钳位。
     const carry = brush._carriedProcreateGrain;
-    if (brush.source === 'bru' && (!carry || carry.keepBruSizeFloor) && targetHigh < minMax && limit >= minMax) {
+    if (brush.source !== 'procreate' && (!carry || carry.keepBruSizeFloor) && targetHigh < minMax && limit >= minMax) {
       const high = minMax;
       const low = pressure ? targetHigh * ratio : 0;
       const slider = Math.max(0, Math.min(1, (targetHigh - low) / (high - low)));
@@ -392,30 +397,43 @@
     const ratio = Math.max(0, Math.min(1, (brush.roundness === undefined ? 100 : brush.roundness) / 100));
     return Math.max(0, Math.min(1, (ratio * nativeSizeDiameter(range, 1) / 256 - range.low) / span));
   }
+  function nativeClippedSlider(p) {
+    return p.version === 2 && p.plotSpacingVersion === 1 && Math.fround(p.paintSize) === p.paintSize &&
+      p.paintSize > 1 && p.paintSize * (1 - .5 * p.dynamicsPressureSize) < 1;
+  }
   // Native lerpAndClampSize caps BOTH bounds as a function of plotSpacing.
   // Editing only spacing must keep the effective range and current diameter
   // whenever they fit the new cap; do not wake previously clamped bounds.
   function nativeSpacingGeometry(brush, opts, plotSpacing) {
     const before = brush._rawNormalized;
     if (brush.source !== 'procreate' || !before || brush._nativeArchiveBackup || brush._nativeArchiveRestore ||
-        brush._carriedProcreateGrain || brush._pcScalarRestore || opts.pressure !== undefined ||
-        /^(on|off)$/.test(opts.pressureMode) || (opts.sizeScale !== undefined && opts.sizeScale !== 1) ||
-        !['sizePx','maxSizePx','minSizeRatio','roundness','pressureSize'].every(k => brush[k] === before[k])) return null;
+        brush._carriedProcreateGrain || brush._pcScalarRestore ||
+        (opts.pressure !== false && (opts.pressure !== undefined || /^(on|off)$/.test(opts.pressureMode) ||
+          brush.pressureSize !== before.pressureSize)) ||
+        (opts.sizeScale !== undefined && opts.sizeScale !== 1) ||
+        !['sizePx','maxSizePx','minSizeRatio','roundness'].every(k => brush[k] === before[k])) return null;
     const p = validatedNativeParams(brush._rawArchive);
     if (!p || Object.keys(p).some(k => /^brushConv/i.test(k)) || !Number.isFinite(plotSpacing) ||
         !['minSize','maxSize','paintSize','shapeRoundness','dynamicsPressureSize','plotSpacing'].every(k => Number.isFinite(p[k])) ||
-        p.minSize < 0 || p.maxSize < p.minSize || p.paintSize < 0 || p.paintSize > 1 ||
+        p.minSize < 0 || p.maxSize < p.minSize || p.paintSize < 0 ||
+        (p.paintSize > 1 && (!(opts.forceRebuild || opts.fidelity === false) || !nativeClippedSlider(p))) ||
         p.shapeRoundness < 0 || p.shapeRoundness > 1 || p.dynamicsPressureSize < 0 || p.dynamicsPressureSize > 1 ||
-        p.plotSpacing < 0 || Math.abs(p.plotSpacing - plotSpacing) <= 1e-7) return null;
+        p.plotSpacing < 0) return null;
     const oldRange = nativeSizeRange(p);
     const newCap = nativeSizeRange({...p, plotSpacing, maxSize:16}).high;
     const low = Math.min(oldRange.low, newCap), high = Math.min(oldRange.high, newCap);
+    // Spacing changes the size ceiling. Below it, the original v2
+    // float32 overshoot still describes the whole pressure response.
+    if (p.paintSize > 1 && opts.pressure !== false && high === p.maxSize && low === p.minSize) {
+      return {values:{minSize:low, maxSize:high, paintSize:p.paintSize,
+        shapeRoundness:p.shapeRoundness, dynamicsPressureSize:p.dynamicsPressureSize}, native:p};
+    }
     const oldSize = nativeSizeDiameter(oldRange, 1), size = Math.min(oldSize, high * 256);
-    const slider = high > low && (high !== oldRange.high || low !== oldRange.low)
-      ? Math.max(0, Math.min(1, (size / 256 - low) / (high - low))) : p.paintSize;
+    const slider = high > low && (high !== oldRange.high || low !== oldRange.low || p.paintSize > 1)
+      ? Math.max(0, Math.min(1, (size / 256 - low) / (high - low))) : Math.min(1, p.paintSize);
     let shapeRoundness = p.shapeRoundness;
     const diameterClamped = oldSize - size > 0.01;
-    if (diameterClamped && oldSize > 0) {
+    if ((diameterClamped || p.paintSize > 1) && oldSize > 0) {
       const roundness = 100 * nativeSizeDiameter(oldRange, p.shapeRoundness) / oldSize;
       shapeRoundness = roundnessArchiveParam({roundness}, {low, high, slider});
     }
@@ -426,8 +444,16 @@
     else if ((oldRange.high - high) * 256 > 0.1)
       opts._onSpacingClamp?.(name + '当前笔径保持不变，新间距下可调上限由 ' +
         Math.round(oldRange.high * 2560) / 10 + ' px 降至 ' + Math.round(high * 2560) / 10 + ' px');
+    // A clipped v2 slider cannot be represented exactly after normalizing
+    // to 100%. Match both pressure endpoints and flag the changed midrange.
+    let strength = opts.pressure === false ? 0 : p.dynamicsPressureSize;
+    if (p.paintSize > 1 && strength && size > low * 256) {
+      const light = nativeSizeDiameter(oldRange, 1 - strength);
+      strength = Math.max(0, Math.min(1, (size - light) / (size - low * 256)));
+      opts._onSpacingClamp?.(name + '旧版笔径滑块超过 100%，重建后中段压感为近似值');
+    }
     return {values:{minSize:low, maxSize:high, paintSize:slider, shapeRoundness,
-      dynamicsPressureSize:p.dynamicsPressureSize}, native:p};
+      dynamicsPressureSize:strength}, native:p};
   }
 
   function rotationArchiveParam(brush) {
@@ -625,6 +651,7 @@
     const shapePath = typeof brush.bundledShapePath === 'string' ? brush.bundledShapePath : '';
     if (!brush.tip && shapePath && shapePath !== '$null' &&
         !/(^|[\\/])(?:\.\.|QuickLook|Signature)([\\/]|$)|(^|[\\/])Grain\.png$/i.test(shapePath)) {
+      brush._bundledShapeLookupDeferred = false;
       const image = lookupLibraryImage(shapePath, shapeResources);
       if (image) {
         const tip = tipFromDecodedImage(image, brush.shapeInverted === true);
@@ -690,11 +717,13 @@
     const bundledShapePath = typeof params.bundledShapePath === 'string' && params.bundledShapePath !== '$null' ? params.bundledShapePath : '';
     let resolvedShapePath = '';
     let shapeFromLibrary = false;
+    let shapeLookupDeferred = false;
     const shapeInverted = params.shapeInverted === true;
     let tipFromShape = decodeShape(shapeEntry, shapeInverted);
     if (!tipFromShape && bundledShapePath && !/(^|[\\/])(?:\.\.|QuickLook|Signature)([\\/]|$)|(^|[\\/])Grain\.png$/i.test(bundledShapePath)) {
       // Resolve only an explicit source reference, never a thumbnail or Grain.
       const resource = find(bundledShapePath) || (entryByName ? entryByName.get(bundledShapePath) : entries.find(e=>e.name===bundledShapePath));
+      shapeLookupDeferred = !resource && !shapeEntry && !shapeResources;
       if (resource) {
         try {
           const bytes=resource.data();
@@ -747,7 +776,7 @@
     const minOpacity = toRatio(params.minOpacity, 0);
     const spacing = toRatio(params.plotSpacing, 0);
     const fullSize = nativeSizeDiameter(sizeRange, 1);
-    const sizePx = Math.max(0.2, Math.min(4096, Math.round(fullSize)));
+    const sizePx = Math.max(0.2, Math.min(4096, nativePixelValue(fullSize)));
     // Native scaledOpacity interpolates BOTH bounds, then clamps to 1%..100%.
     // This is the nominal alpha parameter, not the renderer's final pixel alpha.
     const opacity = Math.max(0.01, Math.min(1, minOpacity + (maxOpacity - minOpacity) * paintOpacity));
@@ -870,10 +899,11 @@
       _rawShape: shapeEntry ? shapeEntry.data() : null,
       _rawGrain: grainEntry ? grainEntry.data() : null,
       _grainRgba: grainRgba,
+      _bundledShapeLookupDeferred: shapeLookupDeferred,
       _bundledGrainLookupDeferred: !!bundledGrainPath && !grainEntry && !shapeResources,
       _nativeGrainReadFailed: !!grainEntry && !grainRgba,
       sizePx,
-      maxSizePx: Math.max(sizePx, Math.round(sizeRange.high * 256)),
+      maxSizePx: Math.max(sizePx, nativePixelValue(sizeRange.high * 256)),
       spacingPct: Math.max(0, Math.min(1000, spacing * 100 * PROCREATE_SPACING_SCALE)),
       opacity,
       minSizeRatio,
@@ -971,8 +1001,9 @@
          `dynamicsGlazedFlow`。 */
       flowPct: (function () {
         if (bruPressureData && Number.isFinite(bruPressureData.flow)) return bruPressureData.flow;
-        return (params.dynamicsGlazedFlow !== undefined && nv('dynamicsGlazedFlow', 1) < 0.9999)
-          ? Math.max(0, Math.min(1, nv('dynamicsGlazedFlow', 1))) : undefined;
+        // Explicit full flow is a setting. Only an absent/invalid key is unknown.
+        const flow = nv('dynamicsGlazedFlow', NaN);
+        return Number.isFinite(flow) ? Math.max(0, Math.min(1, flow)) : undefined;
       })(),
       dynamicsMix: nv('dynamicsMix'),
       dynamicsMixSoftening: nv('dynamicsMixSoftening'),
@@ -1335,11 +1366,14 @@
         item.data = () => bytes;
       }
     }
-    const archive = files.find(e => e.name === 'Brush.archive');
-    if (!files.some(e => e.name === 'Shape.png')) return null;
+    const member = name => files.find(e => !e.dir && e.name === name);
+    const archive = member('Brush.archive');
     if (!archive || archive.size > 1024 * 1024) return null;
     const params = archive.data();
-    if (validatedNativeParams(params)?.__class !== 'SilicaBrush') return null;
+    const preset = validatedNativeParams(params);
+    if (preset?.__class !== 'SilicaBrush') return null;
+    // A native .brush can rely on an installed shape instead of carrying a bitmap.
+    if (!member('Shape.png') && !NATIVE_BUILTIN_SHAPE_REFS.has(preset.bundledShapePath)) return null;
     archive.data = () => params;
     return files;
   }
@@ -1376,7 +1410,9 @@
         const name = entry.name, files = readFolderLibraryMember(entry, budget);
         if (!files) throw new Error('笔刷文件不完整或不符合已支持的库结构：' + name + '。请按组分享 .brushset 后导入。');
         const b = readBrushFolder(files, '', opts.shapeResources, null, files, undefined, group);
-        if (!b || !b.tip) throw new Error('无法完整读取这支笔刷的形状：' + name);
+        if (!b || (!b.tip && (b._rawShape || !NATIVE_BUILTIN_SHAPE_REFS.has(b.bundledShapePath))))
+          throw new Error('无法完整读取这支笔刷的形状：' + name);
+        if (!b.tip) warnings.push(missingShapeWarning(b, true, opts.shapeResources));
         if (!b.name) b.name = stem;
         b._brushsetFolder = name;
         b._brushsetName = group;
@@ -2022,7 +2058,8 @@
   function nativeRebuildPressureGeometry(brush, opts, p, projectedBru = false) {
     if (!p || opts.spacingOverride > 0) return null;
     const before = brush._rawNormalized;
-    if (!before || !['maxSizePx','minSizeRatio','roundness','pressureSize','spacingPct'].every(k => brush[k] === before[k]))
+    if (!before || (opts.pressure !== false && brush.pressureSize !== before.pressureSize) ||
+        !['maxSizePx','minSizeRatio','roundness','spacingPct'].every(k => brush[k] === before[k]))
       return null;
     const scale = opts.sizeScale === undefined ? 1 : opts.sizeScale;
     if (!Number.isFinite(scale) || !(scale > 0) || !(before.sizePx > 0) ||
@@ -2036,10 +2073,8 @@
     // Older native v2 brushes can hold a float32 slider slightly above 1.
     // The radius clips at full pressure but still responds below the ceiling.
     // Preserve that native curve on unchanged rebuilds, not fully pegged or
-    // uncalibrated values and never on a scale, pressure or spacing override.
-    if (p.paintSize > 1 &&
-        (!unscaledNative() || p.version !== 2 || p.plotSpacingVersion !== 1 ||
-         Math.fround(p.paintSize) !== p.paintSize || p.paintSize * (1 - 0.5 * p.dynamicsPressureSize) >= 1)) return null;
+    // uncalibrated values. Spacing overrides are checked in nativeSpacingGeometry.
+    if (p.paintSize > 1 && (!unscaledNative() || !nativeClippedSlider(p))) return null;
     // A verified BRU projection stores the floor separately even at weak pressure.
     const weakProjection = projectedBru && p.dynamicsPressureSize <= 0.05;
     if (!weakProjection && (p.dynamicsPressureSize <= 0.05 || p.dynamicsPressureSize === 1) && !unscaledNative()) return null;
@@ -2050,8 +2085,12 @@
     const limitEps = 1e-5;
     if (p.maxSize > limit + limitEps || maxSize > limit + limitEps ||
         (scale !== 1 && maxSize < PROCREATE_CALIB.MIN_UNCLAMPED_MAX_SIZE)) return null;
+    if (opts.pressure === false && p.paintSize > 1) {
+      return {paintSize:1, maxSize, minSize, pressure:0,
+        shapeRoundness:Math.min(1, p.shapeRoundness * p.paintSize)};
+    }
     return { paintSize:p.paintSize, maxSize, minSize,
-      shapeRoundness:p.shapeRoundness, pressure:p.dynamicsPressureSize };
+      shapeRoundness:p.shapeRoundness, pressure:opts.pressure === false ? 0 : p.dynamicsPressureSize };
   }
 
   // A detected BRU projection is not a general native-archive exemption.
@@ -2067,16 +2106,17 @@
   // Pencil influence (including 0% and 100%) does not define the opacity
   // slider's range. Preserve the whole native tuple on an unedited rebuild,
   // even if its current value hits the reader's 1% nominal opacity floor.
-  function nativeRebuildPressureOpacity(brush, p) {
+  function nativeRebuildPressureOpacity(brush, p, pressureOff) {
     const before = brush._rawNormalized;
-    if (!p || !before || !['opacity','minOpacityRatio','pressureOpacity'].every(k => brush[k] === before[k]) ||
+    if (!p || !before || (!pressureOff && brush.pressureOpacity !== before.pressureOpacity) ||
+        !['opacity','minOpacityRatio'].every(k => brush[k] === before[k]) ||
         !['dynamicsPressureOpacity','minOpacity','maxOpacity','paintOpacity'].every(k =>
           Number.isFinite(p[k]) && p[k] >= 0 && p[k] <= 1) ||
         p.minOpacity > p.maxOpacity) return null;
     const nominal = p.minOpacity + (p.maxOpacity - p.minOpacity) * p.paintOpacity;
     if (!Number.isFinite(brush.opacity) || Math.abs(Math.max(0.01, nominal) - brush.opacity) > 1e-7) return null;
     return { minOpacity:p.minOpacity, maxOpacity:p.maxOpacity, paintOpacity:p.paintOpacity,
-      strength:p.dynamicsPressureOpacity };
+      strength:pressureOff ? 0 : p.dynamicsPressureOpacity };
   }
 
   // Procreate's signed Dynamics > Speed > Size is independent of Pencil
@@ -2093,17 +2133,13 @@
     return undefined;
   }
 
-  // Brush Studio's Brush Library preview size is independent of paint
-  // diameter, the grain switch and the archived QuickLook image.
-  function nativeRebuildPreviewSize(brush, opts, validated) {
+  // Only a verified native archive can supply independent slider values.
+  function nativeRebuildSliders(brush, opts, validated) {
     if (brush.source !== 'procreate' || !(opts.fidelity === false || opts.forceRebuild) ||
         brush._nativeArchiveBackup || brush._nativeArchiveRestore || brush._carriedProcreateGrain || brush._pcScalarRestore)
-      return undefined;
+      return null;
     const p = validated || validatedNativeParams(brush._rawArchive);
-    const value = p?.previewSize;
-    if (Number.isFinite(value) && value >= 0 && value <= 1 && !Object.keys(p).some(key => /^brushConv/i.test(key)))
-      return value;
-    return undefined;
+    return p && !Object.keys(p).some(key => /^brushConv/i.test(key)) ? p : null;
   }
 
   // Rendering mode is a native tuple, separate from Flow, Pencil and
@@ -2187,11 +2223,16 @@
     const floor = scaled ? scaled.floor : useStoredFloor ? brush._goPaintSizeFloor : undefined;
     const abrGeometry = abrPressureGeometry(brush);
     const nativePressure = nativeRebuildUneditedPressureParams(brush, opts);
-    const nativeGeometry = nativeRebuildPressureGeometry(brush, opts, nativePressure) ||
-      rebuildProjectedBruPencilSize(brush, opts);
-    const nativeOpacity = nativeRebuildPressureOpacity(brush, nativePressure);
     const nativeRendering = nativeRebuildRendering(brush, opts);
-    const sizeParams = nativeGeometry || sizeArchiveParams(floor === undefined ? brush : {...brush, minSizeRatio:floor}, abrGeometry);
+    const sliders = nativeRebuildSliders(brush, opts, nativePressure || nativeRendering);
+    // Disabling Pencil influence must not collapse independent toolbar ranges.
+    const rangeSource = opts.pressure === false ? sliders : nativePressure;
+    const nativeGeometry = nativeRebuildPressureGeometry(brush, opts, rangeSource) ||
+      rebuildProjectedBruPencilSize(brush, opts);
+    const nativeOpacity = nativeRebuildPressureOpacity(brush, rangeSource, opts.pressure === false);
+    const preview = sliders?.previewSize;
+    const plotSpacing = plotSpacingForBrush(brush);
+    const sizeParams = nativeGeometry || sizeArchiveParams(floor === undefined ? brush : {...brush, minSizeRatio:floor}, abrGeometry, plotSpacing);
     // 对应百分比滑块近似换算，不推断笔压曲线、负向含义或流量控制。
     function strength(active, goKey, pcKey) {
       if (!active) return 0;
@@ -2255,7 +2296,7 @@
       // Procreate 间距允许 >100%（印章笔样本 121%），不要钳到 100；
       // 第342轮实测点距 = √2 × D × plotSpacing，故写回时除以 √2 与跨格式 1.0×D 对齐；
       // 画世界链条/花边等大片透明留白笔尖按有效内容包围盒占比折算，避免 Procreate 拉稀断开。
-      plotSpacing: plotSpacingForBrush(brush),
+      plotSpacing,
       // PS 圆度 0% 是合法值（扁线），不要抬到 5%
       shapeRoundness: nativeGeometry ? nativeGeometry.shapeRoundness :
         roundnessArchiveParam(brush, {low:sizeParams.minSize, high:sizeParams.maxSize, slider:sizeParams.paintSize}),
@@ -2268,6 +2309,12 @@
       // 对中间档 2..15 补 +1e-5 即可避免向下截断且保持在 1e-4 精度内。
       shapeCount: (function () {
         if (dormantScatter) return 0;
+        // 多个原生滑块位置对应同一印章数。未改数量时不要吸附到档位起点。
+        const raw = sliders?.shapeCount;
+        if (Number.isFinite(raw) && raw >= 0 && raw <= 1 &&
+            brush.scatterCount === brush._rawNormalized?.scatterCount &&
+            brush.scatterOn === brush._rawNormalized?.scatterOn &&
+            nativePlotJitter(sliders).scatterCount === brush.scatterCount) return raw;
         const n = Math.max(1, Math.min(16, Math.round(brush.scatterCount || 1)));
         if (n <= 1) return 0;
         if (n >= 16) return 1;
@@ -2329,7 +2376,7 @@
       shapeInverted: brush.source === 'bru' && !!brush.bruShapeInverted &&
         !brush.bruProceduralTip && !brush._bruSyntheticShape && !brush._bruGrainInTip && !brush._carriedProcreateGrain,
       shapeOrientation: 1,
-      previewSize: nativeRebuildPreviewSize(brush, opts, nativePressure || nativeRendering) ?? 0.08,
+      previewSize: Number.isFinite(preview) && preview >= 0 && preview <= 1 ? preview : 0.08,
       dynamicsPressureSize: abrGeometry ? abrGeometry.strength : nativeGeometry ? nativeGeometry.pressure :
         bruGain ?? strength((brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) &&
           !bruFullMinSizeNoop(brush), 'pencilPressureSize', 'dynamicsPressureSize'),
@@ -2569,6 +2616,26 @@
   // archives and identifiable in the shipped 5.3.8 / 5.4.15 resource index.
   // The lite ZIP repack converts JPEG assets to PNG, so keep the original
   // archive's spelling and extension. Never infer from a general prefix.
+  const NATIVE_BUILTIN_SHAPE_REFS = new Set([
+    'Acrylic-Dab-2.png', 'Brush-Pocket-Brick.png', 'Brush-Pocket-Intense-Water.jpg',
+    'Brush-Preset-Blank.png', 'Brush-Preset-Bleed.jpg', 'Brush-Preset-Blotch.jpg',
+    'Brush-Preset-Hard.png', 'Brush-Preset-Ink-Sponge.png', 'Brush-Preset-Medium-Hard.png',
+    'Brush-Preset-Paint-Dab-1.jpg', 'Brush-Preset-Paint-Dab-2.jpg', 'Brush-Preset-Slim-Oval.png',
+    'Brush-Small-Point.png', 'Gouache-Drop.jpg'
+  ]);
+
+  // When the library was never loaded the converter may have supplied a
+  // round placeholder. Do not let it override a verified built-in shape.
+  function nativeRebuildShapeReference(brush, opts) {
+    const path = brush.bundledShapePath;
+    if (!brush._bundledShapeLookupDeferred || !NATIVE_BUILTIN_SHAPE_REFS.has(path) ||
+        brush._rawShape || brush.resolvedShapePath || brush.tipSource !== 'none' ||
+        (brush.tip && !brush._bruSyntheticShape) || brush.flipX || brush.flipY ||
+        brush._rawNormalized?.bundledShapePath !== path) return null;
+    const native = nativeRebuildSliders(brush, opts);
+    return native?.bundledShapePath === path ? path : null;
+  }
+
   const NATIVE_BUILTIN_GRAIN_REFS = new Set([
     'Brush-Artery-Charcoal-6B.jpg', 'Brush-Artery-Charcoal-Block.jpg', 'Brush-Artery-Charcoal-Burnt.jpg',
     'Brush-Artery-Charcoal-Corse.jpg', 'Brush-Artery-Clouds-2.png', 'Brush-Artery-Clouds.jpg',
@@ -2584,12 +2651,19 @@
         opts.noTextureBake || opts.grainBake === false || opts.grainMode === 'tip' ||
         brush._bundledGrainLookupDeferred !== true || !NATIVE_BUILTIN_GRAIN_REFS.has(path) ||
         !before || brush.hasTexture !== false || brush._rawGrain || brush._grainRgba || brush.grainFromLibrary ||
-        !brush._rawShape?.length || brush.tipSource !== 'shape' || brush.resolvedShapePath ||
+        brush.resolvedShapePath ||
         brush._nativeArchiveBackup || brush._nativeArchiveRestore || brush._carriedProcreateGrain || brush._pcScalarRestore ||
         brush.textureCanvasSpace !== before.textureCanvasSpace ||
         !['hasTexture','bundledGrainPath','textureDepth','textureBrightness','textureContrast',
           'textureRotation','textureInverted','grainDepthMinimum','grainDepthJitter','grainBlendMode'].every(k => brush[k] === before[k])) return null;
     const p = validatedNativeParams(brush._rawArchive);
+    // 没装图库时转换器会生成备用圆头。独立纹理仍可引用原档中已核实的内置资源。
+    const embedded = brush._rawShape?.length && brush.tipSource === 'shape';
+    const linked = !brush._rawShape && brush.tipSource === 'none' && brush._bruSyntheticShape === true &&
+      !brush.shapeFromLibrary && brush.bundledShapePath === before.bundledShapePath &&
+      brush.bundledShapePath === p?.bundledShapePath && /^[^/\\:]+\.(?:jpg|png)$/i.test(brush.bundledShapePath) &&
+      path !== 'Brush-Preset-Blank.png';
+    if (!embedded && !linked) return null;
     if (!p || Object.keys(p).some(key => /^brushConv/i.test(key)) || p.bundledGrainPath !== path ||
         !(p.grainDepth > 0 && p.grainDepth <= 1 && Number.isFinite(p.grainDepth)) ||
         p.grainDepth !== before.textureDepth || (p.textureApplication !== 0 && p.textureApplication !== 1)) return null;
@@ -2617,7 +2691,7 @@
       (brush._pcLateLibraryGrain?.path === path && brush._pcLateLibraryGrain.fingerprint === fingerprint);
   }
 
-  function buildArchive(brush, opts, shapeBytes, grainBytes, secondary) {
+  function buildArchive(brush, opts, shapeBytes, grainBytes, secondary, shapeRef) {
     // A parsed BRU keeps dynamicsMix as an alias of its active strength.
     // After an explicit switch/amount edit that alias may still be stale.
     const base = brush.source === 'bru' && brush._rawState;
@@ -2628,6 +2702,12 @@
       brush = {...brush, smudgeAmount:brush.dynamicsMix, smudgeOn:brush.dynamicsMix > 0};
     }
     const params = archiveParams(brush, opts);
+    if (shapeRef) {
+      params.bundledShapePath = shapeRef;
+      params.shapeInverted = !!brush.shapeInverted;
+    } else if (shapeBytes && brush.source === 'procreate' && brush._bundledShapeLookupDeferred) {
+      params.bundledShapePath = null;
+    }
     // Plain-tip output must not carry a hidden copy of an excluded BRU
     // texture. Keep the unrelated native round-trip and shape metadata.
     const keepBruGrainBackup = opts.noTextureBake !== true;
@@ -2887,6 +2967,7 @@
         blend: brush.bruTextureBlendMode,
         perTip: !!brush.bruTexturePerTip,
         hasTex: keepBruGrainBackup && !!(texOrig ? texOrig.hasTexture : brush.hasTexture),
+        missingSwitch: keepBruGrainBackup && brush._bruMissingSwitch || undefined,
         texId: keepBruGrainBackup ? brush.texAssetId || undefined : undefined,
         texRaw: (keepBruGrainBackup && brush._rawBruTexture && brush._rawBruTexture.length && /^[0-9a-f]{32}$/i.test(String(brush.texAssetId || '')))
           ? bytesToB64(brush._rawBruTexture) : undefined,
@@ -3191,7 +3272,15 @@
     // its depth. Rechecking the source later misses Sub01 and raw PNGs.
     if (!rawPath && !opts.noTextureBake && brush.hasTexture && typeof opts._onGrainWrite === 'function')
       opts._onGrainWrite(brush, !!grain, secondary);
-    if (!rawPath && brush.hasTexture && !grain) brush = Object.assign({}, brush, {hasTexture:false, textureDepth:0});
+    if (!rawPath && brush.hasTexture && !grain) {
+      // The original BRU may have an enabled switch with no asset at all.
+      // Keep that fact separate from Procreate's actual (empty) grain.
+      const fields = brush._bruExportFieldSet;
+      const missingSwitch = brush.source === 'bru' && !opts.noTextureBake && opts.grainBake !== false &&
+        !brush.texAssetId && !brush._rawBruTexture?.length && fields?.includes(28) &&
+        !fields.includes(6) && !fields.includes(123);
+      brush = {...brush, hasTexture:false, textureDepth:0, _bruMissingSwitch:!!missingSwitch};
+    }
     function subBrush(){const b=secondaryBrush(brush);
       const nativeSub=brush.dualSubBrush, info=brush.dualBrush || {};
       if (nativeSub && (opts._keepLibraryReferences || nativeSub._dualBridgeOriginalName) && nativeSub._rawNormalized && nativeSub._rawNormalized.name === '' &&
@@ -3274,16 +3363,18 @@
     const tip = tipRGBA(brush, opts);
     if (!tip) throw new Error('该笔刷没有笔尖图像，无法写入 Procreate 格式');
     const mask = bruMaskTip(brush, tip);
-    const omitCarriedShape = !!(brush._carriedProcreateGrain && brush._carriedProcreateGrain.noShape);
-    const shape = shapePng(mask, opts.maxTipSize || 2048);
+    const shapeRef = nativeRebuildShapeReference(brush, opts);
+    const omitShape = !!shapeRef || brush._carriedProcreateGrain?.noShape;
+    const shape = omitShape ? null : shapePng(mask, opts.maxTipSize || 2048);
+    const preview = shapeRef && brush._rawEntries?.find(e => e.name === 'QuickLook/Thumbnail.png')?.data;
     const thumb = brush._nativeArchiveRestore && brush._nativeThumbnailRestore ? brush._nativeThumbnailRestore :
-      thumbPng(mask, { spacingPct: brush.spacingPct, opacity: brush.opacity });
-    const archive = buildArchive(brush, opts, omitCarriedShape ? null : shape.png, grain, secondary);
+      preview && png.isPng(preview) ? new Uint8Array(preview) : thumbPng(mask, { spacingPct: brush.spacingPct, opacity: brush.opacity });
+    const archive = buildArchive(brush, opts, shape ? shape.png : null, grain, secondary, shapeRef);
     const entries = [
       { name: 'Brush.archive', data: brush._nativeArchiveRestore || archive },
       { name: 'QuickLook/Thumbnail.png', data: thumb }
     ];
-    if (!omitCarriedShape) entries.splice(1, 0, { name: 'Shape.png', data: shape.png });
+    if (shape) entries.splice(1, 0, { name: 'Shape.png', data: shape.png });
     if (grain) entries.push({ name: 'Grain.png', data: grain });
     if (brush.dualOn && brush.dualTip) {
       snapshotBrushEntries(subBrush(), opts, true).forEach(function (e) {
@@ -3473,7 +3564,7 @@
 
   const api = { isProcreate, folderLibraryMembers, writeFolderLibraryAsync, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
     nativePairCandidates, myPaintNonRandomBrightnessKind, bruPencilSizeGain, plotSpacingForBrush, nativePlotJitter, plotJitterForBrush, abrPressureGeometry,
-    unchanged, isValidNativeArchive, validatedNativeParams, keepsLegacyTextureScale, nativeGlazedFlowBase, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, dualBlendCodes,
+    unchanged, isValidNativeArchive, validatedNativeParams, keepsLegacyTextureScale, nativeGlazedFlowBase, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, nativePixelValue, dualBlendCodes,
     orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, isShadedRgbaBruTip, bruCoverage, bruMaskTip, opaqueLightShape, PROCREATE_CALIB };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { procreate: api });

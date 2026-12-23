@@ -50,6 +50,18 @@
     return files && name ? files[name] || files['brush_bitmap/' + name] || files['brush_bitmap\\' + name] : null;
   }
 
+  // Brush2.ini has stroke opacity; apply static flow directly to bitmap alpha
+  // before PNG encoding without embedding private metadata chunks.
+  function encodeBitmap(brush, tip) {
+    const flow = Number.isFinite(brush.flowPct) ? Math.max(0, Math.min(1, brush.flowPct)) : null;
+    const attenuate = flow !== null && flow < 1;
+    const pixels = attenuate ? new Uint8Array(tip.rgba) : tip.rgba;
+    if (attenuate) {
+      for (let i = 3; i < pixels.length; i += 4) pixels[i] = Math.round(pixels[i] * flow);
+    }
+    return png.encode(tip.w, tip.h, pixels);
+  }
+
   function decodeBitmap(cand) {
     if (!cand) return null;
     try {
@@ -63,19 +75,52 @@
 
   function num(v, d) { const n = Number(v); return isFinite(n) ? n : d; }
 
+  // Native Brush2.ini stores the minimum as a fraction of the diameter.
+  // Only old BrushConv values above 1 unambiguously represent pixels.
+  // MediBang Paint Pro 29.1 bitmap: option is the integer drawing
+  // interval in percent of the diameter. The editor allows 2..100.
+  // Older files also show 0 in the main panel. Preserve those on input.
+  function bitmapSpacing(entry) {
+    return entry.option == null || String(entry.option).trim() === '' ? 5
+      : Math.max(0, Math.min(100, Math.round(num(entry.option, 5))));
+  }
+  function exportSpacing(value, warnings) {
+    const pct = num(value, 5);
+    const step = Math.max(2, Math.min(100, Math.round(pct)));
+    const note = 'MediBang 位图绘图间隔限 2–100% 的整数，部分间距已取整或限制到可用范围。';
+    if (step !== pct && !warnings.includes(note)) warnings.push(note);
+    return step;
+  }
+
+  function minimumRatio(value, width) {
+    const n = Math.max(0, num(value, 0));
+    return n > 1 ? Math.min(1, n / width) : n;
+  }
+
+  // PC brush limit documented at medibangpaint.com/use/2021/12/mangatutorialforbeginners10/
+  function exportWidth(value, fallback, warnings) {
+    const width = Math.max(1, num(value, fallback));
+    const warning = 'MediBang 电脑版笔径上限为 1000 px，超出部分已限制到 1000 px。';
+    if (width > 1000 && !warnings.includes(warning)) warnings.push(warning);
+    return Math.min(1000, width);
+  }
+
+  function unitText(value, fallback) {
+    return String(Math.max(0, Math.min(1, num(value, fallback))));
+  }
+
   /* Brush2.ini -> 笔刷列表（files: 文件名->Uint8Array，用于 bitmap 类型） */
   function parseIni(text, files, fileName) {
     const entries = parseIniEntries(text);
     const brushes = [];
     for (const e of entries) {
       const width = Math.max(1, Math.min(5000, num(e.width, 10)));
-      const minW = Math.max(0, Math.min(width, num(e.min, 0)));
+      const minRatio = minimumRatio(e.min, width);
       const opacity = Math.max(0, Math.min(1, num(e.opacity, 1)));
       const type = (e.type || 'program').toLowerCase();
       const isBitmap = type.indexOf('bitmap') === 0;
       const bitmap = isBitmap && e.bitmapFile ? bitmapFile(files, e.bitmapFile) : null;
       const tip = decodeBitmap(bitmap);
-      const minRatio = width > 0 ? Math.max(0, Math.min(1, minW / width)) : 0;
       let bs = null;
       let bsBytes = null;
       if (e.script && files) {
@@ -92,8 +137,8 @@
       brushes.push({
         name: e.name || ('MediBang ' + (e.index + 1)),
         tip: tip,
-        sizePx: Math.round(width),
-        spacingPct: isBitmap ? 100 : 15,
+        sizePx: width,
+        spacingPct: type === 'bitmap' ? bitmapSpacing(e) : isBitmap ? 100 : 15,
         opacity: opacity,
         minSizeRatio: minRatio,
         minOpacityRatio: 0,
@@ -215,8 +260,7 @@
       const srcEntry = b._medibangEntry || null;
       const label = b.name || ('brush ' + (idx + 1));
       const name = srcEntry ? String(label).replace(/[\r\n]/g, '_') : sanitize(label);
-      const size = Math.max(1, Math.min(5000, Math.round(b.sizePx || 30)));
-      const min = Math.max(0, Math.min(size, Math.round(size * (b.minSizeRatio === undefined ? 0 : b.minSizeRatio))));
+      const min = unitText(b.minSizeRatio, 0);
       const opacity = Math.max(0, Math.min(1, b.opacity === undefined ? 1 : b.opacity));
       const tip = b.tip;
       const srcScript = b._medibangScript || null;
@@ -225,9 +269,7 @@
       // synthesized preview must not convert e.g. water/eraser to bitmap.
       const isBitmap = srcType ? /^bitmap/i.test(srcType) : !!(tip && tip.rgba);
       const origWidth = srcEntry ? Math.max(1, Math.min(5000, num(srcEntry.width, 10))) : null;
-      const origMin = srcEntry ? Math.max(0, Math.min(origWidth, num(srcEntry.min, 0))) : null;
-      const keepWidth = srcEntry && Math.round(origWidth) === b.sizePx;
-      const keepMin = keepWidth && Math.abs(origMin / origWidth - (b.minSizeRatio || 0)) <= 1e-9;
+      const keepWidth = srcEntry && origWidth === b.sizePx;
       const keepOpacity = srcEntry && opacity === Math.max(0, Math.min(1, num(srcEntry.opacity, 1)));
       const sec = [String(idx)];
       const push = function (k, v) { sec.push(k + '=' + v); };
@@ -244,11 +286,19 @@
       lines.push('[' + idx + ']');
       put('name', name);
       put('type', srcType || (isBitmap ? 'bitmap' : 'program'));
-      put('width', keepWidth && srcEntry.width !== undefined ? srcEntry.width : String(size));
-      put('min', keepMin && srcEntry.min !== undefined ? srcEntry.min : String(min));
-      put('opacity', keepOpacity && srcEntry.opacity !== undefined ? srcEntry.opacity : String(Math.round(opacity * 100) / 100));
+      put('width', keepWidth && srcEntry.width !== undefined ? srcEntry.width : String(exportWidth(b.sizePx, 30, warnings)));
+      put('min', min);
+      put('opacity', keepOpacity && srcEntry.opacity !== undefined ? srcEntry.opacity : unitText(opacity, 1));
       put('pSize', (b.pressureSize === undefined ? b.pressure : b.pressureSize) ? 'true' : 'false');
       put('pAlpha', b.pressureOpacity ? 'true' : 'false');
+      if (isBitmap && (!srcType || /^bitmap$/i.test(srcType))) {
+        const override = Number.isFinite(opts.spacingOverride) && opts.spacingOverride > 0;
+        if (!srcEntry || override || (Number.isFinite(b.spacingPct) && b.spacingPct !== bitmapSpacing(srcEntry)))
+          put('option', String(exportSpacing(override ? opts.spacingOverride : b.spacingPct, warnings)));
+      } else if (opts.spacingOverride > 0) {
+        const note = 'MediBang 非普通位图笔刷保留原选项，间距需在原工具中核对。';
+        if (!warnings.includes(note)) warnings.push(note);
+      }
       if (isBitmap) {
         const want = b._medibang && b._medibang.bitmapFile ? sanitizeFile(b._medibang.bitmapFile) : null;
         let file = want && !isUsed('brush_bitmap/' + want) ? want : null;
@@ -262,7 +312,8 @@
         if (b._medibangBitmap && b._medibangTipState === util.brushFingerprint({ tip })) {
           images.push({ name: 'brush_bitmap/' + file, data: new Uint8Array(b._medibangBitmap) });
         } else if (tip && tip.rgba && (!srcType || b._medibangBitmap)) {
-          images.push({ name: 'brush_bitmap/' + file, data: png.encode(tip.w, tip.h, tip.rgba) });
+          images.push({ name: 'brush_bitmap/' + file, data: !srcType || /^bitmap$/i.test(srcType)
+            ? encodeBitmap(b, tip) : png.encode(tip.w, tip.h, tip.rgba) });
         } else {
           warnings.push(name + '：MediBang 原笔刷缺少位图原档，只保留原类型和图像引用。');
         }
@@ -308,7 +359,7 @@
     return { bytes: bytes, count: idx, warnings: warnings, fileName: ((opts.name && sanitize(opts.name)) || 'MediBang笔刷') + '_云笔刷包.zip' };
   }
 
-  const api = { isIni, parseIni, writeIniPack, parseIniEntries, parseBsScript };
+  const api = { isIni, parseIni, writeIniPack, encodeBitmap, parseIniEntries, parseBsScript, unitText, exportWidth, exportSpacing };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { medibangIni: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

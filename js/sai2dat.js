@@ -11,8 +11,8 @@
  *       D float64 的 **原始位模式**，以无符号十进制写出（0 = 0.0）
  *   - 单独一行 `.` 是块分隔符；文件结尾常见多个 `.`（空块），必须原样保留才能字节级回环。
  *
- * 本模块只做「结构层」：解析、按类型取值、按类型写值、原样写回。
- * 字段语义（cursize 是 1/10px 还是百分比等）尚未原生标定，不在本模块里猜。
+ * 基础读写接口负责「结构层」：解析、按类型取值、按类型写值、原样写回。
+ * nativeFiles 仅用于实验导出，工具尺寸与绝对图案尺寸按 SAI2 Preview.2026.07.02b 标定。
  */
 (function (root) {
   'use strict';
@@ -259,7 +259,125 @@
 
   const KIND_LABEL = { tool: '工具', group: '工具组', set: '工具集状态', link: '工具别名' };
 
+  // [原生工具字段, 下限, 上限]。散布图案参数由工具和 INI 共用。
+  const scatterFields = {
+    ShapeSize:['scatsiz',1,5000], WxHJitter:['scatwhj',0,100], Density:['scatden',0,100],
+    AngleControl:['scatanc',0,2], Angle:['scatang',-180,180], AngleJitter:['scatanj',0,100],
+    Scaling:['scatscl',0,200], SizeJitter:['scatszj',0,100], Spacing:['scatspc',1,1000],
+    Scattering:['scatsct',0,1000], Count:['scatcnt',1,20], CountJitter:['scatcnj',0,100],
+    AllDirScattering:['scataldf',0,1], GaussianDistribution:['scatgauf',0,1],
+    AbsoluteSize:['scatabsf',0,1], IntegerPosition:['scatintf',0,1], HighQualitySampling:['scathqsf',0,1],
+    ColJitter:['scatcolj',0,100], HueJitter:['scathuej',0,100], SaturationJitter:['scatsatj',0,100],
+    BrightnessJitter:['scatbrij',0,100], ApplyToEachShape:['scataesf',0,1]
+  };
+
+  function scatterOverrides(text) {
+    const fields = new Map();
+    for (const block of parse(text).blocks) for (const e of block) {
+      if (!e.key) continue;
+      const valid = !fields.has(e.key) && e.type === 'I' && /^[+-]?\d+$/.test(e.value);
+      fields.set(e.key, valid ? Number(e.value) : NaN);
+    }
+    const ini = {}, attrs = {};
+    // 工具中的浓度和逐印章流量独立。后者只接管 Density。
+    const opacity = fields.get('curdens'), hardness = fields.get('scathard');
+    if (opacity >= 0 && opacity <= 100) ini.Opacity = opacity;
+    if (hardness >= 0 && hardness <= 100) ini.EdgeHardness = hardness;
+    for (const [key, attr] of [['minsize','minSizeRatio'],['mindens','minOpacityRatio']]) {
+      const value = fields.get(key);
+      if (value >= 0 && value <= 100) attrs[attr] = value / 100;
+    }
+    for (const [key, attr] of [['szprsf','pressureSize'],['dnprsf','pressureOpacity']]) {
+      const value = fields.get(key);
+      if (value === 0 || value === 1) attrs[attr] = value === 1;
+    }
+    // 次图案有独立的 _2、_3 字段，不能用主图案覆盖它。
+    if (!fields.has('scatpno') || fields.get('scatpno') === 0) {
+      for (const [name, [key, min, max]] of Object.entries(scatterFields)) {
+        const value = fields.get(key);
+        if (value >= min && value <= max) ini[name] = value;
+      }
+      const width = fields.get('scatwth');
+      if (width >= -99 && width <= 99) ini.WxHRatio = width < 0 ? '100:' + (100 + width) : (100 - width) + ':100';
+    }
+    return {ini, attrs};
+  }
+
+  function nativeFiles(profile, brushes, files) {
+    const util = isNode() ? require('./util.js') : root.BC.util;
+    if (!brushes.length) throw new Error('没有可写出的 SAI2 原生工具');
+    if (profile.maxTool + brushes.length > 2147483647) throw new Error('SAI2 工具编号不足');
+    const dir = '新增文件/settings/custool/nrm/';
+    const out = [];
+    const put = (rel, text) => out.push({ rel, data: util.utf8Encode(text) });
+    const group = ['vsbpos=I:0', 'name=U:' + profile.label, 'vkc=I:0',
+      'csrbid0=I:0', 'csrbid1=I:0', 'csrbid2=I:0', 'prvbid0=I:0', 'prvbid1=I:0', 'prvbid2=I:0', '.'];
+    const pct = (value, fallback) => Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value * 100))) : fallback;
+    const iniFiles = files.filter(f => f.rel.endsWith('.ini'));
+    brushes.forEach((b, i) => {
+      const id = profile.maxTool + i + 1;
+      const doc = parse(profile.template);
+      const size = Math.max(1, Math.min(50000, Math.round((b.sizePx || 40) * 10)));
+      // Native INIs may omit defaults or retain decimals. The scatter
+      // tool stores integers and must not inherit unrelated template values.
+      const signed = Math.round(Number.isFinite(b.angle) ? b.angle : 0) % 360;
+      const values = {
+        scatspc:Math.max(1, Math.min(1000, Math.round(Number.isFinite(b.spacingPct) ? b.spacingPct : 25))),
+        scatang:signed > 180 ? signed - 360 : signed < -180 ? signed + 360 : signed,
+        scatanc:b.dynamicsControlAngle === 6 || b.bruRotationMode === 1 ? 1 :
+          b.dynamicsControlAngle === 3 || b.dynamicsControlAngle === 4 ? 2 : 0,
+        name:b.sai2ShapeName, vkc:0, addt:'', fomgid:0, fomcat:4, fomnam:b.sai2ShapeName,
+        // 原生 UI 实测 cursize=500 显示 50.0px，scatsiz=500 则是 500px。
+        cursize:size, scatsiz:Math.max(1, Math.round(size / 10)), scatabsf:0,
+        // 素材 INI 可以省略默认值。不要带入模板笔的散布、抖动、缩放和颜色变化。
+        scatscl:100, scatszj:0, scatanj:0, scatsct:0, scatcnt:1, scatcnj:0, scataldf:0,
+        scatgauf:0, scatintf:0, scathqsf:0, scatcolj:0, scathuej:0, scatsatj:0, scatbrij:0, scataesf:0,
+        scatwth:0, scatwhj:0, curszscl:1, scatszscl:1, curdens:pct(b.opacity,100),
+        minsize:pct(b.minSizeRatio,0), mindens:pct(b.minOpacityRatio,0),
+        szprsf:b.pressureSize ? 1 : 0, dnprsf:b.pressureOpacity ? 1 : 0, szsens:100, dnsens:100,
+        scathard:pct(b.hardness,100), scatden:pct(b.flowPct,100), scatpno:0,
+        texgid:0, texcat:b.sai2TextureName ? 2 : 0, texnam:b.sai2TextureName,
+        texval:pct(b.textureDepth,100), texinvf:b.textureInverted ? 1 : 0,
+        texscl:Math.max(1, Math.min(1000, Math.round((b.textureScale || 1) * 100)))
+      };
+      for (const line of util.utf8Decode(iniFiles[i].data).split(/\r?\n/)) {
+        // 正值缩短宽度，负值缩短高度。以本次实际输出的 INI 为准，保留宽形素材。
+        const ratio = /^WxHRatio\s*=\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$/.exec(line);
+        if (ratio) {
+          const w = Number(ratio[1]), h = Number(ratio[2]);
+          if (w > 0 && h > 0) values.scatwth = Math.sign(h - w) * Math.min(99, Math.round(100 * Math.abs(h - w) / Math.max(w, h)));
+        }
+        const match = /^(\w+)\s*=\s*([+-]?\d+(?:\.\d+)?)\s*$/.exec(line);
+        if (match && Object.prototype.hasOwnProperty.call(scatterFields, match[1])) {
+          const [key, min, max] = scatterFields[match[1]], value = Number(match[2]);
+          if (value >= min && value <= max) values[key] = Math.round(value);
+        }
+      }
+      for (const [key, value] of Object.entries(values)) {
+        if (typeof value === 'string' && /[\r\n\0]/.test(value)) throw new Error('SAI2 工具名称含有非法字符');
+        if (!set(doc, key, value) && ['name','fomcat','fomnam','cursize','curdens','texcat','texnam','szprsf','dnprsf'].includes(key))
+          throw new Error('SAI2 散布模板缺少必要字段 ' + key);
+      }
+      put(dir + id + '.saitdat', stringify(doc));
+      group.push(i + '=' + id);
+    });
+    put(dir + '_' + profile.groupId + '.saitgrp', group.concat('.', '--EOF--', '').join('\n'));
+    put('登记新组/_0.saitset', profile.updated);
+    put('原索引备份/_0.saitset', profile.original);
+    put('导入说明.txt', [
+      'SAI2 原生散布工具实验包 · ' + profile.label + ' · ' + brushes.length + ' 支',
+      '仅适用于本次选择的 settings。请先完全退出 SAI2，备份整个 settings，在副本上测试。',
+      '1. 对比原索引备份和当前 settings/custool/nrm/_0.saitset。若不同或导出后改过设置，请重新生成。',
+      '2. 合并“新增文件”中的 settings 到测试副本。遇到同名文件不要覆盖，请重新生成。',
+      '3. 最后用“登记新组”中的 _0.saitset 替换副本的 settings/custool/nrm/_0.saitset。',
+      '4. 启动 SAI2 检查新标签页、笔尖和纹理。已在 Preview.2026.07.02b 复测基础尺寸、纵横比、流量与浓度。数位笔压感曲线待验证，未映射项沿用模板。',
+      '如未显示或笔迹异常，请退出并还原完整备份。多个独立导出的包不能直接叠加。'
+    ].join('\r\n'));
+    return out;
+  }
+
   const api = {
+    nativeFiles, scatterOverrides,
     parse: parse,
     stringify: stringify,
     get: get,

@@ -188,10 +188,25 @@
     return snap;
   }
 
-  function parseBrushIni(bytes, fileName) {
+  function parseBrushIni(bytes, fileName, active) {
     const text = decodeText(bytes);
     const p = parseIniParams(text);
     const iniText = parseIniRawText(text);
+    // 用生效工具重建读取快照，防止下次导出又写回旧素材参数。
+    if (active) for (const [key, value] of Object.entries(active.ini)) {
+      if (key === 'WxHRatio' && typeof p[key] === 'string') {
+        const [w, h] = p[key].split(':').map(Number);
+        const [a, b] = value.split(':').map(Number);
+        if (w > 0 && h > 0 && w * b === h * a) continue;
+      }
+      if (typeof p[key] === 'number' && Math.round(p[key]) === value) {
+        // 原生工具按整数显示。同档位的小数原文可继续用于素材包。
+        p[key] = value;
+        continue;
+      }
+      p[key] = value;
+      iniText[key] = String(value);
+    }
     const density = p.Opacity === undefined ? (p.Density === undefined ? 100 : p.Density) : p.Opacity;
     /* Density 只按它自己取 flow；没有 Density 时不再把 Opacity 复制成流量
        （官方 [Parameters] 里没有 Density/Opacity，二者都是本项目内部约定） */
@@ -329,7 +344,7 @@
       const brush = {
         name: r.name || ('SAI2 ' + idx),
         tip: null,
-        sizePx: Math.round(size),
+        sizePx: size,
         spacingPct: 10,
         opacity: isFinite(depth) ? Math.max(0, Math.min(1, depth / 100)) : 1,
         flowPct: bfval,
@@ -366,11 +381,39 @@
     return { brushes: brushes, warnings: brushes.length ? [] : ['toolnrm 里没有读到笔刷条目'] };
   }
 
+  // In native scatter packages cursize is the active diameter in tenths
+  // of a pixel. ShapeSize is a separate integer pattern dimension.
+  function nativeScatterTools(entries, key) {
+    const tools = new Map();
+    for (const entry of entries) {
+      const match = /^((?:.*\/)?settings\/)custool\/nrm\/\d+\.saitdat$/.exec(key(entry.name));
+      if (!match || entry.dir || entry.size > 1024 * 1024) continue;
+      let text;
+      try { text = decodeText(entry.data()).replace(/\r\n/g, '\n'); } catch (_) { continue; }
+      if (!/^tidstr=S:scatter$/m.test(text) || !/^fomcat=I:4$/m.test(text) ||
+          !/\n--EOF--\s*$/.test(text) || (text.match(/^--EOF--$/gm) || []).length !== 1 ||
+          (text.match(/^tidstr=/gm) || []).length !== 1 || (text.match(/^fomcat=/gm) || []).length !== 1 ||
+          (text.match(/^cursize=/gm) || []).length !== 1 ||
+          (text.match(/^fomnam=/gm) || []).length !== 1) continue;
+      const shape = /^fomnam=U:([^\\/\r\n]+)$/m.exec(text);
+      if (!shape) continue;
+      const id = match[1] + 'scatter/' + key(shape[1]);
+      const size = /^cursize=I:(\d+)$/m.exec(text);
+      const units = size && Number(size[1]);
+      // Several tools can share a mask. Never guess which slider is active.
+      const dat = isNode ? require('./sai2dat.js') : root.BC.sai2dat;
+      tools.set(id, !tools.has(id) && units >= 1 && units <= 50000
+        ? {sizePx:units / 10, ...dat.scatterOverrides(text)} : null);
+    }
+    return tools;
+  }
+
   function parsePack(bytes, fileName) {
     const entries = zip.read(bytes), files = new Map(), confs = [], brushes = [], warnings = [];
     const consumedShapes = new Set(), consumedTextures = new Set(), consumedIni = new Set();
     const key = name => String(name).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
     const folder = name => key(name).replace(/[^/]+$/, '');
+    const toolsByShape = nativeScatterTools(entries, key);
     const stem = name => key(name).replace(/^.*\//, '').replace(/\.(bmp|png|ini)$/i, '');
     for (const entry of entries) {
       if (entry.dir) continue;
@@ -446,7 +489,10 @@
         brush.textureInverted = Number(record.texinvf) === 1;
       }
     }
-    function finish(brush, imageEntry, iniEntry, meta, prefix, preferIni) {
+    function finish(imageEntry, iniEntry, meta, prefix, preferIni) {
+      const active = iniEntry && imageEntry && (!meta || preferIni)
+        ? toolsByShape.get(key(imageEntry.name).replace(/\.(bmp|png)$/, '')) : null;
+      const brush = iniEntry ? parseBrushIni(iniEntry.data(),iniEntry.name,active).brushes[0] : Object.assign({},meta);
       if (meta) {
         const record = meta._sai2tool;
         const fields = {name:['name'],sizePx:['brsize','brsizesc'],opacity:['depth'],minSizeRatio:['szmin'],minOpacityRatio:['dpmin'],
@@ -477,8 +523,20 @@
         /* 工具记录的回声基线跟着 meta 一起接管：写侧只有看到「解析时的快照」才知道
            哪些 toolnrm 键是源里原样、哪些是本工具改过的。 */
         brush._sai2ToolText = meta._sai2ToolText;
-        brush._sai2ToolAttrs = meta._sai2ToolAttrs;
+        // A fractional tool diameter and its integer ShapeSize agree. Use
+        // the visible INI value as the edit baseline so a second export does
+        // not silently replace the untouched fractional tool record.
+        brush._sai2ToolAttrs = iniOwns('sizePx') && Math.round(meta.sizePx) === brush.sizePx
+          ? {...meta._sai2ToolAttrs, sizePx:brush.sizePx} : meta._sai2ToolAttrs;
         attachTexture(brush, record, prefix);
+      }
+      if (active) {
+        Object.assign(brush, active.attrs, {sizePx:active.sizePx});
+        brush._sai2SourceAttrs.sizePx = active.sizePx;
+        // Preserve finer compatibility precision only when it agrees
+        // with the native tool's tenth-pixel position.
+        if (meta && Math.round(meta.sizePx * 10) === Math.round(active.sizePx * 10))
+          brush._sai2ToolAttrs = {...meta._sai2ToolAttrs, sizePx:active.sizePx};
       }
       brush._sai2SourceSize = brush.sizePx;
       brush._sai2SourceOpacity = brush.opacity;
@@ -514,15 +572,14 @@
         const imageEntry = resolveImage(ref || fallback, prefix, 'shape', !ref);
         const iniEntry = imageEntry && files.get(key(imageEntry.name).replace(/\.(bmp|png)$/i,'.ini'));
         const validIni = iniEntry && isBrushIni(iniEntry.data()) ? iniEntry : null;
-        const brush = validIni ? parseBrushIni(validIni.data(),validIni.name).brushes[0] : Object.assign({},meta);
-        finish(brush,imageEntry,validIni,meta,prefix,preferIni);
+        finish(imageEntry,validIni,meta,prefix,preferIni);
       }
     }
     for (const entry of entries) {
       if (entry.dir || consumedIni.has(key(entry.name)) || !/\.ini$/i.test(entry.name) || !isBrushIni(entry.data())) continue;
       const path = key(entry.name).replace(/\.ini$/i,'');
       const imageEntry = files.get(path+'.bmp') || files.get(path+'.png');
-      finish(parseBrushIni(entry.data(),entry.name).brushes[0],imageEntry,entry,null,folder(entry.name));
+      finish(imageEntry,entry,null,folder(entry.name));
     }
     for (const conf of confs) {
       for (const line of decodeText(conf.entry.data()).split(/\r?\n/)) {

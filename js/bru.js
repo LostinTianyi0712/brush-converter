@@ -223,7 +223,7 @@
     const sizeInfluence = influenceVal(b.bruPressureSizeInfluence);
     const flowInfluence = influenceVal(b.bruPressureFlowInfluence);
     const smallFlow = Number.isFinite(b.bruSmallFlow) ? Math.max(0, Math.min(1, b.bruSmallFlow)) : flow * minFlow;
-    parts.push(u8arr(fF32(26, smallFlow)));                     // SMALLBRUSHFLOW
+    if (!absent.has(26) || Number.isFinite(b.bruSmallFlow)) parts.push(u8arr(fF32(26, smallFlow))); // SMALLBRUSHFLOW
     if (!b.noShape) {
       if (!absent.has(32) && (!omitted.has(32) || b.bruShapeInverted)) parts.push(u8arr(fVarint(32, b.bruShapeInverted ? 1 : 0)));
       if (!b.bruBuiltinTipRef || b._bruF31Field) parts.push(u8arr(fVarint(31, 1))); // USESHAPE

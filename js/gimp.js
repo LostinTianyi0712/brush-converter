@@ -245,15 +245,148 @@
 
   function writeGbr(brush) { return buildGbr(brush); }
 
-  function padGray(t, nw, nh, bpp) {
-    const k = bpp || 1;
-    if (t.w === nw && t.h === nh) return t.data;
-    const out = new Uint8Array(nw * nh * k);
-    const left = Math.floor((nw - t.w) / 2), top = Math.floor((nh - t.h) / 2);
-    for (let y = 0; y < t.h; y++) {
-      out.set(t.data.subarray(y * t.w * k, (y + 1) * t.w * k), ((top + y) * nw + left) * k);
+  // A pipe's name is a single line, a GBR name is a C string. The GTP
+  // reference must use that embedded name, not the sanitized disk name.
+  // Only use an unambiguous pair within one directory (or one ZIP layer).
+  function pairTools(items, bind) {
+    const groups = new Map();
+    for (const item of items) {
+      const path = String(item.name || '').replace(/\\/g, '/').toLowerCase();
+      if (!/\.(gbr|gih|gtp)$/.test(path)) continue;
+      const stem = path.slice(0, -4);
+      if (!groups.has(stem)) groups.set(stem, {tips:[], tools:[]});
+      groups.get(stem)[path.endsWith('.gtp') ? 'tools' : 'tips'].push(item);
     }
-    return out;
+    for (const {tips, tools} of groups.values()) {
+      if (tips.length === 1 && tools.length === 1) bind(tips[0], tools[0]);
+    }
+  }
+
+  // Read a bounded subset of GimpConfig. Never evaluate an expression, follow
+  // a path, or let a nested property shadow one on the paint tool.
+  function readToolPreset(bytes, name) {
+    if (!bytes || !bytes.length || bytes.length > 65536) return null;
+    const text = util.utf8Decode(bytes);
+    const token = /\s+|#[^\r\n]*|[()]|"(?:[^"\\]|\\.)*"|[^\s()#"]+/gy;
+    const stack = [[]];
+    let offset = 0;
+    while (offset < text.length) {
+      const hit = token.exec(text);
+      if (!hit) return null;
+      offset = token.lastIndex;
+      const value = hit[0], row = stack[stack.length-1];
+      if (/^[\s#]/.test(value)) continue;
+      if (value === '(') {
+        if (stack.length > 12) return null;
+        const child = [];
+        row.push(child);
+        stack.push(child);
+      } else if (value === ')') {
+        if (stack.length < 2 || !row.length) return null;
+        stack.pop();
+      } else row.push(value);
+    }
+    if (stack.length !== 1) return null;
+    function props(rows) {
+      const map = new Map();
+      for (const row of rows) {
+        if (!Array.isArray(row) || typeof row[0] !== 'string' || map.has(row[0])) return new Map();
+        map.set(row[0], row.slice(1));
+      }
+      return map;
+    }
+    function scalar(map, key) {
+      const args = map.get(key);
+      return args && args.length === 1 && typeof args[0] === 'string' ? args[0] : null;
+    }
+    const root = props(stack[0]), tool = root.get('tool-options');
+    if (!tool || scalar(root,'use-brush') !== 'yes') return null;
+    const airbrush = tool[0] === '"GimpAirbrushOptions"';
+    if (!airbrush && tool[0] !== '"GimpPaintOptions"') return null;
+    const opt = props(tool.slice(1));
+    const toolId = airbrush ? '"gimp-airbrush-tool"' : '"gimp-paintbrush-tool"';
+    if (scalar(opt,'tool') !== toolId || scalar(opt,'brush') !== JSON.stringify(name)) return null;
+    const values = {};
+    function set(key, dest, low, high, scale) {
+      if (!opt.has(key)) return true;
+      const raw = scalar(opt,key), n = Number(raw);
+      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw) || !(n >= low && n <= high)) return false;
+      values[dest] = n * scale;
+      return true;
+    }
+    if (airbrush && !set('flow','flowPct',0,100,0.01)) return null;
+    if (scalar(root,'use-opacity-paint-mode') === 'yes' && !set('opacity','opacity',0,1,1)) return null;
+    if (scalar(opt,'brush-link-size') === 'no' && !set('brush-size','sizePx',1,MAX_DIM,1)) return null;
+    if (scalar(opt,'brush-link-spacing') === 'no' && !set('brush-spacing','spacingPct',0.01,50,100)) return null;
+    if (scalar(opt,'brush-link-angle') === 'no' && !set('brush-angle','angle',-180,180,1)) return null;
+    if (scalar(opt,'brush-link-aspect-ratio') === 'no' && opt.has('brush-aspect-ratio')) {
+      // A negative aspect compresses X. IR roundness only compresses Y.
+      if (!set('brush-aspect-ratio','roundness',0,20,5)) return null;
+      values.roundness = 100 - values.roundness;
+    }
+    if (scalar(opt,'use-jitter') === 'yes' && opt.has('jitter-amount')) {
+      if (!set('jitter-amount','scatterPct',0,50,100)) return null;
+      values.scatterOn = values.scatterPct > 0;
+    }
+    return Object.keys(values).length ? values : null;
+  }
+
+  function applyToolPreset(result, bytes) {
+    if (!bytes) return result;
+    const values = readToolPreset(bytes, result.pipeName || result.brushes[0].name);
+    if (!values) result.warnings.push('GIMP 工具预设与笔尖不匹配、无支持的画笔参数或内容无效，已保留笔尖本身的参数。');
+    else for (const brush of result.brushes) {
+      Object.assign(brush, values);
+      brush._gimpTool = bytes;
+      brush._rawBrushState = util.brushFingerprint(brush);
+    }
+    return result;
+  }
+
+  function resourceName(value, pipe) {
+    const name = String(value || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim() || 'brush';
+    return pipe ? name : util.cutUtf16(name, 120);
+  }
+
+  // GIMP 2.10 and 3.0: GimpContext.opacity is a fraction, whereas
+  // GimpPaintOptions.brush-spacing is in diameters (0.01..50).
+  // gimp_airbrush_motion passes flow / 100 to _gimp_paintbrush_motion.
+  // With motion-only and zero rate, holding the pen still adds no timed dabs.
+  function writeToolPreset(name, brush) {
+    const side = Math.max(brush.tip.w, brush.tip.h);
+    const diameter = Number.isFinite(brush.sizePx) && brush.sizePx > 0 ? brush.sizePx : side;
+    const size = Math.max(1, Math.min(MAX_DIM, diameter));
+    const spacing = Number.isFinite(brush.spacingPct) ? brush.spacingPct : 10;
+    const step = Math.max(0.01, Math.min(50, spacing / 100));
+    const opacity = Number.isFinite(brush.opacity) ? Math.max(0, Math.min(1, brush.opacity)) : 1;
+    // GIMP's raster transform compresses Y by 1 - aspect / 20.
+    // PaintOptions converts degrees to negative turns, then the matrix
+    // rotates by -2*pi*turns, matching bakeTipTransform's direction.
+    const angle = Number.isFinite(brush.angle) ? brush.angle % 360 : 0;
+    const degrees = angle > 180 ? angle - 360 : angle < -180 ? angle + 360 : angle;
+    const round = Number.isFinite(brush.roundness) ? Math.max(5, Math.min(100, brush.roundness)) : 100;
+    const jitter = brush.scatterOn && Number.isFinite(brush.scatterPct)
+      ? Math.max(0, Math.min(50, brush.scatterPct / 100)) : 0;
+    const airbrush = Number.isFinite(brush.flowPct);
+    const tool = airbrush ? 'airbrush' : 'paintbrush';
+    const quote = JSON.stringify(name);
+    const decimal = n => String(Number(n.toFixed(10)));
+    return util.utf8Encode([
+      '# GIMP tool preset file', '', '(icon-name "gimp-tool-' + tool + '")',
+      '(name ' + quote + ')', airbrush ? '(tool-options "GimpAirbrushOptions"' : '(tool-options "GimpPaintOptions"',
+      '    (tool "gimp-' + tool + '-tool")', '    (brush ' + quote + ')',
+      ...(airbrush ? ['    (motion-only yes)', '    (rate 0)',
+        '    (flow ' + decimal(Math.max(0, Math.min(1, brush.flowPct)) * 100) + ')'] : []),
+      '    (opacity ' + decimal(opacity) + ')',
+      '    (brush-link-size no)', '    (brush-link-spacing no)',
+      '    (brush-link-angle no)', '    (brush-link-aspect-ratio no)',
+      '    (brush-angle ' + decimal(degrees) + ')', '    (brush-aspect-ratio ' + decimal((100-round)/5) + ')',
+      '    (use-jitter ' + (jitter > 0 ? 'yes' : 'no') + ')', '    (jitter-amount ' + decimal(jitter) + ')',
+      '    (brush-size ' + decimal(size) + ')', '    (brush-spacing ' + decimal(step) + '))',
+      '(use-fg-bg no)', '(use-opacity-paint-mode yes)', '(use-brush yes)',
+      '(use-dynamics no)', '(use-gradient no)', '(use-pattern no)',
+      '(use-palette no)', '(use-font no)', '', '# end of GIMP tool preset file', ''
+    ].join('\n'));
   }
 
   function buildGbrGray(name, w, h, spacing, gray) {
@@ -349,20 +482,17 @@
     const parts = [line1, LF, line2, LF];
     for (let i = 0; i < n; i++) {
       const t = px[i];
-      let data;
-      if (bpp === 4) {
-        data = padGray(t, w, h, 4);
-      } else {
-        data = t.bpp === 4 ? (function () {                                /* 彩色 cell 降成 alpha 蒙版 */
-          const g0b = new Uint8Array(t.w * t.h);
-          for (let k = 0; k < t.w * t.h; k++) g0b[k] = t.data[k * 4 + 3];
-          return padGray({ w: t.w, h: t.h, data: g0b }, w, h, 1);
-        })() : padGray(t, w, h, 1);
+      // The pipe's declared grid is independent of each embedded GBR.
+      // Padding changes the nominal diameter and therefore the stamp spacing.
+      let data = t.data;
+      if (bpp === 1 && t.bpp === 4) {
+        data = new Uint8Array(t.w * t.h);
+        for (let k = 0; k < data.length; k++) data[k] = t.data[k * 4 + 3];
       }
       const cellSpacing = Math.max(1, Math.min(1000, Math.round(brushes[i].spacingPct === undefined ? 10 : brushes[i].spacingPct)));
       const cellName = (brushes[i]._cellName !== undefined && brushes[i]._nameAuto !== undefined &&
         brushes[i].name === brushes[i]._nameAuto) ? brushes[i]._cellName : brushes[i].name;
-      parts.push(buildGbrPixels(cellName, w, h, cellSpacing, bpp, data, cellVersion));
+      parts.push(buildGbrPixels(cellName, t.w, t.h, cellSpacing, bpp, data, cellVersion));
     }
     return util.concat(parts);
   }
@@ -413,7 +543,7 @@
     return cells;
   }
 
-  const api = { isGbr, parseGbr, parseGih, writeGbr, writeGih, patchGihSpacing, scatterCells };
+  const api = { isGbr, parseGbr, parseGih, writeGbr, writeGih, patchGihSpacing, scatterCells, resourceName, writeToolPreset, pairTools, applyToolPreset };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { gimp: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

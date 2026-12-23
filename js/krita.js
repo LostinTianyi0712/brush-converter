@@ -405,6 +405,19 @@
     return decodeXmlEntities(name.trim()).replace(/\\/g, '/');
   }
 
+  // 散装导入沿用 KPP 读端的主笔、副笔和纹理引用规则。
+  function looseReferences(bytes) {
+    const params = collectParams(png.readTextChunks(bytes).preset || '');
+    const tips = [tipReference(params, ''), tipReference(params, MASK_PREFIX)].filter(Boolean);
+    if (!tips.length) {
+      const legacy = params.requiredBrushFilesList || params.requiredBrushFiles;
+      if (legacy) tips.push(...legacy.text.split(/[,;]/).map(name => name.trim()).filter(Boolean));
+    }
+    const enabled = /^(true|1)$/i.test(params['Texture/Pattern/Enabled']?.text || '');
+    const pattern = enabled && decodeXmlEntities(params['Texture/Pattern/PatternFileName']?.text || '');
+    return { tips, pattern };
+  }
+
   // Index brush resources separately: patterns/ and previews can have the
   // same basename. An ambiguous basename must not pick the first ZIP entry.
   function brushResourcePool() {
@@ -534,7 +547,10 @@
       spacingPct = spacingHit && isFinite(spacingHit.value) ? spacingHit.value : 25;
       if (spacingPct > 0 && spacingPct <= 1.5) spacingPct = spacingPct * 100;
     }
-    spacingPct = clamp(spacingPct, 1, 1000);
+    // Only the Brush attribute can establish an explicit zero. An unchecked
+    // PressureSpacing or a malformed value such as "0junk" is not a step.
+    if (zeroSpacingAttr(bd?.spacing)) spacingPct = 0;
+    else spacingPct = spacingPct > 0 ? Math.min(spacingPct, 1000) : 1;
 
     const opacityHit = pick(params, [/^OpacityValue$/i]) || pick(params, [/^opacity$/i]);
     let opacity = opacityHit && isFinite(opacityHit.value) ? opacityHit.value : 1;
@@ -554,9 +570,16 @@
       angle = v;
     }
     if (!isFinite(roundnessPct)) {
-      const ratioHit = pick(params, [/ratio/i, /roundness/i]);
+      // A substring search for "ratio" also matches SaturationValue,
+      // sensor metadata and the masking brush's independent RatioValue.
+      const ratioHit = pick(params, [/^ratio$/i, /^roundness(?:Value)?$/i]);
       let r = ratioHit && isFinite(ratioHit.value) ? ratioHit.value : 1;
       if (r > 1.5) r = r / 100;
+      if (paintop?.[1] === 'paintbrush' && /^(png_brush|gbr_brush)$/.test(bd?.brushType) &&
+          /^(true|1)$/i.test(params.PressureRatio?.text) && params.RatioValue?.text) {
+        const strength = Number(params.RatioValue.text);
+        if (Number.isFinite(strength)) r = strength;
+      }
       roundnessPct = clamp(r, 0.05, 1) * 100;
     }
     // 原生 auto_brush 可低至 1%。把 2% 读成 5% 会使后续显式改成 5% 被误判成未编辑。
@@ -570,17 +593,22 @@
         params[sensor] && /pressure/i.test(params[sensor].raw));
     }
     const sizeChecked = pressureEnabled('PressureSize','SizeUseCurve','SizeSensor');
-    const pixelSize = paintop && paintop[1] === 'paintbrush' ? pixelSensorInfo(params, 'Size', sizeChecked) : null;
+    const isPixel = paintop && paintop[1] === 'paintbrush';
+    // Color Smudge uses the same Size option as Pixel. Old exports with
+    // only a scalar lack the sensor data needed to distinguish the schema.
+    const smudgeSize = paintop && paintop[1] === 'colorsmudge' &&
+      params.SizeSensor && /<params\b/.test(params.SizeSensor.raw) && params.SizeUseCurve;
+    const pixelSize = isPixel || smudgeSize ? pixelSensorInfo(params, 'Size', sizeChecked) : null;
     const sizeDyn = pixelSize ? pixelSize.active : sizeChecked;
     // A legacy flag alone can be all that is left in an older export.
     // Modern presets default to enabled even with PressureOpacity=false.
     const legacyOff = params.PressureOpacity && /^(false|0)$/i.test(params.PressureOpacity.text) &&
       !params.OpacityUseCurve && !params.OpacitySensor && !params.OpacityUseSameCurve &&
       !params.OpacitycommonCurve && !params.CustomOpacity && !params.CurveOpacity && !params.OpacitycurveMode;
-    const pixelOpacity = pixelSize ? pixelSensorInfo(params, 'Opacity', !legacyOff) : null;
+    const pixelOpacity = isPixel ? pixelSensorInfo(params, 'Opacity', !legacyOff) : null;
     // Older generated presets may carry only the static FlowValue. Do not
     // invent a pressure curve without evidence of the dynamic setting.
-    const pixelFlow = pixelSize && (params.FlowSensor || params.FlowUseCurve || params.FlowcommonCurve || params.CustomFlow)
+    const pixelFlow = isPixel && (params.FlowSensor || params.FlowUseCurve || params.FlowcommonCurve || params.CustomFlow)
       ? pixelSensorInfo(params, 'Flow', true) : null;
     const opDyn = pixelOpacity ? pixelOpacity.active : pressureEnabled('PressureOpacity','OpacityUseCurve','OpacitySensor');
     const sizeValHit = params.SizeValue;
@@ -910,6 +938,8 @@
            源文件常常没有这两个 param；凭空补一条会让「源有/写有」清单失真。 */
         _rawParsedFlags: {
           nativeAutoTip: isAutoBrush,
+          // 强制重建只信任解析时的原档，避免保留后来注入的 XML。
+          nativeAutoXml: isAutoBrush ? rawXml : undefined,
           pixelAirbrushTiming,
           pixelPaintingMode: paintop?.[1] === 'paintbrush' &&
             /^[12]$/.test(params.PaintOpAction?.text || '') &&
@@ -1049,7 +1079,35 @@
   }
 
   function esc(s) { return String(s == null ? '' : s).replace(/[<>&"]/g, ' ').slice(0, 80); }
-  function num(v, d) { return (isFinite(v) ? v : d).toFixed(3); }
+  // Keep the existing fixed-width spelling whenever it is lossless.
+  function fixedNum(value, digits) {
+    const n = Number(value);
+    const short = n.toFixed(digits);
+    return Number(short) === n ? short : String(n);
+  }
+
+  function zeroSpacingAttr(text) {
+    return typeof text === 'string' && /^[+-]?(?:0+(?:\.0*)?|\.0+)(?:[eE][+-]?\d+)?$/.test(text.trim());
+  }
+
+  function keepZeroSpacing(brush) {
+    if (brush.spacingPct !== 0) return false;
+    if (brush._rawKritaGeometry?.spacingPct !== 0 || !brush._rawXml) return false;
+    const def = parseBrushDefinition(paramOf(brush._rawXml, 'brush_definition'));
+    return zeroSpacingAttr(def?.spacing);
+  }
+
+  // Krita 5.3.4.1 loads both zero and 0.001 as 0.02. Preserve the file
+  // value, while retaining the old per-tip defaults for unmarked zero.
+  function presetSpacing(brush, fallback) {
+    if (keepZeroSpacing(brush)) return '0.0000';
+    const pct = brush.spacingPct === undefined ? 10 : brush.spacingPct;
+    const step = pct > 0 ? Math.max(Number.MIN_VALUE, Math.min(5, pct / 100)) : fallback;
+    const short = step.toFixed(4);
+    return Number(short) === step ? short : fixedNum(step, 8);
+  }
+
+  function num(v, d) { return fixedNum(isFinite(v) ? v : d, 3); }
 
   /* ---------------- 原生 XML 保真写回 ----------------
      背景（第out轮审计）：`.kpp` 有两个写端——
@@ -1065,18 +1123,17 @@
     if (!isFinite(cur) || !isFinite(want)) return false;
     return Math.abs(cur - want) <= Math.abs(want) * 1e-6 + 1e-6;
   }
-  function trimNum(v) { return String(Number(Number(v).toFixed(6))); }
   function patchAttrNum(tagHtml, attr, want) {
     if (!isFinite(want)) return tagHtml;
     if (attr === 'spacing' || attr === 'ratio' || attr === 'hfade' || attr === 'vfade' || attr === 'diameter') {
       const old = spacingAttr(tagHtml, attr);
-      if (!old || !/^[0-9.eE+-]+$/.test(old) || nearNum(Number(old), want)) return tagHtml;
-      return spacingAttr(tagHtml, attr, trimNum(want));
+      if (!old || !/^[0-9.eE+-]+$/.test(old) || Number(old) === want) return tagHtml;
+      return spacingAttr(tagHtml, attr, String(want));
     }
     const re = new RegExp('(\\b' + attr + '=")([0-9.eE+-]+)(")');
     return tagHtml.replace(re, function (m, a, n, c) {
-      if (nearNum(Number(n), want)) return m;
-      return a + trimNum(want) + c;
+      if (Number(n) === want) return m;
+      return a + String(want) + c;
     });
   }
   function paramOf(xml, name) {
@@ -1097,7 +1154,7 @@
       const cur = Number(paramText(p));
       if (nearNum(cur, want)) return xml;
     }
-    return setParam(xml, name, Number(want).toFixed(digits === undefined ? 3 : digits));
+    return setParam(xml, name, fixedNum(want, digits === undefined ? 3 : digits));
   }
   function setParamBool(xml, name, want) {
     const p = paramOf(xml, name);
@@ -1112,7 +1169,7 @@
     if (!isFinite(want)) return xml;
     if (paramOf(xml, name)) return setParamNum(xml, name, want, digits);
     if (nearNum(want, dflt)) return xml;
-    return setParam(xml, name, Number(want).toFixed(digits === undefined ? 3 : digits));
+    return setParam(xml, name, fixedNum(want, digits === undefined ? 3 : digits));
   }
   function upsertBool(xml, name, want, dflt, wasWant) {
     if (paramOf(xml, name)) return setParamBool(xml, name, want);
@@ -1345,7 +1402,7 @@
   function scatterRowsFor(brush, axes, cdata, pressureOff) {
     const on = !!brush.scatterOn;
     return [
-      ['ScatterValue', 'string', cdata(on ? Math.max(0, Math.min(10, (brush.scatterPct || 0) / 100)).toFixed(3) : '0')],
+      ['ScatterValue', 'string', cdata(on ? fixedNum(Math.max(0, Math.min(10, (brush.scatterPct || 0) / 100)), 3) : '0')],
       ['PressureScatter', 'string', cdata(on ? 'true' : 'false')],
       ...Object.entries(rebuiltScatterCurves(brush, pressureOff)).map(([key, value]) => [key, 'string', cdata(value)]),
       ['Scattering/AxisX', 'string', cdata(axes.x ? 'true' : 'false')],
@@ -1368,12 +1425,14 @@
     }
     const defParam = paramOf(xml, 'brush_definition');
     if (defParam) {
-      const defBody = paramText(defParam);
+      // Read the nested Brush element before stripping any markup.
+      const defBody = defParam.replace(/&lt;/g, '<').replace(/&quot;/g, '"');
       const geometry = brush._rawKritaGeometry;
       function edited(key) {
         const value = brush[key];
         if (!Number.isFinite(value)) return false;
         if (!geometry || !Number.isFinite(geometry[key])) return true;
+        if (key === 'spacingPct') return value !== geometry[key];
         const delta = value - geometry[key];
         // The general exporter wraps angles beyond one turn. Equivalent
         // orientations must not turn that operation into a native XML edit.
@@ -1381,13 +1440,20 @@
       }
       const isResource = /\btype="(png_brush|gbr_brush)"/.test(defBody) && !/<MaskGenerator\b/.test(defBody);
       // 原生单笔编辑和资源包的全局间距选项均支持 1000%，不套用重建模板的 500% 上限。
-      const spacing = Math.max(0.001, Math.min(10, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
+      const spacing = keepZeroSpacing(brush) ? 0 : brush.spacingPct > 0
+        ? Math.max(Number.MIN_VALUE, Math.min(10, brush.spacingPct / 100)) : 0.001;
       function patchSpacing(tag) {
         if (!edited('spacingPct') || !/^<Brush\b/.test(tag)) return tag;
         const old = spacingAttr(tag, 'spacing');
         if (!old || !/^[0-9.eE+-]+$/.test(old)) return tag;
         // 单支修改同样属于手动间距；只改数值却保留自动间距，设置不会生效。
         return spacingAttr(patchAttrNum(tag, 'spacing', spacing), 'useAutoSpacing', '0');
+      }
+      if (isResource && brush.paintop === 'paintbrush' && edited('roundness')) {
+        // Keep a native sensor when editing its strength. A dormant
+        // sensor must not wake up when adding a constant ratio.
+        const active = /^(true|1)$/i.test(paramText(paramOf(xml, 'PressureRatio')));
+        xml = sampledRatio(xml, brush.roundness, active);
       }
       if (!isResource) {
         const pixel = brush._rawParsedFlags && brush._rawParsedFlags.pixelSize;
@@ -1400,6 +1466,13 @@
         let inner = defParam;
         inner = inner.replace(/<(?:Brush|MaskGenerator)\b[^>]*>/g, function (tag) {
           let t = tag;
+          if (opts?.rebuildMask && /^<MaskGenerator\b/.test(tag)) {
+            // 全局倍率由资源包写端统一应用，保留原始直径避免重复缩放。
+            const original = Number(spacingAttr(tag, 'diameter'));
+            const size = skipDiameter && original > 0 && Number.isFinite(original) ? original : diameter;
+            const mask = rebuiltMaskTag(brush, size, ratio, hardness);
+            return /\/\s*>$/.test(tag) ? mask : mask.replace('/>', '>');
+          }
           if (!skipDiameter && edited('sizePx') && (!pixel || pixel.sizePx !== brush.sizePx) && /<MaskGenerator\b/.test(t)) t = patchAttrNum(t, 'diameter', diameter);
           if (/<MaskGenerator\b/.test(t)) {
             if (brush.maskType && /^(circle|rect)$/.test(brush.maskType)) {
@@ -1506,7 +1579,7 @@
     }
     const name = esc(brush.name || 'brush');
     const diameter = Math.max(1, Math.min(4000, brush.sizePx || 40));
-    const spacing = Math.max(0.01, Math.min(5, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
+    const spacing = presetSpacing(brush, 0.01);
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
     const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 1 : brush.hardness));
     const angleRad = (isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180;
@@ -1520,7 +1593,7 @@
     const curve = '<![CDATA[<!DOCTYPE params> <params id="pressure"> <curve>0,0;1,1;</curve> </params> ]]>';
 
     const vfade = rebuiltMaskVFade(brush, hardness);
-    const brushDef = '<Brush spacing="' + num(spacing, 0.1) + '" autoSpacingCoeff="1" angle="' + angleRad.toFixed(6) +
+    const brushDef = '<Brush spacing="' + spacing + '" autoSpacingCoeff="1" angle="' + fixedNum(angleRad, 6) +
       '" BrushVersion="2" type="auto_brush" density="1" useAutoSpacing="0" randomness="0"> ' +
       '<MaskGenerator ratio="' + num(ratio, 1) + '" antialiasEdges="' + rebuiltMaskAntialiasEdges(brush) + '" spikes="' + rebuiltMaskSpikes(brush) + '" vfade="' + num(vfade, 1) +
       '" diameter="' + num(diameter, 40) + '"' + rebuiltMaskGeneratorAttrs(brush) + ' hfade="' + num(hardness, 1) + '" type="' + rebuiltMaskType(brush) + '"/> </Brush> ';
@@ -1694,7 +1767,7 @@
 
   // 重建像素笔刷：SizeValue=1 保持满压尺寸，下限由曲线表达一次，明确曲线优先。
   function rebuiltSizeStrength(brush, pressureSize, variant) {
-    if (safePaintop(brush.paintop) === 'paintbrush') return '1';
+    if (safePaintop(brush.paintop) === 'paintbrush' || brush._rawParsedFlags?.pixelSize) return '1';
     // Retain the existing output for other, uncalibrated paint engines.
     if (variant === 'gbr') return pressureSize ? '0.200' : '1';
     if (!pressureSize) return variant === 'kpp' ? '1' : '1.000';
@@ -1847,23 +1920,27 @@
   }
 
   /* Preset XML using a procedural circle/ellipse mask (no external resource). */
+  function rebuiltMaskTag(brush, diameter, ratio, hardness) {
+    const vfade = rebuiltMaskVFade(brush, hardness);
+    return '<MaskGenerator ratio="' + fixedNum(ratio, 3) + '" antialiasEdges="' + rebuiltMaskAntialiasEdges(brush) + '" spikes="' + rebuiltMaskSpikes(brush) + '" vfade="' + fixedNum(vfade, 3) +
+      '" diameter="' + fixedNum(diameter, 3) + '"' + rebuiltMaskGeneratorAttrs(brush) + ' hfade="' + fixedNum(hardness, 3) + '" type="' + rebuiltMaskType(brush) + '"/>';
+  }
+
   function circlePresetXml(brush, pressureOff) {
     const diameter = Math.max(1, Math.min(4000, brush.sizePx || 40));
-    const spacing = Math.max(0.01, Math.min(5, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
+    const spacing = presetSpacing(brush, 0.01);
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
     const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 1 : brush.hardness));
-    const angleRad = ((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180).toFixed(6);
+    const angleRad = fixedNum((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180, 6);
     let ratio = brush.roundness === undefined ? 1 : brush.roundness / 100;
     ratio = Math.max(0.05, Math.min(1, ratio));
     const pressureSize = !!brush.pressureSize;
     const pressureOpacity = !!brush.pressureOpacity;
     const cdata = function (s) { return '<![CDATA[' + s + ']]>'; };
     const curve = '<![CDATA[<!DOCTYPE params> <params id="pressure"> <curve>0,0;1,1;</curve> </params> ]]>';
-    const vfade = rebuiltMaskVFade(brush, hardness);
-    const brushDef = '<Brush spacing="' + spacing.toFixed(4) + '" autoSpacingCoeff="1" angle="' + angleRad +
+    const brushDef = '<Brush spacing="' + spacing + '" autoSpacingCoeff="1" angle="' + angleRad +
       '" BrushVersion="2" type="auto_brush" density="1" useAutoSpacing="0" randomness="0"> ' +
-      '<MaskGenerator ratio="' + ratio.toFixed(3) + '" antialiasEdges="' + rebuiltMaskAntialiasEdges(brush) + '" spikes="' + rebuiltMaskSpikes(brush) + '" vfade="' + vfade.toFixed(3) +
-      '" diameter="' + diameter.toFixed(3) + '"' + rebuiltMaskGeneratorAttrs(brush) + ' hfade="' + hardness.toFixed(3) + '" type="' + rebuiltMaskType(brush) + '"/> </Brush> ';
+      rebuiltMaskTag(brush, diameter, ratio, hardness) + ' </Brush> ';
     const compositeOp = brush.eraser ? 'erase' : 'normal';
     const params = [
       ['paintop', 'string', cdata(safePaintop(brush.paintop))],
@@ -1872,9 +1949,9 @@
       ['Texture/Pattern/Enabled', 'string', cdata('false')],
       ['CompositeOp', 'string', cdata(compositeOp)],
       ['EraserMode', 'string', cdata(brush.eraser ? 'true' : 'false')],
-      ['OpacityValue', 'string', cdata(opacity.toFixed(3))],
-      ['FlowValue', 'string', cdata(Math.max(0, Math.min(1, brush.flowPct === undefined ? 1 : brush.flowPct)).toFixed(3))],
-      ['ColorRateValue', 'string', cdata(colorRateForKritaWrite(brush).toFixed(3))],
+      ['OpacityValue', 'string', cdata(fixedNum(opacity, 3))],
+      ['FlowValue', 'string', cdata(fixedNum(Math.max(0, Math.min(1, brush.flowPct === undefined ? 1 : brush.flowPct)), 3))],
+      ['ColorRateValue', 'string', cdata(fixedNum(colorRateForKritaWrite(brush), 3))],
       ...scatterRowsFor(brush, scatterAxesFor(brush, brush._rawParsedFlags), cdata, pressureOff),
       ['Scatter/Count', 'string', cdata(String(Math.max(1, Math.min(16, Math.round(brush.scatterCount || 1)))))],
       ['PaintOpSettings/ignoreSpacing', 'string', cdata('false')],
@@ -1894,14 +1971,14 @@
 
   /* Preset XML for a bundle preset that references an image-brush resource. */
   function bundlePresetXml(brush, gbrName) {
-    const spacing = Math.max(0.005, Math.min(5, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
+    const spacing = presetSpacing(brush, 0.005);
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
-    const angleRad = ((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180).toFixed(6);
+    const angleRad = fixedNum((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180, 6);
     const pressureSize = !!brush.pressureSize;
     const pressureOpacity = !!brush.pressureOpacity;
     const cdata = function (s) { return '<![CDATA[' + s + ']]>'; };
     const curve = '<![CDATA[<!DOCTYPE params> <params id="pressure"> <curve>0,0;1,1;</curve> </params> ]]>';
-    const brushDef = '<Brush type="gbr_brush" BrushVersion="2" ColorAsMask="1" spacing="' + spacing.toFixed(4) +
+    const brushDef = '<Brush type="gbr_brush" BrushVersion="2" ColorAsMask="1" spacing="' + spacing +
       '" BrightnessAdjustment="0" AdjustmentMidPoint="127" useAutoSpacing="0" filename="' + xmlEsc(gbrName) +
       '" angle="' + angleRad + '" scale="1" brushApplication="0" ContrastAdjustment="0" autoSpacingCoeff="1"/>';
     const compositeOp = brush.eraser ? 'erase' : 'normal';
@@ -1911,8 +1988,8 @@
       ['Texture/Pattern/Enabled', 'string', cdata('false')],
       ['CompositeOp', 'string', cdata(compositeOp)],
       ['EraserMode', 'string', cdata(brush.eraser ? 'true' : 'false')],
-      ['OpacityValue', 'string', cdata(opacity.toFixed(3))],
-      ['FlowValue', 'string', cdata(Math.max(0, Math.min(1, brush.flowPct === undefined ? 1 : brush.flowPct)).toFixed(3))],
+      ['OpacityValue', 'string', cdata(fixedNum(opacity, 3))],
+      ['FlowValue', 'string', cdata(fixedNum(Math.max(0, Math.min(1, brush.flowPct === undefined ? 1 : brush.flowPct)), 3))],
       ...scatterRowsFor(brush, scatterAxesFor(brush, brush._rawParsedFlags), cdata),
       ['PaintOpSettings/ignoreSpacing', 'string', cdata('false')],
       ['PressureSize', 'string', cdata(pressureSize ? 'true' : 'false')],
@@ -2011,18 +2088,29 @@
     return xml.replace('</Preset>', function () { return repl + '</Preset>'; });
   }
 
+  // Pixel paintop passes Ratio directly to KisDabShape.scaleY().
+  // PressureRatio enables the option, RatioUseCurve controls its sensors.
+  function sampledRatio(xml, percent, keepCurve) {
+    if (!Number.isFinite(percent)) return xml;
+    const ratio = clamp(percent / 100, 0.05, 1);
+    if (!keepCurve && ratio === 1 && !paramOf(xml, 'PressureRatio')) return xml;
+    xml = setParamBool(xml, 'PressureRatio', keepCurve || ratio !== 1);
+    if (!keepCurve) xml = setParamBool(xml, 'RatioUseCurve', false);
+    return setParamNum(xml, 'RatioValue', ratio, 8);
+  }
+
   /* Clone a real Krita png_brush preset and swap tip file / scale / spacing / opacity. */
   function pngPresetXml(brush, tipName, tipWidth, tipHeight, patternName, patternBytes, pressureOff, preserveSmudge) {
     const smudge = preserveSmudge ? rebuiltSampledColorSmudge(brush) : null;
     const tpl = smudge || loadPresetTemplate();
-    const spacing = Math.max(0.005, Math.min(5, (brush.spacingPct === undefined ? 10 : brush.spacingPct) / 100));
+    const spacing = presetSpacing(brush, 0.005);
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
-    const angleRad = ((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180).toFixed(6);
+    const angleRad = fixedNum((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180, 6);
     const tipSide = Math.max(1, tipWidth || 200, tipHeight || tipWidth || 200);
     const size = isFinite(brush.sizePx) && brush.sizePx > 0 ? brush.sizePx : 40;
     const scale = size / tipSide;
     const def = '<Brush type="png_brush" brushApplication="0" ColorAsMask="1" BrushVersion="2" filename="' + tipName + '" scale="' + scale +
-      '" spacing="' + spacing.toFixed(4) + '" angle="' + angleRad + '" useAutoSpacing="0"/>';
+      '" spacing="' + spacing + '" angle="' + angleRad + '" useAutoSpacing="0"/>';
     /* 第189轮：笔刷名直接当替换串时，$ 模式会被解释（x$&y 把匹配到的 name="…" 又插回来，
        Preset XML 直接断掉）。函数式替换，名字永远按字面量写入。 */
     const name = xmlEsc(brush.name || 'brush');
@@ -2044,6 +2132,7 @@
       xml = upsertNum(xml, 'ColorRateValue', colorRateForKritaWrite(brush), 0, 3);
       return asciiEntities(xml);
     }
+    xml = sampledRatio(xml, brush.roundness, false);
     const mode = rebuiltPixelPaintingMode(brush);
     if (mode !== undefined) xml = setParamNum(xml, 'PaintOpAction', Number(mode), 0);
     const airbrush = brush.source === 'krita' && brush.paintop === 'paintbrush' && brush._rawParsedFlags?.pixelAirbrushTiming;
@@ -2053,8 +2142,8 @@
     }
     xml = setParam(xml, 'EraserMode', brush.eraser ? 'true' : 'false');
     xml = setParam(xml, 'CompositeOp', brush.eraser ? 'erase' : 'normal');
-    xml = setParam(xml, 'OpacityValue', opacity.toFixed(3));
-    xml = setParam(xml, 'FlowValue', Math.max(0, Math.min(1, brush.flowPct === undefined ? 1 : brush.flowPct)).toFixed(3));
+    xml = setParam(xml, 'OpacityValue', fixedNum(opacity, 3));
+    xml = setParam(xml, 'FlowValue', fixedNum(Math.max(0, Math.min(1, brush.flowPct === undefined ? 1 : brush.flowPct)), 3));
     const pressureSize=brush.pressureSize===undefined?!!brush.pressure:!!brush.pressureSize;
     const pressureOpacity=!!brush.pressureOpacity;
     xml = setParam(xml,'PressureSize',String(pressureSize));
@@ -2083,11 +2172,11 @@
       xml = setParam(xml, prefix + 'UseSameCurve', 'true');
       xml = setParam(xml, prefix + 'curveMode', '0');
     }
-    xml = setParam(xml,'ColorRateValue',colorRateForKritaWrite(brush).toFixed(3));
+    xml = setParam(xml,'ColorRateValue',fixedNum(colorRateForKritaWrite(brush), 3));
     for (const [key, value] of Object.entries(rebuiltScatterCurves(brush, pressureOff))) xml = setParam(xml, key, value);
     if (brush.scatterOn !== undefined) {
       const axes = scatterAxesFor(brush, brush._rawParsedFlags);
-      xml = setParam(xml, 'ScatterValue', Math.max(0, Math.min(10, (brush.scatterOn ? (brush.scatterPct || 0) : 0) / 100)).toFixed(3));
+      xml = setParam(xml, 'ScatterValue', fixedNum(Math.max(0, Math.min(10, (brush.scatterOn ? (brush.scatterPct || 0) : 0) / 100)), 3));
       xml = setParam(xml, 'PressureScatter', brush.scatterOn ? 'true' : 'false');
       if (brush.scatterOn) {
         xml = setParam(xml, 'Scattering/AxisX', axes.x ? 'true' : 'false');
@@ -2104,8 +2193,8 @@
       xml = setParam(xml, 'Texture/Pattern/PatternFileName', patternName);
       xml = setParam(xml, 'Texture/Pattern/Pattern', bytesToB64(util.utf8Encode(bytesToB64(patternBytes))), 'bytearray');
       xml = setParam(xml, 'Texture/Pattern/PatternMD5', bytesToB64(util.utf8Encode(bytesToB64(digest))), 'bytearray');
-      xml = setParam(xml, 'Texture/Pattern/Scale', (brush.textureScale === undefined ? 1 : brush.textureScale).toFixed(3));
-      xml = setParam(xml, 'Texture/Strength/Value', Math.max(0, Math.min(1, brush.textureDepth === undefined ? 0.5 : brush.textureDepth)).toFixed(3));
+      xml = setParam(xml, 'Texture/Pattern/Scale', fixedNum((brush.textureScale === undefined ? 1 : brush.textureScale), 3));
+      xml = setParam(xml, 'Texture/Strength/Value', fixedNum(Math.max(0, Math.min(1, brush.textureDepth === undefined ? 0.5 : brush.textureDepth)), 3));
       xml = setParam(xml, 'Texture/Strength/UseCurve', 'false');
       // The original image already includes explicit inversion. Native tone
       // controls have a different range; retain neutral settings until calibrated.
@@ -2268,9 +2357,14 @@
       const resourceId = util.md5(util.utf8Encode(util.brushFingerprint(brush))).slice(0, 20);
       const asciiBase = 'bc_mask3_' + resourceId + '_' + (++bundleIndex);
       // 还原优先：源是 .kpp 时直接复用它的预设 XML（有图片笔尖时才写新资源并替换文件名）
-      if (opts.fidelity !== false && !opts.forceRebuild && brush._rawXml) {
+      // 原生像素笔只重建主蒙版，保留预设中的喷枪、传感器等独立设置。
+      const rebuildMask = !!opts.forceRebuild && brush.source === 'krita' && brush.paintop === 'paintbrush' &&
+        brush._rawParsedFlags?.nativeAutoTip && brush._rawParsedFlags.nativeAutoXml === brush._rawXml &&
+        !brush.tip && !brush.hasTexture && !brush.dualOn &&
+        /<MaskGenerator\b/.test(paramOf(brush._rawXml || '', 'brush_definition') || '');
+      if (opts.fidelity !== false && (!opts.forceRebuild || rebuildMask) && brush._rawXml) {
         const scaleOverride=Number.isFinite(opts.sizeScale) && opts.sizeScale>0 && opts.sizeScale!==1;
-        let xml = rawPresetXml(brush, { skipDiameter: scaleOverride }) || brush._rawXml;
+        let xml = rawPresetXml(brush, { skipDiameter: scaleOverride, rebuildMask }) || brush._rawXml;
         // rawPresetXml 已处理显式橡皮编辑。旧预设可能仅有 CompositeOp，不能再补一条 EraserMode=false。
         if (opts.noTextureBake === true) xml = setParam(xml, 'Texture/Pattern/Enabled', 'false');
         else if (brush._rawKritaLinkedPattern?.bytes) {
@@ -2301,11 +2395,11 @@
             if(scaleOverride){
               const diameter = spacingAttr(tag, 'diameter'), scale = spacingAttr(tag, 'scale');
               const numeric = value => value && /^[0-9.eE+-]+$/.test(value) && Number.isFinite(Number(value));
-              if (numeric(diameter)) tag = spacingAttr(tag, 'diameter', Math.min(5000, Number(diameter) * sizeFactor).toFixed(3));
-              if (numeric(scale)) tag = spacingAttr(tag, 'scale', (Number(scale) * sizeFactor).toFixed(6));
+              if (numeric(diameter)) tag = spacingAttr(tag, 'diameter', fixedNum(Math.min(5000, Number(diameter) * sizeFactor), 3));
+              if (numeric(scale)) tag = spacingAttr(tag, 'scale', fixedNum(Number(scale) * sizeFactor, 6));
             }
             if(spacingOverride){
-              tag = spacingAttr(tag, 'spacing', (opts.spacingOverride / 100).toFixed(4));
+              tag = spacingAttr(tag, 'spacing', fixedNum(Math.max(Number.MIN_VALUE, opts.spacingOverride / 100), 4));
               tag = spacingAttr(tag, 'useAutoSpacing', '0');
             }
             return tag;
@@ -2398,7 +2492,7 @@
     return { bytes: bytes, count: list.length, files: all.length, warnings: warnings };
   }
 
-  const api = { isKpp, parseKpp, brushResourcePool, writeKpp, writeBundle, bundleHardnessMode, sensorPointsFor, colorJitterSensors, tiledSubtractGrain, staticBruSubtractEligible, staticBruSubtractMask };
+  const api = { isKpp, parseKpp, looseReferences, brushResourcePool, writeKpp, writeBundle, bundleHardnessMode, sensorPointsFor, colorJitterSensors, tiledSubtractGrain, staticBruSubtractEligible, staticBruSubtractMask };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { krita: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

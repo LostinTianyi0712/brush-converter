@@ -5,8 +5,8 @@
  * 用户在 SAI2 侧的导出方式（已实测）：
  *   退出 SAI2 → 打包 settings 下的 custool / brushfom / brushtex / papertex / scatter（跳过 bak）→
  *   可选再加入 settings2.ssd（布局）。
- * 本模块只读这种 ZIP：把 custool 里的工具/组/别名/集合解析成清单，并统计素材数量。
- * 不换算参数（.saitdat 数值语义未标定，见 SAI2原生工具预设格式_第153轮）。
+ * 读取设置 ZIP：把 custool 里的工具/组/别名/集合解析成清单，并统计素材数量。
+ * 另可只读选中的设置目录，为实验工具组规划新编号和索引。
  */
 (function (root) {
   'use strict';
@@ -124,7 +124,63 @@
       (sum.layout ? '；含 settings2.ssd（布局）' : '；无 settings2.ssd');
   }
 
-  const api = { isSettingsPack, readSettingsPack, summarize };
+  // 仅从选中的 settings 读取索引、分组、散布模板。素材只取文件名避重。
+  async function nativeProfile(files, read) {
+    const index = new Map(), names = new Set();
+    let maxTool = 0, maxGroup = 0;
+    for (const file of files || []) {
+      const rel = String(file.webkitRelativePath || '').replace(/\\/g, '/').replace(/^settings\//i, '').toLowerCase();
+      const material = /^(scatter|brushtex)\/([^/]+)\.(bmp|ini)$/.exec(rel);
+      if (material) names.add(material[2]);
+      const hit = /^custool\/nrm\/(\d+\.sait(?:dat|lnk)|_\d+\.sait(?:grp|set))$/.exec(rel);
+      if (!hit) continue;
+      if (index.has(hit[1])) throw new Error('SAI2 工具文件重名，请只选一个 settings 目录');
+      index.set(hit[1], file);
+      if (/\.saitgrp$/.test(rel)) maxGroup = Math.max(maxGroup, parseInt(hit[1].slice(1), 10));
+      if (/\.sait(dat|lnk)$/.test(rel)) maxTool = Math.max(maxTool, parseInt(hit[1], 10));
+    }
+    const util = isNode ? require('./util.js') : root.BC.util;
+    async function load(name) {
+      const f = index.get(name);
+      if (!f || f.size > 1048576) throw new Error('SAI2 设置缺失或异常：' + name + '。请选择完整的 SAIv2/settings 文件夹');
+      const bytes = await read(f);
+      const text = util.utf8Decode(bytes);
+      const encoded = util.utf8Encode(text);
+      if (!/\n--EOF--\n?$/.test(text) || text.includes('\r') || text.includes('\0') ||
+          encoded.length !== bytes.length || encoded.some((v, i) => v !== bytes[i]))
+        throw new Error('无法安全读取 SAI2 设置：' + name);
+      return text;
+    }
+    const original = await load('_0.saitset');
+    const set = sd.parse(original), tabs = sd.slots(set);
+    if (!tabs.length || sd.get(set, 'curgid') === undefined ||
+        new Set(tabs.map(t => t.slot)).size !== tabs.length || sd.stringify(set) !== original.trimEnd() + '\n')
+      throw new Error('不支持此版本的 SAI2 标签页索引，未生成覆盖文件');
+    const groups = [];
+    if (tabs.some(t => !Number.isSafeInteger(t.slot) || t.slot >= 2147483647 || t.id <= 0))
+      throw new Error('SAI2 标签页编号无效');
+    for (const tab of tabs) {
+      const group = sd.parse(await load('_' + tab.id + '.saitgrp'));
+      if (sd.get(group, 'name') === undefined) throw new Error('SAI2 工具组格式异常');
+      groups.push(sd.get(group, 'name'));
+      for (const entry of sd.slots(group)) maxTool = Math.max(maxTool, entry.id);
+    }
+    let template;
+    for (const name of Array.from(index.keys()).sort((a, b) => (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0))) {
+      if (!name.endsWith('.saitdat')) continue;
+      const text = await load(name);
+      if (sd.get(sd.parse(text), 'tidstr') === 'scatter') { template = text; break; }
+    }
+    if (!template) throw new Error('未找到原生散布工具。请在 SAI2 创建一支散布工具，退出后重新选择 settings');
+    if (maxGroup >= 2147483647 || maxTool >= 2147483647) throw new Error('SAI2 工具编号超出范围');
+    const groupId = maxGroup + 1;
+    sd.setSlot(set, Math.max(...tabs.map(t => t.slot)) + 1, groupId);
+    let label = 'BrushConv', n = 2;
+    while (groups.includes(label)) label = 'BrushConv ' + n++;
+    return { template, names, original, updated: sd.stringify(set), groupId, label, maxTool };
+  }
+
+  const api = { nativeProfile, isSettingsPack, readSettingsPack, summarize };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { sai2settings: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

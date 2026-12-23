@@ -54,6 +54,16 @@
     return base+(a[0]===b[0]?a[1]:a[1]+(b[1]-a[1])*(p-a[0])/(b[0]-a[0]));
   }
 
+  // libmypaint brushsettings.json: 0..200 dabs per axis. count_dabs_to
+  // adds both rates when actual radius equals base radius. Prefer actual
+  // radius for new presets, keeping pressure-dependent spacing where possible.
+  function dabRates(spacing, previousBasic) {
+    const pct = spacing === undefined ? 10 : spacing > 0 ? clamp(spacing, 0.125, 200) : 1;
+    const total = 50 / pct;
+    const basic = clamp(previousBasic, Math.max(0, total - 200), Math.min(200, total));
+    return {actual:total - basic, basic};
+  }
+
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
   /* smudge 的压感曲线点：校验形状（2..64 点、有限值、x 单调）并复制，避免共享源数组。 */
@@ -121,17 +131,9 @@
     const radius = Math.exp(radiusLog);
     let sizePx = clamp(radius * 2, 1, 4000);
     const hardness = clamp(num(settings, 'hardness', 0.5), 0, 1);
-    const opacityPoints=pressurePoints(settings,'opaque'), multiplyPoints=pressurePoints(settings,'opaque_multiply');
-    // A tiny initial ramp is only a pen-up gate, not opacity dynamics.
-    const gate=multiplyPoints.length>=3 && multiplyPoints[0][0]===0 && multiplyPoints[0][1]===0 &&
-      multiplyPoints[1][0]>0 && multiplyPoints[1][0]<=0.0001;
-    const minPressure=gate?multiplyPoints[1][0]:0;
-    const pressures=[minPressure,1].concat(opacityPoints.concat(multiplyPoints).map(function(p){return p[0];}))
-      .filter(function(p){return p>=minPressure && p<=1;});
-    const opacities=pressures.map(function(p){return clamp(Math.max(0,atPressure(settings,'opaque',p,1))*atPressure(settings,'opaque_multiply',p,1),0,1);});
-    const opacity=Math.max.apply(null,opacities), minOpacity=Math.min.apply(null,opacities);
+    const {opacity, minOpacity, flowPct} = opacitySamples(settings);
     const dabs = num(settings, 'dabs_per_actual_radius', 5.82)+num(settings,'dabs_per_basic_radius',0);
-    const spacingPct = clamp(100 / (2 * Math.max(0.05, dabs)), 1, 200);
+    const spacingPct = clamp(100 / (2 * Math.max(0.05, dabs)), 0.125, 200);
     const smudge = num(settings, 'smudge', 0);
     // Pressure modifiers are additive and may activate smudge at base_value=0.
     // Track the presence separately for reports; do not guess a static replacement.
@@ -190,6 +192,7 @@
         sizePx: sizePx,
         spacingPct: spacingPct,
         opacity: opacity,
+        ...(flowPct === undefined ? {} : {flowPct}),
         hardness: hardness,
         angle: angle,
         roundness: roundness,
@@ -216,6 +219,7 @@
         ...(smudgePressure ? { _mypaintPressureSmudge: true } : {}),
         eraser: eraser > 0,
         eraserAmount: eraser > 0 ? clamp(eraser, 0, 1) : undefined,
+        _mybFlowEditable: flowPct !== undefined || unityGate(settings, pressurePoints(settings, 'opaque_multiply')),
         _rawMyb: bytes,
         source: 'mypaint'
       }],
@@ -318,23 +322,60 @@
     return clamp(r, 0, 1);
   }
 
+  // With linearization off libmypaint computes per-dab alpha = opaque * opaque_multiply.
+  // Keep the latter constant after pen-down. Only split this exact, independent
+  // response; native pressure/speed curves may instead modulate combined opacity.
+  function flowGate(flow) {
+    return setting(flow, {pressure: [[0, -flow], [0.0001, 0], [1, 0]]});
+  }
+  function unityGate(settings, pts) {
+    const mul = settings.opaque_multiply;
+    return num(settings, 'opaque_linearize', NaN) === 0 && num(settings, 'opaque_multiply', NaN) === 0 &&
+      pts.length === 3 && mul.inputs.pressure.length === 3 && Object.keys(mul.inputs).length === 1 &&
+      pts[0][0] === 0 && pts[0][1] === 0 && pts[1][0] === 0.0001 && pts[1][1] === 1 &&
+      pts[2][0] === 1 && pts[2][1] === 1;
+  }
+  function dabFlow(settings, pts) {
+    const mul = settings.opaque_multiply, f = num(settings, 'opaque_multiply', NaN);
+    if (num(settings, 'opaque_linearize', NaN) !== 0 || !(f >= 0 && f <= 1) ||
+        pts.length !== 3 || mul.inputs.pressure.length !== 3 || Object.keys(mul.inputs).length !== 1 ||
+        pts[0][0] !== 0 || pts[0][1] !== -f || pts[1][0] !== 0.0001 || pts[1][1] !== 0 ||
+        pts[2][0] !== 1 || pts[2][1] !== 0) return undefined;
+    return f;
+  }
+
   /* 与 parseMyb 的不透明度采样完全同口径：供 patchMyb 改 opacity / minOpacityRatio
      时求当前响应、缩 full response、重映射最小端，避免只动 base 或整条乘系数算错。 */
   function opacitySamples(settings) {
     const opPts = pressurePoints(settings, 'opaque');
     const mulPts = pressurePoints(settings, 'opaque_multiply');
-    const gate = mulPts.length >= 3 && mulPts[0][0] === 0 && mulPts[0][1] === 0 &&
+    const flowPct = dabFlow(settings, mulPts);
+    const multiplier = p => flowPct === undefined ? atPressure(settings, 'opaque_multiply', p, 1) : 1;
+    const gate = flowPct !== undefined || mulPts.length >= 3 && mulPts[0][0] === 0 && mulPts[0][1] === 0 &&
       mulPts[1][0] > 0 && mulPts[1][0] <= 0.0001;
     const minPressure = gate ? mulPts[1][0] : 0;
     const pressures = [minPressure, 1].concat(opPts.concat(mulPts).map(function (p) { return p[0]; }))
       .filter(function (p) { return p >= minPressure && p <= 1; });
+    // Between native control points both factors are affine, so their product
+    // can peak inside a segment. Include the vertex before clipping alpha.
+    if (opPts.length >= 2 && mulPts.length >= 2 && flowPct === undefined) {
+      const knots = [...new Set(pressures)].sort((a,b) => a-b);
+      for (let i = 1; i < knots.length; i++) {
+        const x = knots[i-1], y = knots[i];
+        const a = atPressure(settings, 'opaque', x, 1), b = multiplier(x);
+        const da = atPressure(settings, 'opaque', y, 1) - a, db = multiplier(y) - b;
+        if (da * db >= 0) continue;
+        const t = -(a * db + b * da) / (2 * da * db);
+        if (t > 0 && t < 1) pressures.push(x + t * (y - x));
+      }
+    }
     const raw = pressures.map(function (p) {
-      return Math.max(0, atPressure(settings, 'opaque', p, 1)) * atPressure(settings, 'opaque_multiply', p, 1);
+      return Math.max(0, atPressure(settings, 'opaque', p, 1)) * multiplier(p);
     });
     const observed = raw.map(function (v) { return clamp(v, 0, 1); });
-    const mults = pressures.map(function (p) { return atPressure(settings, 'opaque_multiply', p, 1); });
+    const mults = pressures.map(multiplier);
     return {
-      pressures: pressures, observed: observed,
+      pressures: pressures, observed: observed, flowPct, multiplier,
       opacity: Math.max.apply(null, observed), minOpacity: Math.min.apply(null, observed),
       maxRaw: Math.max.apply(null, raw), maxMultiply: Math.max.apply(null, mults)
     };
@@ -429,7 +470,7 @@
     let pMin = ps[iMin], pMax = ps[iMax];
     if (!(pMax > pMin)) { pMin = 0; pMax = 1; }
     const effOpaque = function (p) { return Math.max(0, atPressure(settings, 'opaque', p, 1)); };
-    const effMultiply = function (p) { return atPressure(settings, 'opaque_multiply', p, 1); };
+    const effMultiply = st.multiplier;
     const rangeOf = function (fn) {
       let lo = Infinity, hi = -Infinity;
       for (const p of ps) { const v = fn(p); if (v < lo) lo = v; if (v > hi) hi = v; }
@@ -437,7 +478,8 @@
     };
     const oRange = rangeOf(effOpaque), mRange = rangeOf(effMultiply);
     /* 优先改当前真正承担压力变化的一侧；两侧都恒定时改 opaque_multiply。 */
-    const key = (mRange >= oRange && mRange > 1e-12) || oRange <= 1e-12 ? 'opaque_multiply' : 'opaque';
+    const key = st.flowPct === undefined && ((mRange >= oRange && mRange > 1e-12) || oRange <= 1e-12)
+      ? 'opaque_multiply' : 'opaque';
     const otherIsOpaque = key === 'opaque_multiply';
     const otherAtMin = otherIsOpaque ? effOpaque(pMin) : effMultiply(pMin);
     const otherAtMax = otherIsOpaque ? effOpaque(pMax) : effMultiply(pMax);
@@ -531,21 +573,27 @@
       if (rawMinR < 0.995) addCurve(settings, 'radius_logarithmic', [[0, Math.log(minR)], [1, 0]]);
     }
 
-    /* 间距：dabs 总和换算，保留 dabs_per_basic_radius 原值 */
-    const spacingPct = clamp(brush.spacingPct === undefined ? src.spacingPct : brush.spacingPct, 1, 200);
-    const basic = num(settings, 'dabs_per_basic_radius', 0);
-    const dabsNew = 100 / (2 * spacingPct) - basic;
-    if (changed('spacingPct') && !near(dabsNew, num(settings, 'dabs_per_actual_radius', 5.82), 1e-9)) {
-      setBase(settings, 'dabs_per_actual_radius', dabsNew);
+    if (changed('spacingPct')) {
+      const basic = num(settings, 'dabs_per_basic_radius', 0);
+      const rates = dabRates(brush.spacingPct === undefined ? src.spacingPct : brush.spacingPct, basic);
+      if (!near(rates.basic, basic, 1e-9)) setBase(settings, 'dabs_per_basic_radius', rates.basic);
+      if (!near(rates.actual, num(settings, 'dabs_per_actual_radius', 5.82), 1e-9))
+        setBase(settings, 'dabs_per_actual_radius', rates.actual);
     }
 
     /* 不透明度 */
+    const writeFlow = src._mybFlowEditable && changed('flowPct') && Number.isFinite(brush.flowPct);
+    if (writeFlow) {
+      const gate = flowGate(clamp(brush.flowPct, 0, 1));
+      settings.opaque_multiply.base_value = gate.base_value;
+      settings.opaque_multiply.inputs.pressure = gate.inputs.pressure;
+    }
     const opacity = clamp(brush.opacity === undefined ? src.opacity : brush.opacity, 0, 1);
     const minOp = clamp(brush.minOpacityRatio === undefined ? src.minOpacityRatio : brush.minOpacityRatio, 0, 1);
     if (opPress === false) {
       const mult = settings.opaque_multiply;
       const mp = mult && mult.inputs && Array.isArray(mult.inputs.pressure) ? mult.inputs.pressure : null;
-      if (curveVaries(mp)) {
+      if (!writeFlow && src.flowPct === undefined && curveVaries(mp)) {
         dropCurve(settings, 'opaque_multiply');
         if (!near(num(settings, 'opaque_multiply', 1), 1, 1e-9)) setBase(settings, 'opaque_multiply', 1);
       }
@@ -603,14 +651,12 @@
     if (changed('smoothingStrength')) {
       setBase(settings, 'slow_tracking', clamp(brush.smoothingStrength * 2, 0, 10));
     }
-    /* smudge 关闭不能只把 base 写成 0：源里的 inputs.pressure 会继续把值加回来，
-       实际涂抹仍在低压段生效。这里显式关闭时一并摘掉压力输入；read-side 的
-       smudgePressurePointsRaw / smudgeEffectivePoints 仍留在对象里供重新开启。 */
+    // 关闭混色时所有输入都可能给零基值叠加混色量。仅关闭压感时仍保留速度等输入。
     const smudgeOff = (changed('smudgeOn') && brush.smudgeOn === false) ||
       (changed('smudgeAmount') && brush.smudgeOn === false && Number(brush.smudgeAmount) === 0);
     if (smudgeOff) {
       setBase(settings, 'smudge', 0);
-      dropCurve(settings, 'smudge');
+      settings.smudge.inputs = {};
     } else {
       if (changed('smudgeOn') || changed('smudgeAmount')) {
         setBase(settings, 'smudge', brush.smudgeOn ? clamp(brush.smudgeAmount === undefined ? 0.4 : brush.smudgeAmount, 0, 1) : 0);
@@ -743,8 +789,7 @@
     const smudgeRad = (typeof brush.smudgeRadiusLog === 'number' && Number.isFinite(brush.smudgeRadiusLog)) ? brush.smudgeRadiusLog : 0.0;
     const sizePx = Math.max(1, Math.min(4000, brush.sizePx || 40));
     const radius = sizePx / 2;
-    const spacingPct = Math.max(1, Math.min(200, brush.spacingPct === undefined ? 10 : brush.spacingPct));
-    const dabs = 100 / (2 * spacingPct);
+    const rates = dabRates(brush.spacingPct, 0);
     const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 0.7 : brush.hardness));
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
     const settings = {
@@ -760,8 +805,8 @@
       colorize: setting(0.0),
       custom_input: setting(0.0),
       custom_input_slowness: setting(0.0),
-      dabs_per_actual_radius: setting(dabs),
-      dabs_per_basic_radius: setting(0.0),
+      dabs_per_actual_radius: setting(rates.actual),
+      dabs_per_basic_radius: setting(rates.basic),
       dabs_per_second: setting(0.0),
       direction_filter: setting(2.0),
       elliptical_dab_angle: setting(brush.angle === undefined ? 90 : brush.angle),
@@ -833,6 +878,15 @@
       } else {
         settings.opaque_multiply.inputs.pressure = [[0,0],[0.0001,lo],[0.5,1],[1,1]];
       }
+    }
+    if (Number.isFinite(brush.flowPct)) {
+      if (brush.pressureOpacity) {
+        const response = settings.opaque_multiply.inputs.pressure.slice(1)
+          .map(([x, y]) => [x, opacity * (y - 1)]);
+        response.unshift([0, response[0][1]]);
+        settings.opaque.inputs.pressure = response;
+      }
+      settings.opaque_multiply = flowGate(clamp(brush.flowPct, 0, 1));
     }
     const doc = {
       comment: 'BrushConv exported MyPaint brush',

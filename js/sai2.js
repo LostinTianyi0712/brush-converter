@@ -131,11 +131,13 @@
       ? Number(raw.ShapeSize) * (brush._sai2SourceSize > 0 ? brush.sizePx / brush._sai2SourceSize : 1) : brush.sizePx;
     const size = Math.max(1, Math.min(5000, Math.round(patternSize || 40)));
     const spacing = Math.max(1, Math.min(1000, Math.round(brush.spacingPct === undefined ? 10 : brush.spacingPct)));
-    const angle = ((Math.round(isFinite(brush.angle) ? brush.angle : 0) + 180) % 360 + 360) % 360 - 180;
+    // SAI2's factory scatter INI accepts both -180 and +180.
+    const signed = Math.round(isFinite(brush.angle) ? brush.angle : 0) % 360;
+    const angle = signed > 180 ? signed - 360 : signed < -180 ? signed + 360 : signed;
     const ratio = Math.max(1, Math.min(100, Math.round(brush.roundness === undefined ? 100 : brush.roundness)));
     const nativeRatio = raw.WxHRatio && brush.roundness === brush._sai2SourceRoundness ? raw.WxHRatio : ratio + ':100';
     const opacity = Math.max(0, Math.min(100, Math.round((brush.opacity === undefined ? 1 : brush.opacity) * 100)));
-    /* Density 不是 SAI2 官方 [Parameters] 键，只是本项目承载流量的兼容字段。
+    /* Density 映射逐印章流量，区别于原生工具的 curdens 浓度。
        没有明确流量时不要拿不透明度顶替写出 —— 否则自己的包再导入会凭空多出
        flowPct = opacity，再跨格式导出就把「未定义流量」固化成错误数值。
        原生包本来就带 Density 且未改动不透明度时，仍按原值保留。 */
@@ -259,6 +261,9 @@
     const g = squareAndSize(tip, target);
     const bmp = encodeBmp8(g.w, g.h, g.data);
     const iniBrush = brush._sai2AspectOriginalTip && !restoreAspect ? Object.assign({},brush,{
+      // This mask already contains the source height compression. Do not
+      // replay the original ratio text on top of edited pixels.
+      _sai2iniText:{...brush._sai2iniText, WxHRatio:undefined},
       _sai2ini:Object.assign({},brush._sai2ini,{WxHRatio:(brush.roundness===undefined?100:brush.roundness)+':100'})
     }) : brush;
     const ini = buildIni(iniBrush);
@@ -304,7 +309,8 @@
 
   function makeSai2Files(brushList, opts) {
     const files = [];
-    const used = new Set();
+    const profile = opts && opts.sai2Profile;
+    const used = new Set(profile ? profile.names : []);
     const completed = [];
     const warnings = [];
     let madeCount = 0;
@@ -314,7 +320,7 @@
       catch (e) { warnings.push((brush.name || '未命名') + '：' + e.message); continue; }
       for (const w of writerWarnings(brush)) warnings.push(w);
       let base = made.name, i = 2;
-      while (used.has(base.toLowerCase())) { base = made.name + '_' + i; i++; }
+      while (used.has(base.toLowerCase()) || (profile && used.has(base.toLowerCase() + '_纹理'))) { base = made.name + '_' + i; i++; }
       used.add(base.toLowerCase());
       completed.push(Object.assign({}, brush, {sai2ShapeName:base,sai2TextureName:brush._sai2Texture?base+'_纹理':''}));
       madeCount++;
@@ -330,6 +336,13 @@
     }
     let record = null;
     try { record = writeToolnrm(completed); } catch (e) { warnings.push('兼容参数记录生成失败：' + e.message); }
+    if (profile) {
+      const sd = isNode ? require('./sai2dat.js') : root.BC.sai2dat;
+      const extra = sd.nativeFiles(profile, completed, files);
+      for (const f of files) f.rel = f.rel.replace(DROP_IN_ROOT, '新增文件/settings/');
+      files.push(...extra);
+      warnings.push('SAI2 实验性原生工具组「' + profile.label + '」已生成。请按包内说明在设置副本上登记，请核对数位笔压感与个人素材效果。');
+    }
     return { files: files, count: madeCount, warnings: warnings, record: record };
   }
 
@@ -364,7 +377,7 @@
     const made = makeSai2Files(brushList, opts);
     const files = made.files.slice();
     if (made.record) files.push({ rel: 'SAI2参数记录.txt', data: made.record });
-    files.push({ rel: '导入说明.txt', data: sai2Readme(made.files) });
+    if (!opts || !opts.sai2Profile) files.push({ rel: '导入说明.txt', data: sai2Readme(made.files) });
     return {
       bytes: zip.write(files.map(f => ({ name: f.rel, data: f.data }))),
       /* 注意：字段名叫 dropInFiles 而不是 files —— 转换流水线里 `made.files` 的约定是
@@ -398,7 +411,8 @@
         }
         out.push(key + '=' + value);
       };
-      const size = Math.max(1, Math.min(5000, Math.round(b.sizePx || 30)));
+      // This record describes the tool diameter, independent of integer ShapeSize.
+      const size = Math.max(1, Math.min(5000, Number(b.sizePx) || 30));
       const depth = Math.max(0, Math.min(100, Math.round((b.opacity === undefined ? 1 : b.opacity) * 100)));
       const szmin = Math.max(0, Math.min(100, Math.round((b.minSizeRatio === undefined ? 0 : b.minSizeRatio) * 100)));
       const bfval = b.flowPct !== undefined && Number.isFinite(Number(b.flowPct))

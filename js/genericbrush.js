@@ -27,7 +27,7 @@
       name: name,
       tip: null,
       sizePx: clamp(sizePx || 40, 1, 4000),
-      spacingPct: clamp((spacingPct === undefined || !isFinite(spacingPct)) ? 25 : spacingPct, 1, 1000),
+      spacingPct: clamp((spacingPct === undefined || !isFinite(spacingPct)) ? 25 : spacingPct, source === 'painter' ? 0 : 1, 1000),
       opacity: clamp(opacity === undefined ? 1 : opacity, 0, 1),
       hardness: clamp(hardness === undefined ? 0.8 : hardness, 0, 1),
       angle: 0,
@@ -53,29 +53,22 @@
     const xml = textOf(bytes);
     const base = (fileName || 'painter').replace(/\.[^.]+$/, '');
     const brushes = [];
-    // try to find per-brush blocks
-    const blockRe = /<(brush|brushvariant|variant)\b[^>]*>[\s\S]*?<\/\1>|<(brush|brushvariant|variant)\b[^>]*\/>/gi;
-    let m;
-    while ((m = blockRe.exec(xml))) {
-      const block = m[0];
-      if (brushes.length >= 500) break;
-      const nameM = /name="([^"]*)"/i.exec(block) || /<name>([^<]*)<\/name>/i.exec(block);
-      const name = nameM ? nameM[1] : (base + '-' + (brushes.length + 1));
-      const sizeM = /(?:size|diameter|width)="?(-?\d+(?:\.\d+)?)/i.exec(block) || /<(?:size|diameter)>(-?\d+(?:\.\d+)?)</i.exec(block);
-      const spaceM = /spacing="?(-?\d+(?:\.\d+)?)/i.exec(block);
-      const opM = /opacity="?(-?\d+(?:\.\d+)?)/i.exec(block);
-      const hardM = /(?:hardness|grain)="?(-?\d+(?:\.\d+)?)/i.exec(block);
-      const brush = makeBrush(name, sizeM ? numFromString(sizeM[1]) : 40, spaceM ? numFromString(spaceM[1]) : 25,
-        opM ? numFromString(opM[1]) / 100 : 1, hardM ? numFromString(hardM[1]) / 100 : 0.8, 'painter');
-      brushes.push(brush);
+    // Accept a self-closing variant followed by a full variant without
+    // letting the first consume its sibling. Match whole attribute names.
+    const blocks = xml.match(/<(brush|brushvariant|variant)\b[^>]*\/>|<(brush|brushvariant|variant)\b[^>]*>[\s\S]*?<\/\2\s*>/gi) || [];
+    function read(block, keys, fallback) {
+      const numeric = '([-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:e[-+]?\\d+)?)';
+      const attr = new RegExp('\\s(?:' + keys + ')\\s*=\\s*["\\x27]?\\s*' + numeric + '(?=["\\x27\\s/>])', 'i');
+      const node = new RegExp('<(?:' + keys + ')>\\s*' + numeric + '\\s*<\\/', 'i');
+      const match = attr.exec(block) || node.exec(block);
+      return match && Number.isFinite(Number(match[1])) ? Number(match[1]) : fallback;
     }
-    if (!brushes.length) {
-      const sizeM = /(?:size|diameter|width)="?(-?\d+(?:\.\d+)?)/i.exec(xml);
-      const spaceM = /spacing="?(-?\d+(?:\.\d+)?)/i.exec(xml);
-      const opM = /opacity="?(-?\d+(?:\.\d+)?)/i.exec(xml);
-      brushes.push(makeBrush(base, sizeM ? numFromString(sizeM[1]) : 40, spaceM ? numFromString(spaceM[1]) : 25,
-        opM ? numFromString(opM[1]) / 100 : 1, 0.8, 'painter'));
-      warnings.push('未找到单独的笔刷节点，已把整个文件当作 1 支笔刷处理');
+    if (!blocks.length) warnings.push('未找到单独的笔刷节点，已把整个文件当作 1 支笔刷处理');
+    for (const block of blocks.length ? blocks.slice(0,500) : [xml]) {
+      const label = /\sname\s*=\s*(["'])(.*?)\1/i.exec(block)?.[2] || /<name>([^<]*)<\/name>/i.exec(block)?.[1];
+      const name = blocks.length ? label || base + '-' + (brushes.length + 1) : base;
+      brushes.push(makeBrush(name, read(block,'size|diameter|width',40), read(block,'spacing',25),
+        read(block,'opacity',100) / 100, read(block,'hardness|grain',80) / 100, 'painter'));
     }
     return { brushes: brushes, warnings: warnings };
   }
@@ -209,7 +202,7 @@
     const parts = ['<?xml version="1.0"?>', '<brushcategory name="' + esc(categoryName || 'BrushConv') + '" version="1">'];
     for (const b of brushes) {
       const sp = b.spacingPct === undefined ? 25 : b.spacingPct;
-      parts.push('  <brush name="' + esc(b.name) + '" size="' + Math.round(b.sizePx || 40) + '" spacing="' + Math.round(sp)
+      parts.push('  <brush name="' + esc(b.name) + '" size="' + Number(b.sizePx || 40) + '" spacing="' + (Number.isFinite(sp) ? sp : 25)
         + '" opacity="' + Math.round((b.opacity === undefined ? 1 : b.opacity) * 100) + '" hardness="' + Math.round((b.hardness === undefined ? 0.8 : b.hardness) * 100) + '"/>');
     }
     parts.push('</brushcategory>');
