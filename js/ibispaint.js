@@ -250,12 +250,17 @@
         !src || (src.length !== w * h && src.length !== w * h * 4)) throw new Error('图案尺寸与像素数据不符');
     if (src.length === w * h) return { w: w, h: h, alpha: src };
     const out = new Uint8Array(w * h);
-    // Check if image has meaningful alpha variation; if opaque RGB, derive coverage from darkness
+    // Check if image has meaningful alpha variation; if opaque RGB, derive coverage from darkness.
+    // Full-bleed solid square tips in BrushConv IR (e.g. Procreate Blank) are all-white opaque RGBA
+    // (255,255,255,255) — treat all-white opaque as full alpha coverage instead of inverting to 0.
     let useAlpha = !!img.alphaMask;
-    for (let i = 3; i < src.length; i += 4) {
-      if (src[i] !== 255) { useAlpha = true; break; }
+    let hasNonWhite = false;
+    for (let i = 0; i < w * h; i++) {
+      const o = i * 4;
+      if (src[o + 3] !== 255) { useAlpha = true; break; }
+      if (!hasNonWhite && (src[o] !== 255 || src[o + 1] !== 255 || src[o + 2] !== 255)) hasNonWhite = true;
     }
-    if (useAlpha) {
+    if (useAlpha || !hasNonWhite) {
       for (let i = 0; i < w * h; i++) out[i] = src[i * 4 + 3];
     } else {
       for (let i = 0; i < w * h; i++) {

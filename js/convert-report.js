@@ -606,6 +606,8 @@
       const isPhotoshopAbr = target === 'abr';
       const subPercentAbr = target === 'udongman' ? opts.allowSubOneSpacing !== false : opts.allowSubOneSpacing;
       target = reportTarget(target);
+      if (target === 'bru' && key === 'smudgeOn' && deps.cspPaintMix?.(brush))
+        return '近似（混色未开启，保留强度以便在画世界手动开启，空白层可正常落笔）';
       if (target === 'gobrush' && key === 'dualOn') return goPaintDualStatus(goPaintDual);
       const nativeGimpSize = (target === 'gbr' || target === 'gih') && nativeGimpTipFits(brush, opts.maxTipSize ?? opts.tipSize);
       const cachedRaw = rawCache && rawCache.has(brush) ? rawCache.get(brush) : undefined;
@@ -1239,7 +1241,7 @@
           result.push([label + '湿边', 'wetEdgesOn', null, { source:percent(b.wetEdgesAmount, 0.6), status }]);
         }
         if (b.smudgeOn || b.dynamicsMix > 0) {
-          const active = written?.smudgeOn ?? (b.smudgeOn || b.dynamicsMix >= 0.5);
+          const active = written?.smudgeOn ?? deps.bruMixSettings(b).on;
           const status = unavailable || (active
             ? (written?.smudgeOn === true ? '近似（已写入画世界混色开关，实际笔触待验证）' : '近似（按画世界混色转换，实际笔触待验证）')
             : '未开启（保留普通绘图出墨）');

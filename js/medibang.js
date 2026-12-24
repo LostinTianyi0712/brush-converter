@@ -378,9 +378,10 @@
     if (!tip) throw new Error('该笔刷没有笔尖图像，无法写入 MDP');
     let w = tip.w, h = tip.h, rgba = tip.rgba;
     if (!rgba) {
+      const gray = util.tipGray8(tip) || tip.data;
       rgba = new Uint8Array(w * h * 4);
       for (let i = 0; i < w * h; i++) {
-        rgba[i * 4] = 255; rgba[i * 4 + 1] = 255; rgba[i * 4 + 2] = 255; rgba[i * 4 + 3] = tip.data[i];
+        rgba[i * 4] = 255; rgba[i * 4 + 1] = 255; rgba[i * 4 + 2] = 255; rgba[i * 4 + 3] = gray[i];
       }
     }
     if (Math.max(w, h) > limit) {

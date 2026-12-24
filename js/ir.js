@@ -7,10 +7,11 @@
  * 写出结果逐项比对，用来发现「有人改了 convert.js 的换算式但没同步这里」的漂移。
  * 它证明的是**两处实现一致**，不是「标定正确」——后者只能靠真机读数。
  */
-(function (root) {
+(/** @param {any} root */ function (root) {
   'use strict';
 
-  const ir = {};
+  /** @type {import('./types').BrushConvIR} */
+  const ir = /** @type {any} */ ({});
 
   /* ---------- 画世界的硬边界（与 convert.js 同值，改一处必须改两处，影子测试会拦） ---------- */
   ir.BRU_MIN_SPACING_PCT = 0.1;   // 间距下限，低于它按 0.1% 写（第351轮真机：界面最小显示 1%）
@@ -35,12 +36,19 @@
     textureDepth: [0, 1]
   };
 
+  /** @param {unknown} v @returns {number | undefined} */
   function num(v) { return (typeof v === 'number' && isFinite(v)) ? v : undefined; }
+  /** @param {number} v @param {number} lo @param {number} hi @returns {number} */
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  /** @param {number} v @param {[number, number]} r @returns {boolean} */
   function inRange(v, r) { return v >= r[0] && v <= r[1]; }
 
-  /* 角度归一化：只折 <0 或 >360，[0,360] 一律原样（含 360）。
-     与 convert.js 的 normAngle360 用法一致；写成独立函数是为了让「谁在哪一步折」有唯一答案。 */
+  /**
+   * 角度归一化：只折 <0 或 >360，[0,360] 一律原样（含 360）。
+   * 与 convert.js 的 normAngle360 用法一致；写成独立函数是为了让「谁在哪一步折」有唯一答案。
+   * @param {number | undefined} deg
+   * @returns {number | undefined}
+   */
   ir.normalizeAngle = function (deg) {
     const n = num(deg);
     if (n === undefined) return undefined;
@@ -48,8 +56,12 @@
     return ((n % 360) + 360) % 360;
   };
 
-  /* 间距：把「源值」翻译成物理量，并记录这次翻译用到了哪条约定。
-     返回 { pct, auto } —— auto=true 表示源是「自动间距」，pct 是按约定落到的值。 */
+  /**
+   * 间距：把「源值」翻译成物理量，并记录这次翻译用到了哪条约定。
+   * 返回 `{ pct, auto, notes }` —— `auto=true` 表示源是「自动间距」，`pct` 是按约定落到的值。
+   * @param {number | undefined} spacingPct
+   * @returns {import('./types').CanonicalSpacingResult}
+   */
   ir.canonicalSpacing = function (spacingPct) {
     const raw = num(spacingPct);
     const notes = [];
@@ -62,14 +74,25 @@
     return { pct: pct, auto: auto, notes: notes };
   };
 
-  /* 纹理亮度（f35）。非 BRU 源：51 + b*0.5（第362轮）；BRU 源/往返：原样。
-     fromBru 由调用方给，因为它取决于来源标记（_bruTexParams / _nativeTexFromBru）。 */
+  /**
+   * 纹理亮度（f35）。非 BRU 源：51 + b*0.5（第362轮）；BRU 源/往返：原样。
+   * fromBru 由调用方给，因为它取决于来源标记（_bruTexParams / _nativeTexFromBru）。
+   * @param {number | undefined} v
+   * @param {boolean} [fromBru]
+   * @returns {number}
+   */
   ir.canonicalBrightness = function (v, fromBru) {
     const n = num(v);
     if (n === undefined) return fromBru ? ir.NEUTRAL.brightness : ir.NEUTRAL.brightness;
     if (fromBru) return n;
     return clamp(51 + n * 0.5, 10, 100);
   };
+  /**
+   * 纹理对比度（f33）。非 BRU 源钳制到 [-100, 100]；BRU 源/往返保留原值。
+   * @param {number | undefined} v
+   * @param {boolean} [fromBru]
+   * @returns {number}
+   */
   ir.canonicalContrast = function (v, fromBru) {
     const n = num(v);
     if (n === undefined) return ir.NEUTRAL.contrast;
@@ -77,17 +100,37 @@
     return clamp(n, -100, 100);
   };
 
-  /* 纹理深度：IR 存的是**界面深度**（0=无、1=满），而画世界 f123 存 `1 − 界面深度`。 */
+  /**
+   * 纹理深度：IR 存的是界面深度（0=无、1=满），而画世界 f123 存 `1 − 界面深度`。
+   * @param {number | undefined} depth
+   * @returns {number | undefined}
+   */
   ir.depthToF123 = function (depth) { const n = num(depth); return n === undefined ? undefined : clamp(1 - n, 0, 1); };
+  /**
+   * 画世界 f123 转为界面纹理深度（`1 − f123`）。
+   * @param {number | undefined} f123
+   * @returns {number | undefined}
+   */
   ir.f123ToDepth = function (f123) { const n = num(f123); return n === undefined ? undefined : clamp(1 - n, 0, 1); };
 
-  /* 副色强度：IR 存**线性混合比**；画世界 f109 直出，Procreate 出口才做 ^(1/2.2)（第341/348轮）。 */
+  /**
+   * 副色强度：IR 存线性混合比；画世界 f109 直出，Procreate 出口才做 ^(1/2.2)（第341/348轮）。
+   * @param {number | undefined} v
+   * @returns {number}
+   */
   ir.canonicalSecondary = function (v) { const n = num(v); return n === undefined ? 0 : clamp(n, 0, 1); };
+  /**
+   * 线性副色强度转为 Procreate power-2.2 刻度。
+   * @param {number | undefined} v
+   * @returns {number}
+   */
   ir.secondaryToProcreate = function (v) { const n = ir.canonicalSecondary(v); return Math.pow(n, 1 / 2.2); };
 
-  /* ---------- 从「已解析的笔刷对象」读出规范值 ----------
-     只翻译**单位/口径**；不去猜引擎补偿（flow 的三条画世界补偿仍留在 convert.js，
-     这里把读到的 flow 原样带出并标 compensated，避免假装它是干净的物理值）。 */
+  /**
+   * 从已解析的笔刷对象读出规范物理量（仅翻译单位/口径，不做目标引擎补偿）。
+   * @param {import('./types').Brush | null | undefined} brush
+   * @returns {import('./types').CanonicalBrushIR | null}
+   */
   ir.fromBrush = function (brush) {
     if (!brush) return null;
     const fromBru = !!(brush.source === 'bru' || brush._bruTexParams || brush._nativeTexFromBru);
@@ -123,8 +166,11 @@
     };
   };
 
-  /* ---------- 规范值 → 画世界写出侧应有的数值（含钳位，不含补偿） ----------
-     给影子测试比对用；Phase 2 才会成为真正的 emit 路径。 */
+  /**
+   * 规范值 → 画世界写出侧应有的数值（含钳位，不含补偿），给影子测试比对用。
+   * @param {import('./types').CanonicalBrushIR | null | undefined} c
+   * @returns {import('./types').BruCanonicalNumbers | null}
+   */
   ir.toBruNumbers = function (c) {
     if (!c) return null;
     return {
@@ -137,10 +183,16 @@
     };
   };
 
-  /* ---------- 不变量检查 ---------- */
+  /**
+   * 不变量检查：校验规范物理量是否落在 IR 定义的量程内。
+   * @param {import('./types').CanonicalBrushIR | null | undefined} c
+   * @returns {import('./types').IRViolation[]}
+   */
   ir.violations = function (c) {
+    /** @type {import('./types').IRViolation[]} */
     const out = [];
     if (!c) return out;
+    /** @param {string} name @param {number | undefined} v @param {[number, number]} r */
     const chk = function (name, v, r) {
       if (num(v) === undefined) return;
       if (!inRange(v, r)) out.push({ field: name, value: v, range: r });
@@ -162,6 +214,10 @@
   // 已核对的 Photoshop 原生纹理 BlnM ID，非双笔刷枚举或跨格式默认值。
   // 原生 PAT 预设同时使用 charID 和长名，写回时保留原枚举拼写。
   const ABR_NATIVE_TEXTURE_MODE_IDS = new Set(['Hght', 'Sbtr', 'hardMix', 'linearHeight', 'linearBurn', 'CDdg']);
+  /**
+   * @param {string} value
+   * @returns {boolean}
+   */
   ir.hasNativeAbrTextureModeId = function (value) {
     return ABR_NATIVE_TEXTURE_MODE_IDS.has(value);
   };
@@ -185,7 +241,9 @@
     'lighten', 'screen', 'colorDodge', 'linearDodge', 'linearDodge', 'overlay',
     'softLight', 'hardLight', 'difference', 'exclusion', 'hardMix', 'divide'
   ]);
+  /** @type {Readonly<Record<string, number>>} */
   const DUAL_BLEND_CSP_INDEX = (function () {
+    /** @type {Record<string, number>} */
     const map = {};
     for (let i = 0; i < DUAL_BLEND_CSP_NAMES.length; i++) {
       const k = DUAL_BLEND_CSP_NAMES[i].toLowerCase();
@@ -193,11 +251,14 @@
     }
     return Object.freeze(map);
   })();
+  /** @type {Readonly<Record<string, number>>} */
   const DUAL_BLEND_BRU_INDEX = (function () {
+    /** @type {Record<string, number>} */
     const map = {};
     for (let i = 0; i < DUAL_BLEND_BRU_NAMES.length; i++) map[DUAL_BLEND_BRU_NAMES[i].toLowerCase()] = i;
     return Object.freeze(map);
   })();
+  /** @type {Readonly<Record<string, number>>} */
   const DUAL_BLEND_BRU_APPROX = Object.freeze({
     screen: 5,
     lineardodge: 6,
@@ -205,6 +266,7 @@
     hardlight: 7,
     softlight: 7
   });
+  /** @type {Readonly<Record<string, string>>} */
   const DUAL_BLEND_ALIASES = Object.freeze({
     nrml: 'normal', normal: 'normal',
     mltp: 'multiply', multiply: 'multiply',
@@ -225,6 +287,7 @@
     div: 'divide', divide: 'divide',
     lhgt: 'linearheight', hght: 'linearheight', linearheight: 'linearheight'
   });
+  /** @type {Readonly<Record<string, number>>} */
   const DUAL_BLEND_PROCREATE_CODES = Object.freeze({
     nrml: 0, normal: 0, mltp: 1, multiply: 1, scrn: 2, screen: 2,
     add: 3, lineardodge: 3, lddg: 3, lghn: 4, lighten: 4, excl: 5, xclu: 5, exclusion: 5,
@@ -239,12 +302,14 @@
   ]);
   // Photoshop 原生双笔的 BlnM 长名不是跨格式回退码。只有读取到的原值未改时才保留。
   const DUAL_BLEND_ABR_NATIVE_IDS = new Set(['hardMix', 'linearBurn', 'linearHeight', 'CDdg']);
+  /** @type {Readonly<Record<string, string>>} */
   const DUAL_BLEND_ABR_ENUMS = Object.freeze({
     normal: 'Nrml', darken: 'Drkn', multiply: 'Mltp', colorburn: 'CBrn', linearburn: 'lBrn',
     lighten: 'Lghn', screen: 'Scrn', colordodge: 'Cldg', lineardodge: 'Lddg', hardmix: 'hMix',
     overlay: 'Ovrl', softlight: 'SftL', hardlight: 'HrdL', difference: 'Diff', exclusion: 'Xclu',
     subtract: 'Sbtr', divide: 'div ', linearheight: 'hMix'
   });
+  /** @type {Readonly<Record<number, string>>} */
   const DUAL_BLEND_PROCREATE_BAKE = Object.freeze({
     0: 'nrml', 27: 'nrml', 28: 'nrml',
     1: 'mltp', 10: 'cbrn', 18: 'drkn', 19: 'drkn', 8: 'lbrn',
@@ -253,20 +318,25 @@
     11: 'ovrl', 22: 'ovrl', 23: 'ovrl', 24: 'ovrl', 12: 'hrdl', 17: 'sftl', 25: 'hmix',
     13: 'nrml', 14: 'nrml', 15: 'nrml', 16: 'nrml'
   });
+  /** @type {Readonly<Record<number, string>>} */
   const DUAL_BLEND_PROCREATE_BAKE_LEGACY = Object.freeze({ 1: 'mltp', 11: 'ovrl', 19: 'drkn' });
+  /** @type {Readonly<Record<string, string>>} */
   const DUAL_BLEND_CANONICAL_TO_BAKE = Object.freeze({
     normal: 'nrml', multiply: 'mltp', darken: 'drkn', linearburn: 'lbrn', colorburn: 'cbrn',
     screen: 'scrn', lineardodge: 'add', lighten: 'lghn', colordodge: 'cdiv', divide: 'div',
     subtract: 'sub', difference: 'diff', exclusion: 'excl', overlay: 'ovrl',
     hardlight: 'hrdl', softlight: 'sftl', hardmix: 'hmix'
   });
+  /** @param {string | number | null | undefined} value @returns {string} */
   function normalizeDualKey(value) {
     return String(value === undefined || value === null ? '' : value).toLowerCase().replace(/[^a-z]/g, '');
   }
+  /** @param {string | number | null | undefined} value @returns {string} */
   function canonicalDualBlendName(value) {
     const k = normalizeDualKey(value);
     return DUAL_BLEND_ALIASES[k] || k;
   }
+  /** @type {import('./types').DualBlendRegistry} */
   ir.DUAL_BLEND = Object.freeze({
     PROCREATE_NAMES: DUAL_BLEND_PROCREATE_NAMES,
     PROCREATE_UNMAPPED_BRU: DUAL_BLEND_PROCREATE_UNMAPPED_BRU,
@@ -345,7 +415,7 @@
     /* 单一事实源静态契约门：对象/数组字面量含任一模式词或 switch 含 ≥2 模式词即检出，仅放行精确 file:hash64 白名单 */
     TABLE_SIGNATURES: Object.freeze([
       'abr.js:99e934e9d2b6c1e2',            // BLNM_MODES（PS 纹理混合白名单）
-      'convert.js:05f096727bc3a819',        // pcToPs（纹理混合模式映射）
+      'export-abr.js:05f096727bc3a819',     // pcToPs（纹理混合模式映射）
       'procreate.js:2c2fc0820a18fa62',      // psMap（纹理混合模式映射）
       'convert-report.js:634b22a06366e8fc', // 报告中文名称表
       'convert-report.js:567f20b41fec080c', // 报告中文名称表
@@ -362,6 +432,7 @@
       const strRe = new RegExp('([\'"])(' + WORDS + ')\\1', 'i');
       const keyRe = new RegExp('(?:^|[{,\\s])(' + WORDS + ')\\s*:', 'i');
       const swRe = new RegExp('([\'"])(' + WORDS + ')\\1', 'gi');
+      /** @param {string} s */
       function hash64(s) {
         let h1 = 0x811c9dc5 >>> 0, h2 = 0x01000193 >>> 0;
         for (let i = 0; i < s.length; i++) {
@@ -371,6 +442,7 @@
         }
         return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
       }
+      /** @type {Record<string, boolean>} */
       const allow = {};
       const sigs = extraSignatures || this.TABLE_SIGNATURES || [];
       for (let a = 0; a < sigs.length; a++) allow[sigs[a]] = true;
@@ -401,6 +473,7 @@
   });
 
   /* ibisPaint 14.1.8 实测标定画布混合模式（第702-703轮6档 + 第715-719轮18档，共24档，仅收录原生实测枚举，不外推） */
+  /** @type {Record<string, number>} */
   const IBIS_BLEND_TO_CODE = {
     normal: 0,
     add: 1, linear_dodge: 1, lineardodge: 1, plus: 1,
@@ -427,6 +500,7 @@
     vivid_light: 42, vividlight: 42,
     hard_mix: 43, hardmix: 43
   };
+  /** @type {Record<number, string>} */
   const IBIS_CODE_TO_BLEND = {
     0: 'normal',
     1: 'add',
@@ -453,6 +527,7 @@
     42: 'vividLight',
     43: 'hardMix'
   };
+  /** @type {import('./types').IbisBlendRegistry} */
   ir.IBIS_BLEND = Object.freeze({
     toCode: function (name) {
       const k = String(name || '').toLowerCase().replace(/[\s-]+/g, '');

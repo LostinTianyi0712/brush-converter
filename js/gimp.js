@@ -194,7 +194,7 @@
   function pixelsOf(brush) {
     const tip = brush && brush.tip;
     if (!tip) throw new Error('该笔刷没有笔尖图像');
-    if (tip.data && tip.w > 0 && tip.h > 0) return { w: tip.w, h: tip.h, bpp: 1, data: tip.data };
+    if (tip.data && tip.w > 0 && tip.h > 0) return { w: tip.w, h: tip.h, bpp: 1, data: util.tipGray8(tip) || tip.data };
     if (tip.rgba && tip.w > 0 && tip.h > 0) {
       /* 只有**源本身就是彩色 GBR/GIH**（_rawGbrBpp===4）才保留 RGBA；其余一律按笔尖蒙版写灰度——
          这是项目既有约定（GIMP 里落笔用前景色而不是笔刷自带颜色），不能按像素是否带色自动升级。 */

@@ -5,7 +5,7 @@
   "use strict";
 
   function create(deps) {
-    const { ir, hsjModel, sampleBilinear, grainValue, textureGray } = deps;
+    const { ir, hsjModel, util, sampleBilinear, grainValue, textureGray } = deps;
     function isProcreateUiPresetSize(v) {
       return hsjModel.isProcreateUiPresetSize(v);
     }
@@ -142,12 +142,13 @@
       if (!d || !tip || !tip.rgba) return tip;
       if (!d.rgba && !d.data) return tip;
       const info = brush.dualBrush || {};
-      const bpp = d.bpp || 1;
+      const dGray = !d.rgba && d.data && util && util.tipGray8 ? util.tipGray8(d) : d.data;
+      const bpp = !d.rgba && dGray !== d.data ? 1 : (d.bpp || 1);
       const raw = function (x, y) {
         const o = y * d.w + x;
         if (d.rgba) return d.rgba[o * 4 + 3] / 255;
-        if (bpp >= 3) return (d.data[o * bpp] + d.data[o * bpp + 1] + d.data[o * bpp + 2]) / 3 / 255;
-        return d.data[o] / 255;
+        if (bpp >= 3) return (dGray[o * bpp] + dGray[o * bpp + 1] + dGray[o * bpp + 2]) / 3 / 255;
+        return dGray[o] / 255;
       };
       const w = tip.w, h = tip.h;
       const out = new Uint8Array(w * h * 4);
@@ -184,7 +185,7 @@
       const flipX = !!info.flipX, flipY = !!info.flipY, invert = !!info.flip;
       const cx = w / 2, cy = h / 2;
       const dw = d.w, dh = d.h;
-      const dRgba = d.rgba || null, dData = d.data || null;
+      const dRgba = d.rgba || null, dData = dGray || null;
       const tipRgba = tip.rgba;
       // ang 恒为 0：u 只依赖 px，v 只依赖 py，提前映射整行/整列坐标避免每像素做除法与三角函数
       const sxMap = new Int32Array(w);

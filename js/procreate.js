@@ -227,9 +227,8 @@
   function tipAlongSpanRatio(tip, angleDeg) {
     if (!tip || !(tip.w > 0) || !(tip.h > 0)) return 1;
     const w = tip.w, h = tip.h;
-    const rgba = tip.rgba, data = tip.data;
+    const rgba = tip.rgba, data = rgba ? null : util.tipGray8(tip);
     if (!rgba && !data) return 1;
-    const bpp = tip.bpp || 1;
     const thr = PROCREATE_CALIB.ALPHA_BBOX_THRESHOLD;
     let minX = w, maxX = -1, minY = h, maxY = -1;
     const step = (w >= 512 || h >= 512) ? 2 : 1;
@@ -237,7 +236,7 @@
       const row = y * w;
       for (let x = 0; x < w; x += step) {
         const idx = row + x;
-        const a = rgba ? rgba[idx * 4 + 3] : (bpp >= 3 ? Math.max(data[idx * bpp], data[idx * bpp + 1], data[idx * bpp + 2]) : data[idx]);
+        const a = rgba ? rgba[idx * 4 + 3] : data[idx];
         if (a > thr) {
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
@@ -1567,10 +1566,11 @@
     if (!tip) return synthRoundTip(brush, 256, opts);
     if (tip.rgba) return fixedTipFlip({ w: tip.w, h: tip.h, rgba: tip.rgba }, brush);
     if (tip.data) {
-      const w = tip.w, h = tip.h, bpp = tip.bpp || 1;
+      const w = tip.w, h = tip.h;
+      const gray = util.tipGray8(tip);
       const rgba = new Uint8Array(w * h * 4);
       for (let i = 0; i < w * h; i++) {
-        const a = bpp === 2 ? tip.data[i * 2] : tip.data[i];
+        const a = gray[i];
         rgba[i * 4] = 255; rgba[i * 4 + 1] = 255; rgba[i * 4 + 2] = 255; rgba[i * 4 + 3] = a;
       }
       return fixedTipFlip({ w, h, rgba }, brush);

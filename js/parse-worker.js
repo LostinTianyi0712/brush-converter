@@ -11,7 +11,7 @@ var CORE = [
   'gimp.js', 'kritaPreview.js', 'kritaPresetTemplate.js', 'kritaPresetTemplatePencil.js', 'sai2.js', 'sai2read.js', 'sai2dat.js', 'sai2settings.js', 'mypaint.js', 'krita.js',
   'jpeg.js', 'jpegEncode.js', 'genericbrush.js', 'ibispaint.js', 'painterlib.js',
   'abrUuidPool.js', 'abrPatternTemplate.js', 'pat.js', 'patRead.js', 'abr.js', 'tplTemplate.js', 'tpl.js',
-  'procreate.js', 'bru.js', 'hsj-textures-lib.js', 'tip-bake.js', 'convert-report.js', 'convert.js', 'update.js'
+  'procreate.js', 'bru.js', 'hsj-textures-lib.js', 'tip-bake.js', 'convert-report.js', 'export-csp.js', 'export-gopaint.js', 'export-procreate.js', 'export-bru.js', 'export-abr.js', 'export-formats.js', 'parse-pipeline.js', 'export-bru-pack.js', 'convert.js', 'update.js'
 ];
 
 var loaded = false;

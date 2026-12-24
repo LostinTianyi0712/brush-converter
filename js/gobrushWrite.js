@@ -54,10 +54,11 @@
     if (tip && tip.rgba) return { w: tip.w, h: tip.h, rgba: tip.rgba };
     if (tip && tip.data) {
       const w = tip.w, h = tip.h;
+      const gray = util.tipGray8(tip) || tip.data;
       const rgba = new Uint8Array(w * h * 4);
       for (let i = 0; i < w * h; i++) {
         rgba[i * 4] = 255; rgba[i * 4 + 1] = 255; rgba[i * 4 + 2] = 255;
-        rgba[i * 4 + 3] = tip.data[i];
+        rgba[i * 4 + 3] = gray[i];
       }
       return { w: w, h: h, rgba: rgba };
     }

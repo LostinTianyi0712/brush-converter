@@ -56,7 +56,7 @@
      方块。与 sai2read.decodeImage 对无 alpha 掩码 PNG 的处理保持一致。 */
   function tipGray(tip) {
     if (!tip) return null;
-    if (tip.data) return { w: tip.w, h: tip.h, data: tip.data };
+    if (tip.data) return { w: tip.w, h: tip.h, data: util.tipGray8(tip) || tip.data };
     if (!tip.rgba) return null;
     const w = tip.w, h = tip.h, n = w * h, rgba = tip.rgba, g = new Uint8Array(n);
     let aMin = 255, aMax = 0, rMin = 255, rMax = 0;

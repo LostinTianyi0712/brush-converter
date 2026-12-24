@@ -251,7 +251,7 @@
   /* Supported native tile layouts (Parameter[4,6,8,10,12]); coverage is always the
      first 65536-byte plane of a 256x256 tile.
        33/4/65536/1024/256 : coverage + 4 colour planes (colour must be empty)
-       17/1/65536/256/256  : coverage + 1 secondary plane (verified: plane 0 = coverage)
+       17/1/65536/256/256  : coverage + grayscale (black/white BrushPattern)
         1/0/0/0/256        : coverage only */
   function tileBytes(p){
     if(p[4]===33&&p[6]===4&&p[8]===65536&&p[10]===1024&&p[12]===256)return 327680;
@@ -275,6 +275,7 @@
     const raw0=tileBytes(p);
     if(attr.position()!==attr.length||bx!==Math.ceil(w/256)||by!==Math.ceil(h/256)||!raw0)throw Error('Unsupported raster layout');
     const mask=new Uint8Array(w*h),r=reader(row.BlockData),statuses=[],checks=[],sizes=[];let presentCount=0;
+    const gray=raw0===131072?new Uint8Array(w*h):null;
     for(let i=0;i<bx*by;i++){
       const start=r.position(),size=r.u32();
       if(r.name()!=='BlockDataBeginChunk'||r.u32()!==i||r.u32()!==raw0||r.u32()!==256||r.u32()!==256)throw Error('Invalid raster block');
@@ -289,7 +290,12 @@
         // Coloured layers need colour semantics; do not silently discard RGB.
         for(let c=65536;c<raw.length&&raw0===327680;c++)if(raw[c])throw Error('Coloured raster is not supported');
         const left=(i%bx)*256,top=Math.floor(i/bx)*256;
-        for(let y=0;y<Math.min(256,h-top);y++)mask.set(raw.subarray(y*256,y*256+Math.min(256,w-left)),(top+y)*w+left);
+        const width=Math.min(256,w-left);
+        for(let y=0;y<Math.min(256,h-top);y++){
+          const offset=y*256,dest=(top+y)*w+left;
+          mask.set(raw.subarray(offset,offset+width),dest);
+          if(gray)gray.set(raw.subarray(65536+offset,65536+offset+width),dest);
+        }
         sum=adler(framed);
       }
       if(r.name()!=='BlockDataEndChunk'||r.position()-start!==size)throw Error('Invalid raster record size');
@@ -302,7 +308,7 @@
     });
     const expected=[12,bx*by,4].concat(sizes),actual=sections.BlockSize||[];
     if(r.position()!==r.length||expected.length!==actual.length||expected.some(function(v,i){return v!==actual[i];}))throw Error('Invalid raster size table');
-    return {w:w,h:h,mask:mask,present:presentCount};
+    return {w:w,h:h,mask:mask,gray:gray,present:presentCount};
   }
   /* Row choice: a row that actually carries tiles wins (self-made MainId 7 first,
      then the largest); an all-empty MainId 7 raster is a legitimately empty tip. */
@@ -406,7 +412,7 @@
       rows=scanRows(util.concat([lead].concat(chunks.slice(1).map(function(c){return c.data;}))));
     }else throw Error('Encrypted material');
     const image=pickRaster(rows);
-    return {w:image.w,h:image.h,mask:image.mask};
+    return {w:image.w,h:image.h,mask:image.mask,gray:image.gray};
   }
   function referencePath(blob){
     if(!(blob instanceof Uint8Array)||blob.length<16||util.u32(blob,0)!==8||util.u32(blob,4)<1)return null;

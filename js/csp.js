@@ -428,6 +428,23 @@
     return params;
   }
 
+  // 单色笔尖无法单独画出 CSP 副色。仅把黑白图案的白色细节折入透明度，
+  // 忽略透明区的白底数据，保留单色（包括全白）笔尖和纸纹的原始覆盖率。
+  function patternAlpha(image) {
+    const { mask, gray } = image;
+    if (!gray) return mask;
+    let black = false, white = false;
+    for (let i = 0; i < mask.length && !(black && white); i++) {
+      if (!mask[i]) continue;
+      if (gray[i] === 0) black = true;
+      if (gray[i] === 255) white = true;
+    }
+    if (!black || !white) return mask;
+    const alpha = new Uint8Array(mask.length);
+    for (let i = 0; i < mask.length; i++) alpha[i] = Math.round(mask[i] * (255 - gray[i]) / 255);
+    return alpha;
+  }
+
   function parseSut(bytes, fileName, options) {
     const warnings = [];
     const db = sqlite.read(bytes);
@@ -453,14 +470,15 @@
         const xmlFile = files.filter(function(f){return /layerData\.xml$/i.test(f.name);})[0];
         if (xmlFile) {
           const xmlText = util.utf8Decode(xmlFile.data);
-          if (/<data>\s*BrushPattern\s*<\/data>/i.test(xmlText)) entry.role = 'pattern';
-          else if (/<data>\s*PaperTexture\s*<\/data>/i.test(xmlText)) entry.role = 'texture';
+          if (/<data\b[^>]*>\s*BrushPattern\s*<\/data>/i.test(xmlText)) entry.role = 'pattern';
+          else if (/<data\b[^>]*>\s*PaperTexture\s*<\/data>/i.test(xmlText)) entry.role = 'texture';
         }
         const layer = files.filter(function(f){return /data\/material(?:_\d+)?\.layer$/i.test(f.name);})[0];
         if (layer && cspMaterial) {
           try {
             const image = cspMaterial.read(layer.data), rgba = new Uint8Array(image.w*image.h*4);
-            for(let i=0;i<image.mask.length;i++){rgba[i*4]=rgba[i*4+1]=rgba[i*4+2]=255;rgba[i*4+3]=image.mask[i];}
+            const alpha = entry.role === 'pattern' ? patternAlpha(image) : image.mask;
+            for(let i=0;i<alpha.length;i++){rgba[i*4]=rgba[i*4+1]=rgba[i*4+2]=255;rgba[i*4+3]=alpha[i];}
             entry.tip = {w:image.w,h:image.h,rgba:rgba};
             entry.mask = {w:image.w,h:image.h,mode:1,data:image.mask};
           } catch(e) { /* Explicit preview fallback for encrypted/unsupported data. */ }

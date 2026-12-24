@@ -346,11 +346,15 @@
     const n = size || 30;
     const rgba = new Uint8Array(n * n * 4);
     const src = tip.rgba, sw = tip.w, sh = tip.h;
+    // 非正方形笔尖（如细长条、扁刷）等比居中放入方形 nib，保留长宽比不再强行拉伸。
+    const side = Math.max(sw, sh);
+    const ox = (side - sw) / 2, oy = (side - sh) / 2;
     for (let y = 0; y < n; y++) {
+      const sy = Math.floor((y + 0.5) * side / n - oy);
       for (let x = 0; x < n; x++) {
-        const sx = Math.min(sw - 1, Math.floor(x * sw / n));
-        const sy = Math.min(sh - 1, Math.floor(y * sh / n));
-        const a = src[(sy * sw + sx) * 4 + 3] / 255;
+        const sx = Math.floor((x + 0.5) * side / n - ox);
+        const a = (sx >= 0 && sx < sw && sy >= 0 && sy < sh)
+          ? src[(sy * sw + sx) * 4 + 3] / 255 : 0;
         const v = Math.round(220 - 220 * a);
         const o = (y * n + x) * 4;
         rgba[o] = v; rgba[o + 1] = v; rgba[o + 2] = v; rgba[o + 3] = 255;

@@ -990,7 +990,9 @@
   m.inferSquareTip = function (brush, opts, isBinarySquareTip) {
     if (brush.bruSquareTip !== undefined) return !!brush.bruSquareTip;
     if (brush.source === 'bru' || (opts && opts.fidelity === false)) return false;
-    return isBinarySquareTip(brush.tip) || m.isBlankSquareBundledShape(brush);
+    const hardRect = !brush.tip && brush.maskType === 'rect' &&
+      (brush.hardness === undefined || brush.hardness >= 0.99);
+    return isBinarySquareTip(brush.tip) || m.isBlankSquareBundledShape(brush) || hardRect;
   };
 
   /* ---------- 纹理统计、低方差拉伸、无缝程序化纸纹与颗粒层路由 ---------- */

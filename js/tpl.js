@@ -123,11 +123,12 @@
         for(const sample of entries){
           const tip=sample.tip;if(!tip||!tip.data||!sample.uuid)throw Error('TPL 笔尖图像无法解码');
           const w=tip.w,h=tip.h;
+          const gray8=u.tipGray8(tip)||tip.data;
           const short=n=>Uint8Array.of(n>>>8,n&255);
           // Old header: UUID + 16-bit top/left/bottom/right + depth.
           const head=cat([text('$'+sample.uuid),be(0),short(h),short(w),short(8)]);
           const rect=cat([be(0),be(0),be(h),be(w),short(8),Uint8Array.of(1)]);
-          const body=cat([head,rect,abr.rleEncode(tip.data,w,h)]);
+          const body=cat([head,rect,abr.rleEncode(gray8,w,h)]);
           samples.push(cat([be(body.length),body,new Uint8Array((4-(body.length%4))%4)]));
         }
         resourcesOut.push(block('tpbd',cat(samples)));

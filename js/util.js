@@ -1,24 +1,33 @@
 /* BrushConv core utilities (browser + node) */
-(function (root) {
+(/** @param {any} root */ function (root) {
   'use strict';
   const BC = root.BC = root.BC || {};
 
+  /** @returns {boolean} */
   function isNode() {
     return typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
   }
 
-  const u = {};
+  /** @type {import('./types').BrushConvUtil} */
+  const u = /** @type {any} */ ({});
 
   u.isNode = isNode;
 
   /* ---------- byte helpers ---------- */
+  /** @param {Uint8Array} b @param {number} o @returns {number} */
   u.u16 = function (b, o) { return (b[o] << 8) | b[o + 1]; };
+  /** @param {Uint8Array} b @param {number} o @returns {number} */
   u.i16 = function (b, o) { const v = u.u16(b, o); return v >= 0x8000 ? v - 0x10000 : v; };
+  /** @param {Uint8Array} b @param {number} o @returns {number} */
   u.u32 = function (b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; };
+  /** @param {Uint8Array} b @param {number} o @returns {number} */
   u.i32 = function (b, o) { return (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]; };
+  /** @param {Uint8Array} b @param {number} o @returns {number} */
   u.f32 = function (b, o) { return new DataView(b.buffer, b.byteOffset + o, 4).getFloat32(0, true); };
+  /** @param {Uint8Array} b @param {number} o @returns {number} */
   u.f64 = function (b, o) { return new DataView(b.buffer, b.byteOffset + o, 8).getFloat64(0, false); };
 
+  /** @param {Iterable<Uint8Array>} chunks @returns {Uint8Array} */
   u.concat = function (chunks) {
     let len = 0;
     for (const c of chunks) len += c.length;
@@ -28,6 +37,7 @@
     return out;
   };
 
+  /** @param {Uint8Array} b @param {number} o @param {number} n @returns {string} */
   u.ascii = function (b, o, n) {
     let s = '';
     for (let i = 0; i < n && o + i < b.length; i++) s += String.fromCharCode(b[o + i]);
@@ -35,12 +45,14 @@
   };
 
   const HEX_TABLE = Array.from({ length: 256 }, function (_, i) { return (i < 16 ? '0' : '') + i.toString(16); });
+  /** @param {Uint8Array} b @returns {string} */
   u.toHex = function (b) {
     let s = '';
     for (let i = 0; i < b.length; i++) s += HEX_TABLE[b[i]];
     return s;
   };
 
+  /** @param {string} s @returns {Uint8Array} */
   u.fromHex = function (s) {
     const n = s.length >> 1, out = new Uint8Array(n);
     for (let i = 0; i < n; i++) out[i] = parseInt(s.substr(i * 2, 2), 16);
@@ -48,8 +60,11 @@
   };
 
   /* ---------- utf8 ---------- */
+  /** @type {TextEncoder | null} */
   let _utf8Enc = null;
+  /** @type {TextDecoder | null} */
   let _utf8Dec = null;
+  /** @param {string} s @returns {Uint8Array} */
   u.utf8Encode = function (s) {
     if (typeof TextEncoder !== 'undefined') {
       if (!_utf8Enc) _utf8Enc = new TextEncoder();
@@ -70,6 +85,7 @@
     return new Uint8Array(out);
   };
 
+  /** @param {Uint8Array} b @param {number} [start] @param {number} [end] @returns {string} */
   u.utf8Decode = function (b, start, end) {
     start = start || 0; end = end === undefined ? b.length : end;
     const slice = b.subarray(start, end);
@@ -94,7 +110,9 @@
   };
 
   /* ---------- crc32 / md5 ---------- */
+  /** @type {Int32Array | null} */
   let crcTable = null;
+  /** @param {Uint8Array} bytes @param {number} [start] @param {number} [end] @returns {number} */
   u.crc32 = function (bytes, start, end) {
     start = start || 0; end = end === undefined ? bytes.length : end;
     if (!crcTable) {
@@ -123,13 +141,17 @@
     return (crc ^ -1) >>> 0;
   };
 
+  /** @type {any} */
   let _nodeCrypto = undefined;
+  /** @type {Uint32Array | null} */
   let _md5K = null;
   // 每轮四步后寄存器顺序复原。位移量用常量，避开每一步的分支和查表。
+  /** @param {number} a @param {number} b @param {number} f @param {number} word @param {number} k @param {number} shift @returns {number} */
   function md5Step(a, b, f, word, k, shift) {
     const sum = (a + f + word + k) | 0;
     return (b + ((sum << shift) | (sum >>> (32 - shift)))) | 0;
   }
+  /** @param {any} bytes @returns {string} */
   u.md5 = function (bytes) {
     if (isNode()) {
       if (_nodeCrypto === undefined) {
@@ -143,6 +165,7 @@
       for (let i = 0; i < 64; i++) _md5K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
     }
     // 完整分组直接读原视图，只为最后一至两个分组分配填充空间。
+    // @ts-ignore -- ArrayBuffer.isView 会收窄为 ArrayBufferView；DataView.BYTES_PER_ELEMENT 为 undefined，不等 1 时走新 Uint8Array 视图
     if (!ArrayBuffer.isView(bytes) || bytes.BYTES_PER_ELEMENT !== 1) bytes = new Uint8Array(bytes);
     const msgLen = bytes.length, full = msgLen - msgLen % 64;
     const tail = new Uint8Array(msgLen - full < 56 ? 64 : 128);
@@ -194,6 +217,7 @@
   };
 
   /* ---------- ids ---------- */
+  /** @param {Uint8Array} bytes @returns {string} */
   function b64url(bytes) {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     let out = '';
@@ -209,6 +233,7 @@
     return out;
   }
 
+  /** @param {number} n @returns {Uint8Array} */
   u.randomBytes = function (n) {
     const b = new Uint8Array(n);
     if (root.crypto && root.crypto.getRandomValues) root.crypto.getRandomValues(b);
@@ -217,18 +242,30 @@
     return b;
   };
 
+  /** @returns {string} */
   u.uid = function () { return b64url(u.randomBytes(16)); };
 
   /* ---------- byte reader ---------- */
+  /**
+   * 顺序字节读取器。
+   * @constructor
+   * @param {Uint8Array} bytes
+   * @param {number} [pos]
+   */
   function Reader(bytes, pos) {
+    /** @type {Uint8Array} */
     this.b = bytes;
+    /** @type {number} */
     this.p = pos || 0;
+    /** @type {DataView} */
     this.dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
   Reader.prototype = {
     eof: function () { return this.p >= this.b.length; },
     left: function () { return this.b.length - this.p; },
+    /** @param {number} p */
     seek: function (p) { this.p = p; return this; },
+    /** @param {number} n */
     skip: function (n) { this.p += n; return this; },
     u8: function () { return this.b[this.p++]; },
     u16: function () { const v = this.dv.getUint16(this.p, false); this.p += 2; return v; },
@@ -237,28 +274,43 @@
     i32: function () { const v = this.dv.getInt32(this.p, false); this.p += 4; return v; },
     f32: function () { const v = this.dv.getFloat32(this.p, true); this.p += 4; return v; },
     f64be: function () { const v = this.dv.getFloat64(this.p, false); this.p += 8; return v; },
+    /** @param {number} n */
     bytes: function (n) { const v = this.b.subarray(this.p, this.p + n); this.p += n; return v; },
+    /** @param {number} n */
     str: function (n) { const v = u.ascii(this.b, this.p, n); this.p += n; return v; }
   };
-  u.Reader = Reader;
+  u.Reader = /** @type {any} */ (Reader);
 
   /* ---------- misc ---------- */
+  /** @param {number} v @param {number} a @param {number} b @returns {number} */
   u.clamp = function (v, a, b) { return Math.max(a, Math.min(b, v)); };
 
   // Export-scoped pixel hash cache: only active during a single export call
   // so in-place pixel edits between calls are always detected.
+  /** @type {WeakMap<ArrayBufferView, string> | null} */
   u._pixelHashCache = null;
+  /**
+   * @template T
+   * @param {() => T} fn
+   * @param {WeakMap<ArrayBufferView, string>} [cache]
+   * @returns {T}
+   */
   u.withPixelHashCache = function (fn, cache) {
     if (u._pixelHashCache) return fn();
     u._pixelHashCache = cache || new WeakMap();
     try { return fn(); } finally { u._pixelHashCache = null; }
   };
 
-  // Compare editable brush content, including nested curves and in-place pixel
-  // edits. Raw containers/bookkeeping are excluded to avoid hashing whole packs.
-  // The resulting string also survives Worker structured-clone boundaries.
+  /**
+   * 比较可编辑笔刷内容（含嵌套曲线与像素原位修改），排除 `_` 内部容器与前端预览勾选状态。
+   * 返回字符串可安全跨 Worker 结构化克隆边界。
+   * @param {import('./types').Brush | Record<string, unknown>} brush
+   * @param {WeakMap<ArrayBufferView, string> | null} [initialPixelHashes]
+   * @returns {string}
+   */
   u.brushFingerprint = function (brush, initialPixelHashes) {
     const pixelCache = initialPixelHashes || u._pixelHashCache;
+    /** @param {any} v @returns {any} */
     function value(v) {
       if (!v || typeof v !== 'object') return v;
       if (ArrayBuffer.isView(v)) {
@@ -271,6 +323,7 @@
       }
       if (v instanceof ArrayBuffer) return ['buffer', v.byteLength, u.md5(new Uint8Array(v))];
       if (Array.isArray(v)) return v.map(value);
+      /** @type {Record<string, unknown>} */
       const out = {};
       Object.keys(v).sort().forEach(function (key) {
         // The app adds selection/preview state after parsing. Nested enabled
@@ -283,6 +336,7 @@
     return JSON.stringify(value(brush));
   };
 
+  /** @param {number} n @returns {string} */
   u.fmtSize = function (n) {
     if (n < 1024) return n + ' B';
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
@@ -295,8 +349,13 @@
      带扩展名一样无效（CON.txt、CON.tar.gz 都打不开）。 */
   u.WIN_RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(\..*)?$/i;
 
-  /* UTF-16 安全截断：不留孤立代理。emoji 名字按码元直接 slice 会切出半个代理对，
-     写进文件名/XML 都是非法序列（第189轮 P3：krita.js 把代理对按码元写成实体）。 */
+  /**
+   * UTF-16 安全截断：不留孤立代理。emoji 名字按码元直接 slice 会切出半个代理对，
+   * 写进文件名/XML 都是非法序列（第189轮 P3：krita.js 把代理对按码元写成实体）。
+   * @param {any} s
+   * @param {number} max
+   * @returns {string}
+   */
   u.cutUtf16 = function (s, max) {
     s = String(s == null ? '' : s);
     if (!(max > 0) || s.length <= max) return s;
@@ -306,13 +365,14 @@
     return out;
   };
 
-  /* 落到磁盘上的基名（不含扩展名）。只处理「作为文件名必然非法/会被静默改写」的部分：
-     非法字符、控制字符、零宽与双向隔离字符、尾随点/空格、Windows 保留设备名、超长。
-     **不负责**格式内部的笔刷名清洗——内部名该保留什么字符是格式的事，两件事不能混。
-       opts.illegal   非法字符替换成什么（默认空格；SAI2 历史上用下划线）
-       opts.collapse  是否折叠连续空白（默认 true）
-       opts.maxLen    基名上限（默认 60）
-       opts.fallback  清空后的兜底名（默认 'brush'） */
+  /**
+   * 落到磁盘上的基名（不含扩展名）。只处理「作为文件名必然非法/会被静默改写」的部分：
+   * 非法字符、控制字符、零宽与双向隔离字符、尾随点/空格、Windows 保留设备名、超长。
+   * 不负责格式内部的笔刷名清洗——内部名该保留什么字符是格式的事，两件事不能混。
+   * @param {unknown} name
+   * @param {import('./types').FileBaseOptions} [opts]
+   * @returns {string}
+   */
   u.fileBase = function (name, opts) {
     opts = opts || {};
     const illegal = opts.illegal === undefined ? ' ' : opts.illegal;
@@ -342,11 +402,15 @@
     return n;
   };
 
-  // 一次导出独享一组名称。只裁叶子基名，不裁路径、扩展名和编号。
-  // 编号进位时可用前缀会缩短；按实际前缀和后缀宽度记录游标，
-  // 让不同长名截出相同前缀时也不用反复从 2 扫描，同时仍避开原有的 (2) 等名字。
+  /**
+   * 一次导出独享一组名称。只裁叶子基名，不裁路径、扩展名和编号。
+   * @param {number} limit
+   * @param {import('./types').ExportNamerOptions} [opts]
+   * @returns {import('./types').ExportNamer}
+   */
   u.createExportNamer = function (limit, opts) {
     const used = new Set(), cursors = new Map();
+    /** @param {string} name */
     const fold = name => name.normalize('NFC').toLowerCase();
     const reserved = opts && opts.reserved;
     const underscore = opts && opts.underscore;
@@ -384,7 +448,11 @@
     };
   };
 
-  // 导出界面的派生文件名：用户起的普通笔名不匹配扩展名时不作特殊处理。
+  /**
+   * 导出界面的派生文件名：用户起的普通笔名不匹配扩展名时不作特殊处理。
+   * @param {Set<string>} [reserved]
+   * @returns {import('./types').OutputFileNamer}
+   */
   u.createOutputFileNamer = function (reserved) {
     const next = u.createExportNamer(120, { reserved });
     return function (base, ext) {
@@ -392,6 +460,48 @@
         : ext === '.png' ? /_纹理$/.exec(base) : ext === '/' ? /_优动漫SUT$/.exec(base) : null;
       return tag ? next(base.slice(0, -tag[0].length), ext, tag[0]) : next(base, ext);
     };
+  };
+
+  /**
+   * Photoshop 16-bit ABR/channel samples use 0..32768 (0x8000 = 100%).
+   * If any sample exceeds 32768 (non-PS full-range 0..65535), scale by 65535 instead.
+   * @param {Uint8Array} data
+   * @param {number} count
+   * @returns {Uint8Array}
+   */
+  u.decode16BitGray = function (data, count) {
+    const out = new Uint8Array(count);
+    let maxVal = 0;
+    for (let i = 0; i < count; i++) {
+      const v = (data[i * 2] << 8) | data[i * 2 + 1];
+      if (v > maxVal) maxVal = v;
+    }
+    const denom = maxVal > 32768 ? 65535 : 32768;
+    for (let i = 0; i < count; i++) {
+      const v = (data[i * 2] << 8) | data[i * 2 + 1];
+      out[i] = Math.min(255, Math.round((v * 255) / denom));
+    }
+    return out;
+  };
+
+  /**
+   * 将任意位深笔尖图像规范化为 8-bit 灰度缓冲区。
+   * @param {import('./types').BrushImage | null | undefined} tip
+   * @returns {Uint8Array | null}
+   */
+  u.tipGray8 = function (tip) {
+    if (!tip || !tip.data || !(tip.w > 0) || !(tip.h > 0)) return null;
+    const n = tip.w * tip.h, bpp = tip.bpp || 1;
+    if (bpp === 1 && tip.data.length >= n) return tip.data;
+    if (bpp === 2 && tip.data.length >= n * 2) return u.decode16BitGray(tip.data, n);
+    if (bpp >= 3 && tip.data.length >= n * bpp) {
+      const out = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        out[i] = Math.round((tip.data[i * bpp] + tip.data[i * bpp + 1] + tip.data[i * bpp + 2]) / 3);
+      }
+      return out;
+    }
+    return tip.data;
   };
 
   if (isNode()) module.exports = u;
