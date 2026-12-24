@@ -1061,9 +1061,7 @@
   const PC_GRAIN_HEADER = 12;
   const PC_GRAIN_ASSET_MAX = 32 * 1024 * 1024;
   /* 【第348轮（作者：Lead）】独立的极简标记 chunk：只存「源无 Shape.png」这类**事实**，
-     不存任何图像，体积几十字节。它不受 `opts.procreateGrainBridge` 影响——那个开关控制的是
-     grain 原图备份（缪斯之梦 74MB），而这一条只是让「精简版」也能在回写时知道源本来没有 Shape，
-     不至于凭空补一个合成硬圆把笔尖改硬。 */
+     不存任何图像，体积几十字节。 */
   const PC_MARK_CHUNK = 'bcMK';
   const PC_MARK_MAX = 1024;
 
@@ -1903,7 +1901,7 @@
       procreate.dualBlendCodes[String(mode).toLowerCase().replace(/[^a-z]/g, '')] || 0;
   }
   function allowNativeProcreateRestore(opts) {
-    return opts.fidelity !== false && !opts.forceRebuild && !opts.noTextureBake && opts.procreateGrainBridge !== false &&
+    return opts.fidelity !== false && !opts.forceRebuild && !opts.noTextureBake &&
       opts.pressure === undefined && !(opts.spacingOverride > 0) && (opts.sizeScale === undefined || opts.sizeScale === 1) &&
       !(opts.fgBgDyn > 0) && opts.grainBake !== false && opts.grainMode !== 'tip' &&
       ['scatter','textureDepth','minSizeRatio','minOpacityRatio','flowPct','pressureCurve','pressureCurves','prop18'].every(k => opts[k] === undefined);
@@ -3151,5 +3149,4 @@
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { convert: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
-
 

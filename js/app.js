@@ -2645,7 +2645,7 @@
   if (previewListMod) previewListMod.initPreviewToolbar();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.185';
+const APP_VERSION = '2.8.186';
 /* 检查更新总开关：已开启（顶部横幅 + 公告式下载弹窗 + 底栏手动检查）；
    放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = true;

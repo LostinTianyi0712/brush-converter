@@ -9,10 +9,7 @@
       isKritaSpikedTip, synthTip, dualNeedsPair, makeBruEmbedded, bruProcreateColor, bruSecondaryJitter,
       hardnessFromAlpha, isPlainHardDisc, BRU_MAX_SIZE_PX, BRU_AUTO_SPACING_PCT, BRU_MIN_SPACING_PCT,
       bruIndependentTexture, dormantBruTexture, bruTextureBytes, expandTinyBinaryTip, isBinarySquareTip,
-      applyProcreateCanvas, writePcScalar, libraryBridgeState, nativeArchiveUntouched,
-      writeNativeArchive, allowNativeProcreateRestore, eligibleNativeArchive, dualBridgeWrite,
-      procreateGrainPng, procreateLibraryGrain, buildMarkChunk, writeProcreateMarkChunk,
-      writeProcreateGrainChunk, addProcreateGrainChunk, unchangedProcreateGrain, burntOutlineCandidate,
+      applyProcreateCanvas, procreateGrainPng, burntOutlineCandidate,
       nativeDualBorderCandidate, applyBurntOutline, scaleBruLinkTemplate, scaleBruF121InMeta,
       nativePressureEdit, bridgedPressureEdit, editedPressureFields, bruV7DirectionOff,
       nativeBruWriteKeys, nativeBruFloatFields, editEmbeddedPressure, readMetaField7, bruFieldNumberSet,
@@ -469,38 +466,6 @@
         // 中大图降低无损压缩强度，笔尖像素及尺寸保持不变。
         : png.encode(w, h, encodeRgba, w * h >= 128 * 128 ? 1 : undefined);
       const predecodedTip = !canRestoreTipRaw ? { w, h, rgba: encodeRgba } : null;
-          /* 【第340轮（作者：Lead）】`keepNoShape`（程序化笔尖、无 Shape.png）以前会连 Procreate 的
-         grain chunk 一起跳过 —— 缪斯之梦主笔正是这种（无 Shape、有 Grain.png），于是
-         brushset → BRU → brushset 回来「颗粒来源」空白。App 侧仍然按 noShape 用内置笔尖、
-         忽略这张 PNG，但 chunk 留在 PNG 上，我们自己的 parseBru 能读回来。 */
-      /* 【第340轮（作者：Lead）】`opts.procreateGrainBridge === false` 关闭 chunk 写出。
-         chunk 里是源 Grain.png 的原样副本，是 brushset → BRU → brushset 唯一能原图回写的途径，
-         但对「只想在画世界Pro 里用」的人是纯冗余：缪斯之梦 34 支转出 84MB，带上后 158MB。
-         默认仍然写（保住往返能力），要精简产物时显式关掉。 */
-      if ((!keepNoShape || procreateGrainPng(brush._rawGrain) || procreateLibraryGrain(brush.bundledGrainPath)) &&
-          !texMatchNoShape && opts.fidelity !== false &&
-          !opts.noTextureBake && opts.procreateGrainBridge !== false) {
-        const carried = brush.source === 'bru' && !canRestoreTipRaw && unchangedProcreateGrain(brush);
-        const chunk = carried ? carried.chunk : writeProcreateGrainChunk(brush, unbakedTip, originalBrush, effectiveTextureDepth, customTexture, {
-          scale: match && match.custom && !brush._nativeTexFromBru ? match.scale : brush.textureScale,
-          brightness: hsjModel.compensateTextureBrightness(brush, match, mappedGrainTone, hasAbsent(brush, 35)),
-          contrast: hsjModel.compensateTextureContrast(brush, match, mappedGrainTone, hasAbsent(brush, 33)),
-          inverted: !!effectiveTextureInverted,
-          fromSubGrain: subLayerBrush ? true : undefined,
-          perTip: match && match.custom && brush.bruTexturePerTip === undefined ? false : !!brush.bruTexturePerTip,
-          blend: Number(effectiveTextureBlendMode || 0)
-        }, !!(texAssetId || texMatchId));
-        if (chunk) pngBytes = addProcreateGrainChunk(pngBytes, chunk);
-      }
-      /* 【第348轮（作者：Lead）】标记 chunk 独立于 `procreateGrainBridge`：那个开关管的是 74MB 的 grain
-         原图备份，这个只背「源无 Shape」这个事实（几十字节），所以永远尝试写。
-         `canRestoreTipRaw` 时 pngBytes 已经是源字节（本身带标记），不重复插。 */
-      if (opts.fidelity !== false && !canRestoreTipRaw && !(brush.source === 'procreate' && (brush.shapeFromLibrary || brush.grainFromLibrary) && opts.procreateGrainBridge !== false)) {
-        const markChunk = brush.source === 'bru'
-          ? (brush._noShapeMark ? buildMarkChunk(brush._noShapeMark.noShape, brush._noShapeMark.bundledShapePath, brush._noShapeMark.library) : null)
-          : writeProcreateMarkChunk(brush);
-        if (markChunk) pngBytes = addProcreateGrainChunk(pngBytes, markChunk);
-      }
       const sizeScale = opts.sizeScale || 1;
       let sizePx = (brush.sizePx || 100) * sizeScale;
       /* 【第421轮（作者：Antigravity）】画世界Pro 会将 PNG 笔尖的非透明外接框自动拉满至 f8（sizePx），
@@ -1006,95 +971,6 @@
         if (nativeMainBitmap) fields.add(31);
         if(brush.bruDualSubBrush)fields.add(121);
         meta._rawPatchFields=Array.from(fields);
-      }
-      if (brush.source === 'bru' && brush._pcScalar && !canRestoreTipRaw && opts.fidelity !== false &&
-          !opts.noTextureBake && opts.procreateGrainBridge !== false) {
-        const previousHash = util.md5(pngBytes).toUpperCase();
-        pngBytes = addProcreateGrainChunk(pngBytes, brush._pcScalar.chunk);
-        if (meta.texId === previousHash) meta.texId = util.md5(pngBytes).toUpperCase();
-      }
-      if (brush.source === 'bru' && !canRestoreTipRaw && brush._nativeArchiveBackup) {
-        const archive = eligibleNativeArchive(brush, opts, true);
-        if (archive) {
-          const saved = brush._nativeArchiveBackup;
-          const baseline = writtenDualMode === brush.bruDualBlendMode ? brush : Object.assign({}, brush, {bruDualBlendMode:writtenDualMode});
-          const chunk = archive === saved.archive ? saved.chunk : writeNativeArchive({_rawArchive:archive}, baseline, opts);
-          if (chunk) {
-            const previousHash = util.md5(pngBytes).toUpperCase();
-            pngBytes = addProcreateGrainChunk(pngBytes, chunk);
-            if (meta.texId === previousHash) meta.texId = util.md5(pngBytes).toUpperCase();
-          }
-        }
-      }
-      let cachedBaselineSingle = null, cachedBaselinePack = null;
-      function getBaseline(asPack) {
-        if (asPack && cachedBaselinePack) return cachedBaselinePack;
-        if (!asPack && cachedBaselineSingle) return cachedBaselineSingle;
-        const item = Object.assign({ png: pngBytes }, meta);
-        const provisional = asPack ? bru.writePack([item], opts) : bru.writeBrush(item, opts);
-        const parsed = bru.parseBru(provisional, predecodedTip ? { _predecodedTip: predecodedTip } : undefined).brushes[0];
-        if (asPack) cachedBaselinePack = parsed;
-        else cachedBaselineSingle = parsed;
-        return parsed;
-      }
-      function syncBaselinePng(nextPng) {
-        if (cachedBaselineSingle) { cachedBaselineSingle._rawTipPng = nextPng; delete cachedBaselineSingle._pcScalar; }
-        if (cachedBaselinePack) { cachedBaselinePack._rawTipPng = nextPng; delete cachedBaselinePack._pcScalar; }
-      }
-      if (brush.source === 'procreate' && brush._rawArchive && !brush._bruExtra && !brush._bruTexParams && opts.fidelity !== false &&
-          !opts.noTextureBake && opts.procreateGrainBridge !== false) {
-        try {
-          const baseline = getBaseline(false);
-          const chunk = writePcScalar(brush, baseline, opts);
-          if (chunk) {
-            const previousHash = util.md5(pngBytes).toUpperCase();
-            pngBytes = addProcreateGrainChunk(pngBytes, chunk);
-            if (meta.texId === previousHash) meta.texId = util.md5(pngBytes).toUpperCase();
-            syncBaselinePng(pngBytes);
-          }
-        } catch (_) { /* A missing sidecar must never prevent conversion. */ }
-      }
-      if (brush.source === 'bru' && !canRestoreTipRaw && brush._procreateDualBridge &&
-          opts.fidelity !== false && !opts.noTextureBake && opts.procreateGrainBridge !== false) {
-        const previousHash = util.md5(pngBytes).toUpperCase();
-        pngBytes = addProcreateGrainChunk(pngBytes, brush._procreateDualBridge.chunk);
-        if (meta.texId === previousHash) meta.texId = util.md5(pngBytes).toUpperCase();
-        syncBaselinePng(pngBytes);
-      }
-      if (brush.source === 'procreate' && (bakingDual || subFlatInk) && brush.dualSubBrush &&
-          opts.fidelity !== false && !opts.noTextureBake && opts.procreateGrainBridge !== false &&
-          (opts.sizeScale === undefined || opts.sizeScale === 1) && !(opts.spacingOverride > 0) && opts.pressure === undefined) {
-        // Parse the exact bytes that will be written to obtain the native unit and
-        // quantization state. Pixel and texture edits invalidate restoration.
-        try {
-          const baseline = getBaseline(!!opts._noFilePassthrough);
-          const chunk = baseline && dualBridgeWrite(brush, baseline, allowNativeProcreateRestore(opts) ? originalBrush : brush);
-          if (chunk) {
-            const previousHash = util.md5(pngBytes).toUpperCase();
-            pngBytes = addProcreateGrainChunk(pngBytes, chunk);
-            if (meta.texId === previousHash) meta.texId = util.md5(pngBytes).toUpperCase();
-            syncBaselinePng(pngBytes);
-          }
-        } catch (_) { /* Keep the valid drawing if a backup cannot be made. */ }
-      }
-      if (brush.source === 'procreate' && opts.fidelity !== false && !opts.noTextureBake && opts.procreateGrainBridge !== false && !bakingDual && !subFlatInk) {
-        const shapeRef = !brush._rawShape && brush.shapeFromLibrary && procreateLibraryGrain(brush.bundledShapePath) && brush._rawTipState === util.brushFingerprint({tip:brush.tip}) && !brush.flipX && !brush.flipY && !!brush.shapeInverted === !!(brush._rawNormalized || {}).shapeInverted ? brush.bundledShapePath : null;
-        const grainRef = !brush._rawGrain && brush.grainFromLibrary && procreateLibraryGrain(brush.bundledGrainPath) && brush._rawGrainState === util.brushFingerprint({tip:brush._grainRgba}) && ['textureDepth','textureScale','textureBrightness','textureContrast','textureInverted','textureRotation','hasTexture'].every(k => brush[k] === (brush._rawNormalized || {})[k]) ? brush.bundledGrainPath : null;
-        if (shapeRef || grainRef) try {
-          const baseline = getBaseline(false);
-          const library = { version:2, fingerprint: libraryBridgeState(baseline), shapeRef, grainRef, params: procreate.grainArchiveScalars(brush._params) };
-          const chunk = buildMarkChunk(false, undefined, library);
-          if (chunk) { const old = util.md5(pngBytes).toUpperCase(); pngBytes = addProcreateGrainChunk(pngBytes, chunk); if (meta.texId === old) meta.texId = util.md5(pngBytes).toUpperCase(); syncBaselinePng(pngBytes); }
-        } catch (_) { /* keep the rendered BRU on backup failure */ }
-      }
-      if (brush.source === 'procreate' && ((brush._pcNativeArchiveEligible && originalBrush && originalBrush._pcNativePairState === util.brushFingerprint(originalBrush)) || nativeArchiveUntouched(originalBrush)) &&
-          opts.fidelity !== false && !opts.forceRebuild && !opts.noTextureBake && opts.procreateGrainBridge !== false &&
-          opts.pressure === undefined && !(opts.spacingOverride > 0) && (opts.sizeScale === undefined || opts.sizeScale === 1)) {
-        try {
-          const baseline = getBaseline(false);
-          const chunk = writeNativeArchive(brush, baseline, opts);
-          if (chunk) { const old=util.md5(pngBytes).toUpperCase();pngBytes=addProcreateGrainChunk(pngBytes,chunk);if(meta.texId===old)meta.texId=util.md5(pngBytes).toUpperCase(); syncBaselinePng(pngBytes); }
-        } catch (_) { /* native archive backup is optional */ }
       }
       const bytes = bru.writeBrush(Object.assign({ png: pngBytes }, meta), opts);
       const warnings = abrTransferWarnings([brush], 'bru', opts).concat(kritaFlowWarnings([brush], 'bru', opts));

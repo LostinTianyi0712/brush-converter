@@ -2557,10 +2557,6 @@
       /* 【第332轮】源档案没有 paintPressure 就不写：D 里默认 1，旧逻辑给每支都标上「旧压感开」。 */
       if (brush._params.paintPressure === undefined) delete params.paintPressure;
     }
-    if (brush.source === 'procreate' && brush._params) {
-      if (Number.isInteger(brush._params.brushConvBruColor)) params.brushConvBruColor = brush.bruColor;
-      if (Number.isInteger(brush._params.brushConvBruHollowColor)) params.brushConvBruHollowColor = brush.hollowColor;
-    }
     if (brush._pcScalarRestore) {
       const restore = brush._pcScalarRestore;
       // Older native archives may have only the legacy selector. The rebuilt
@@ -2710,7 +2706,6 @@
     }
     // Plain-tip output must not carry a hidden copy of an excluded BRU
     // texture. Keep the unrelated native round-trip and shape metadata.
-    const keepBruGrainBackup = opts.noTextureBake !== true;
     // Editable main-tip follow, not grain rotation or continuous Ribbon warp.
     // The CSP parser attests the linked single material; keep it on this
     // Procreate-only path, without propagating a rotation enum to other formats.
@@ -2734,21 +2729,6 @@
       params.textureApplication = grainRef.textureApplication;
     }
     if (opts.noTextureBake === true && brush.source === 'procreate') nativeGrainOff(params, params);
-    if (brush.source === 'bru' && Number.isFinite(brush.minOpacityRatio) && Number.isFinite(brush.flowPct) && Number.isFinite(brush.minFlowRatio)) {
-      params.brushConvBruPressure = JSON.stringify({ legacyMinWidth: !!brush.bruLegacyMinWidth && !!brush.pressureSize,
-        minOpacity: brush.minOpacityRatio, flow: brush.flowPct, minFlow: brush.minFlowRatio,
-        smallFlow: brush.bruSmallFlow, nativeMinOpacity: params.minOpacity, nativeFlow: params.dynamicsGlazedFlow });
-    } else if (brush._bruPressure) {
-      params.brushConvBruPressure = JSON.stringify(brush._bruPressure);
-    }
-    /* 【第224轮】标记「这副笔来自画世界原生双笔」，让 brushset 转回 bru 时能还原内嵌副笔。
-       第181轮确认「Procreate 副笔是混合、画世界双笔是各画一笔」，直接把原生 Procreate 副笔
-       内嵌会重影（黄土笔刷真机实测），所以那条路径必须保持烘焙。但我们自己从 BRU 导出的
-       brushset，Sub01 本来就是画世界双笔的等价映射，转回来应该还原而不是烘掉。
-       用一个只在本工具内部认的字段区分两者，原生 Procreate 档案没有它 → 行为不变。 */
-    if (brush.source === 'bru' && brush.bruDualRefUuid) params.brushConvNativeDual = '1';
-    /* 同理标记「这支笔刷的纹理来自 BRU 的独立纹理层」，转回时据此还原纹理层。 */
-    if (keepBruGrainBackup && brush.source === 'bru' && !brush._carriedProcreateGrain && (brush.hasTexture || brush._bruGrainInTip) && (brush._rawBruTexture || brush.texAssetId)) params.brushConvNativeTex = '1';
     /* 纹理的 BRU 参数（缩放/亮度/对比度/反相/深度/混合）Procreate 侧没有对等存储位，
        不存下来转回 bru 时会被重置成默认值 —— 实测「还行」textureScale 1 → 0.0215
        （缩到 1/46、平铺密到看不见，肉眼看就是「不出墨」），brightness 51→100。 */
@@ -2759,236 +2739,6 @@
        但全仓没有任何读取点（第227轮的「全字段还原」方案已回滚）。属于纯死变量，
        白占 archive 体积（每支几百字节到 1KB），删除。字段保真现在走两条路：
        逐字段 `brushConvBruExtra` + 白名单外的未知字段原样透传。 */
-    if (brush.source === 'bru') {
-      const bruLowOpExtra = typeof brush.opacity === 'number' && isFinite(brush.opacity) && brush.opacity >= 0 && brush.opacity < 1;
-      const rawSpacingPct = brush.spacingPct === undefined ? 10 : brush.spacingPct;
-      const bruScaledSpacingExtra = Math.abs(bruToProcreateSpacingPct(brush) - rawSpacingPct) > 1e-6;
-      const gain = bruPencilSizeGain(brush, opts);
-      const sizeGainProjected = gain !== undefined && gain === params.dynamicsPressureSize;
-      params.brushConvBruExtra = JSON.stringify({
-        opacity: bruLowOpExtra ? brush.opacity : undefined,
-        procreateMaxOpacity: bruLowOpExtra ? params.maxOpacity : undefined,
-        spacingPct: bruScaledSpacingExtra ? rawSpacingPct : undefined,
-        procreatePlotSpacing: bruScaledSpacingExtra ? params.plotSpacing : undefined,
-        hardness: brush.hardness, maxSizePx: brush.maxSizePx,
-        scatterPct: brush.scatterPct, scatterCount: brush.scatterCount,
-        // The target is inactive; keep the original dormant BRU slider
-        // separately so returning without editing does not reset it.
-        dormantScatterCountJitter: brush.scatterOn === false && Number.isFinite(brush.countJitterPct) &&
-          brush.countJitterPct > 0 && brush.countJitterPct <= 100 ? brush.countJitterPct : undefined,
-        antialiasLevel: brush.antialiasLevel,
-        wetEdgesOn: !!brush.wetEdgesOn,
-        procreateWetEdgesAmount: params.wetEdgesAmount,
-        wetEdgesDepth: brush.wetEdgesDepth,
-        procreateBlur: params.dynamicsBlur,
-        shapeInverted: !!brush.bruShapeInverted || !!brush.shapeInverted,
-        procreateShapeInverted: !brush.bruProceduralTip && !brush._bruSyntheticShape &&
-          !brush._bruGrainInTip && !brush._carriedProcreateGrain ? params.shapeInverted : undefined,
-        flowSmooth: !!brush.bruFlowSmooth,
-        // The older "blendMode" backup is texture f84, not canvas f69.
-        procreateCanvasBlend: params.blendMode,
-        blendMode: brush.bruTextureBlendMode, perTip: !!brush.bruTexturePerTip,
-        /* 【第231轮】程序化笔尖（无笔尖图 + f99 语义）原样带回，否则往返后 bruProceduralTip 全丢。 */
-        procTip: !!brush.bruProceduralTip,
-        fallbackShapeHash: (brush.bruProceduralTip || brush._bruBuiltinTipRef) && shapeBytes ? util.md5(shapeBytes) : undefined,
-        builtinTipRef: brush._bruBuiltinTipRef || undefined,
-        procOmissions: brush._bruProceduralOmissions,
-        nativeSmallWidth: brush._bruNativeSmallWidth,
-        nativeMinSizeRatio: brush.minSizeRatio,
-        fullMinSizeNoop: bruFullMinSizeNoop(brush) ? true : undefined,
-        sizeInfluence: brush.bruPressureSizeInfluence, flowInfluence: brush.bruPressureFlowInfluence,
-        flowJitter: brush.flowJitterPct, fadeInOut: !!brush.bruFadeInOut,
-        color: brush.bruColor, rgbOpacity: brush.bruShapeRgbOpacity,
-        /* 【第229轮】brushset 没有对等存储位的 BRU 标量：尺寸只有整数精度、
-           旋转控制/两轴散布/圆度/双笔混合模式在 Procreate 侧根本没有承载物，
-           不存下来往返必丢（sizePx 59 支、rotationMode 34、bothAxes 13、roundness 12、dualBlend 10）。 */
-        sizePx: brush.sizePx, rotationMode: brush.bruRotationMode,
-        sizeGainProjected: sizeGainProjected || undefined,
-        procreateSize: {paintSize: params.paintSize, minSize: params.minSize, maxSize: params.maxSize,
-          dynamicsPressureSize: params.dynamicsPressureSize, plotSpacing:sizeGainProjected ? params.plotSpacing : undefined},
-        modernRotationOff: brush._bruModernRotationOff && params.shapeRotation === 0 ? true : undefined,
-        bothAxes: brush.scatterBothAxes === undefined ? undefined : !!brush.scatterBothAxes,
-        roundness: brush.roundness, dualBlendMode: brush.bruDualBlendMode,
-        /* 【第229轮·第二批】混边四件套 + 散布开关 + 速度压感同样没有 Procreate 承载物：
-           不存下来往返就整组丢失（borderBlend 16→4、scatterOn false→true、speedPressure true→false）。 */
-        scatterOn: brush.scatterOn, speedPressure: !!brush.speedPressure,
-        borderOn: !!brush.borderOn, borderBlend: brush.borderBlend,
-        borderBrightness: brush.borderBrightness, borderStrength: brush.borderStrength,
-        /* 【第289轮】笔尖页「方形笔触」f41：Procreate 没有对应概念，不存下来 BRU↔brushset 往返会丢。 */
-        squareTip: !!brush.bruSquareTip,
-        /* 【第291轮（作者：Claude）R290-04】画世界双笔的副笔：笔尖颜色（单一非白色时）、精确尺寸、名字。
-           brushset 的 Sub01 形状只有灰度、直径按整数存，不记下来转回 BRU 时深色副笔变白（描边框消失）、
-           ×1.0526 的比例被取整成 88/84、副笔名「辅助」变成「_副笔尖」。 */
-        subTipRgb: brush.bruDualRefUuid ? uniformTipRgb(brush.dualTip) : undefined,
-        subSizePx: brush.bruDualRefUuid && brush.dualBrush && brush.dualBrush.sizePx > 0 ? brush.dualBrush.sizePx : undefined,
-        subName: brush.bruDualRefUuid && brush.dualSubName ? String(brush.dualSubName) : undefined,
-        /* 【第230轮】双笔三件套：f119 开关、f121 引用的副笔 uuid、f122 混合模式。
-           brushset 没有对等结构，不存下来往返后 f119/f122 整组消失（10 支双笔：enabled true→false、blend 3→0）。 */
-        dualEnabled: brush.bruDualEnabled, dualRef: brush.bruDualRefUuid || undefined,
-        /* 【第230轮·第二批】零星 trio：手指压力强度 f117、锥度尺寸 f77、角度 f20（源 360° 会被
-           Procreate 的角度表示 wrap 成 0，不存下来往返就成了 0.00001°）。 */
-        fingerPressurePct: brush.bruFingerPressurePct, taperSize: brush.taperSize, angle: brush.angle,
-        taperFields: !!brush._bruTaperFields,
-        // Distinguish a native slider edit from defaults introduced by this
-        // export. Preserve untouched BRU wire bytes, including a missing end.
-        procreateTaperLengths: [params.taperStartLength, params.taperEndLength,
-          params.pencilTaperStartLength, params.pencilTaperEndLength],
-        /* 【第232轮·field-matrix】字段存在性旗标与原值：写侧「源有字段就写」靠它们
-           （f59/f77/f78/f87/f104/f109——源里出现过的字段不再因开关关闭而消失）。 */
-        scatterCountField: !!brush._bruScatterCountField,
-        smudgeAmountField: !!brush._bruSmudgeAmountField,
-        wetDepthField: !!brush._bruWetDepthField,
-        taperOpacity: brush.taperOpacity,
-        // f103 is independent of f104; a real BRU can have the switch on
-        // with zero (or missing) strength. This is not Procreate's Smudge tool.
-        smudgeOn: typeof brush.smudgeOn === 'boolean' ? brush.smudgeOn : undefined,
-        procreateMix: params.dynamicsMix,
-        smudgeAmount: brush.smudgeAmount,
-        mixLen: brush.bruMixLen,
-        mixWater: brush.bruMixWater,
-        mixLight: brush.bruMixLight,
-        mixTaper: brush.bruMixTaper,
-        f109: brush._bruF109,
-        f87Raw: brush._bruF87Raw ? bytesToB64(brush._bruF87Raw) : undefined,
-        f31Field: !!brush._bruF31Field,
-        /* 【第232轮·field-matrix D 表】未知字段原样透传（base64 数组）：
-           楠.bru 59 支实测单支未知字段总量最大 ~200B，4KB/支安全阀几乎不会触发；
-           超限跳过并在 makeProcreateBrushset 里告警，防 brushset 体积失控。 */
-        rawFields: (function () {
-          const arr = brush._rawUnknown;
-          if (!arr || !arr.length) return undefined;
-          let total = 0;
-          for (const u of arr) total += u && u.length ? u.length : 0;
-          if (total > 4096) { brush._rawUnknownSkipped = total; return undefined; }
-          return arr.map(bytesToB64);
-        })(),
-        /* 【第232轮】taperOpacity 必须和 taperSize 一起往返：archiveParams 对 taperOn=false 的笔刷
-           一律写 taperOpacity:0，不存源值的话读回就是 0，补上 f78 反而会把 1 写成 0。 */
-        taperOpacity: brush.taperOpacity,
-        /* 【第233轮】审计三连：容器协议版本、中空色、旧跟随方向位——brushset 没有承载位 */
-        protoVer: brush.bruProtoVer, hollowColor: brush.hollowColor, legacyDirection: brush.bruLegacyDirection,
-        /* 【第238轮】f7 笔尖 id：App 的内置笔尖查找按源 id 来，重编码 Shape 的 md5 它认不出，
-           查不到就回退实心方块（verify235 plain 组真机实锤）。源名与「是否内置名」必须一起带过去。 */
-        oldTexId: brush.oldTexId, tipFromBuiltin: brush._tipFromBuiltin,
-        /* 【第297轮（作者：Lead）】brushset 往返保真的四个缺口（第296轮真机 C 组实测）：
-           ① 源 BRU 的字段存在性（fieldSet/subFieldSet）——不带过去，转回时 f29/f32/f33/f35 等
-              会被按默认值凭空写出，App 里「亮度 51 / 对比度 100」把纹理明暗差压平；
-           ② 副笔的纹理资源 id（f6）——Procreate 的 Sub01 没有纹理位，不带过去 f121 里就没有 f6，
-              副笔那层在画世界里没有纹理（DB texPath 被清空）；
-           ③ 副笔的原生小宽度（f9）——不带过去会按 sizePx×minSizeRatio 重算，放大 5~17 倍。 */
-        fieldSet: brush._bruExportFieldSet,
-        subFieldSet: brush._bruExportSubFieldSet,
-        subTexId: keepBruGrainBackup && brush.dualBrush && brush.dualBrush.texAssetId ? String(brush.dualBrush.texAssetId) : undefined,
-        subNativeSmallWidth: (function () {
-          const d = brush.dualBrush;
-          if (!d) return undefined;
-          const v = Number(d._bruNativeSmallWidth);
-          return Number.isFinite(v) && v >= 0 && v <= 5000 ? v : undefined;
-        })(),
-        /* 源记录尾部的内嵌图张数：1 = 只有副笔尖，2 = 副笔尖 + 副笔纹理。
-           转回 BRU 时只在**源确实是两张**的情况下补第二张（否则等于凭空造一张图，字节面就不忠实了）。 */
-        subEmbeddedCount: Array.isArray(brush.embeddedTips)
-          ? (keepBruGrainBackup ? brush.embeddedTips.length : brush.embeddedTips.filter(t => t && !t.isSubGrain).length)
-          : undefined,
-        subOldTexId: brush.dualBrush && brush.dualBrush.oldTexId ? String(brush.dualBrush.oldTexId) : undefined,
-        subBuiltinTipRef: brush.dualBrush && (brush.dualBrush._bruBuiltinTipRef || brush.dualBrush.bruBuiltinTipRef || (/^ps\d+$/i.test(brush.dualBrush.oldTexId || '') ? brush.dualBrush.oldTexId : undefined)),
-        subHasGrainPng: keepBruGrainBackup && Array.isArray(brush.embeddedTips) && (brush.embeddedTips.length >= 2 || (brush.embeddedTips.length === 1 && !!(brush.embeddedTips[0] && brush.embeddedTips[0].isSubGrain))) ? true : undefined,
-        subTipRaw: (function () {
-          const st = Array.isArray(brush.embeddedTips) ? brush.embeddedTips.find(function (t) { return t && !t.isSubGrain; }) : null;
-          return st && st.raw && st.raw.length <= 262144 ? bytesToB64(st.raw) : undefined;
-        })(),
-        rgbOpacityLightShape: brush.bruShapeRgbOpacity ? true : undefined,
-        tipRaw: (function (t, raw) {
-          if (!raw || !raw.length || raw.length > 1048576 || !t || !t.rgba) return undefined;
-          let hasRgb = false;
-          for (let i = 0; i < t.rgba.length; i += 4) {
-            if (t.rgba[i + 3] > 0 && (t.rgba[i] < 255 || t.rgba[i + 1] < 255 || t.rgba[i + 2] < 255)) { hasRgb = true; break; }
-          }
-          return hasRgb ? bytesToB64(raw) : undefined;
-        })(brush.tip, brush._rawTipPng),
-        tipShapeHash: (brush._rawTipPng && shapeBytes) ? util.md5(shapeBytes) : undefined,
-        _bruHollowAlpha: brush._bruHollowAlpha,
-        wetStrengthField: !!brush._bruWetStrengthField,
-        wetEdgesAmount: brush.wetEdgesAmount,
-        f135: brush._bruF135,
-        f136: brush._bruF136,
-        subF135: brush.dualBrush && Number.isFinite(brush.dualBrush._bruF135) ? brush.dualBrush._bruF135 : undefined,
-        subF136: brush.dualBrush && Number.isFinite(brush.dualBrush._bruF136) ? brush.dualBrush._bruF136 : undefined,
-        /* 【第251轮】f97 渲染数量：brushset 没有承载位，回程取默认 1。
-           App 里 2 = 同一笔分两次落墨（更柔、更有层次），1 = 一次全量落墨（更实更深）。
-           珠宝装饰套 31/79 支是 2，丢了就会被看成「转换后颜色偏深」。 */
-        renderCount: brush.renderCount,
-        /* 【第251轮】颜色动态开关：源里 colorDyn=true 但 hue/sat/val 全 0 的笔刷（「金属亮片04」）
-           在回程会被 `hueDyn > 0.001 || …` 反推成 false，必须把开关本身带过去。 */
-        // Earlier archives stored active HSV only as raw BRU bytes. Their
-        // native zeroes cannot distinguish a deliberate clear from omission.
-        mappedPressureHSV: true,
-        colorDynamicsOn: brush.colorDynamicsOn
-      });
-    }
-    if (brush.source === 'procreate' && opts.pressure === undefined && Number.isFinite(brush._bruPcProjectedSizeFloor) &&
-        brush.minSizeRatio === brush._rawNormalized?.minSizeRatio &&
-        Number.isFinite(params.dynamicsPressureSize) && params.dynamicsPressureSize >= 0 && params.dynamicsPressureSize < 1 &&
-        params.dynamicsPressureSize === brush._params?.dynamicsPressureSize) {
-      // Only the currently serialized size fields are safe to copy into a
-      // rebuilt Procreate archive. Don't resurrect old BRU tips or textures.
-      const range = nativeSizeRange(params), full = nativeSizeDiameter(range, 1);
-      if (full > 0 && !changedBridgeNumber(256 * range.low / full, brush._bruPcProjectedSizeFloor)) {
-        params.brushConvBruExtra = JSON.stringify({
-          sizeGainProjected:true, sizeInfluence:params.dynamicsPressureSize * 100,
-          nativeMinSizeRatio:brush._bruPcProjectedSizeFloor, sizePx:brush.sizePx,
-          nativeSmallWidth:opts.sizeScale === undefined || opts.sizeScale === 1 ? brush._bruNativeSmallWidth : undefined,
-          procreateSize:{paintSize:params.paintSize, minSize:params.minSize, maxSize:params.maxSize,
-            dynamicsPressureSize:params.dynamicsPressureSize, plotSpacing:params.plotSpacing}
-        });
-      }
-    }
-    /* 【第228轮】烘焙回退（`bruIndependentTexture` 对自定义纹理返回 null）之后 hasTexture 已变 false，
-       原条件会让 BRU 的纹理参数整组丢失，读回时 brightness 只能取 Procreate 的 0.45 → 往返 -6 变 45。
-       源是 BRU 且带任一纹理参数时就存，和设备侧是否还能保留独立纹理层无关。 */
-    if (brush.source === 'bru' && !brush._carriedProcreateGrain && (brush.hasTexture || brush._bruGrainInTip || brush.textureBrightness !== undefined ||
-        brush.textureContrast !== undefined || brush.textureScale !== undefined || brush.textureDepth !== undefined)) {
-      /* 【第231轮】纹理语义存档：
-         · depth/hasTex 用烘焙前原值（_bruTexOrig），f123 往返才能回到源值；
-         · texId 带回源 f6（画世界私有材质 UUID，不能被 md5 改写）；
-         · texRaw 带回源纹理原始字节（base64）：f6=UUID 时像素 md5 必须与 UUID 自洽
-           （bru.js parse 与 App 端都按这个口径），重编码的 Grain PNG 对不上。 */
-      const texOrig = brush._bruTexOrig || null;
-      const signedContrast = brush.hasTexture && !opts.noTextureBake && typeof brush._bruContrastAbsent === 'boolean';
-      params.brushConvBruTex = JSON.stringify({
-        scale: brush.textureScale, bright: brush.textureBrightness, contrast: brush.textureContrast,
-        procreateScale: params.textureScale, procreateDepth: params.grainDepth,
-        procreateContrast: signedContrast ? params.textureContrast : undefined,
-        contrastAbsent: signedContrast && brush._bruContrastAbsent ? true : undefined,
-        inverted: !!brush.textureInverted,
-        procreateInverted: params.textureInverted,
-        depth: (texOrig && Number.isFinite(texOrig.textureDepth)) ? texOrig.textureDepth : brush.textureDepth,
-        depthJitter: brush.grainDepthJitter,
-        blend: brush.bruTextureBlendMode,
-        perTip: !!brush.bruTexturePerTip,
-        hasTex: keepBruGrainBackup && !!(texOrig ? texOrig.hasTexture : brush.hasTexture),
-        missingSwitch: keepBruGrainBackup && brush._bruMissingSwitch || undefined,
-        texId: keepBruGrainBackup ? brush.texAssetId || undefined : undefined,
-        texRaw: (keepBruGrainBackup && brush._rawBruTexture && brush._rawBruTexture.length && /^[0-9a-f]{32}$/i.test(String(brush.texAssetId || '')))
-          ? bytesToB64(brush._rawBruTexture) : undefined,
-        /* 【第232轮】Grain 像素来自内置纹理库（textureGray 第四级、ptN 引用）时打标记：
-           Grain.png 的重编码会破坏逐像素指纹（Good铅笔 pt33 实测），但 ptN 真值在 App
-           内置库里，BRU 往返可以直接沿用源 f6 引用。指纹（灰度 md5，与重建侧
-           plainForNative 同口径取非反相灰度）用于校验 Grain 未被改动。 */
-        grainBuiltin: !keepBruGrainBackup ? undefined : (function () {
-          try {
-            const t = plainGrainGray(brush);
-            return !!(t && t.builtinTexture);
-          } catch (e) { return false; }
-        })(),
-        grainBuiltinFp: !keepBruGrainBackup ? undefined : (function () {
-          try {
-            const t = plainGrainGray(brush);
-            return t && t.gray ? util.md5(new Uint8Array(t.gray)) : undefined;
-          } catch (e) { return undefined; }
-        })()
-      });
-    }
     return bplist.writeKeyedArchive(params, 'SilicaBrush', ['SilicaBrush', 'ValkyrieBrush', 'NSObject']);
   }
 

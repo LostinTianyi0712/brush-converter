@@ -89,40 +89,42 @@
       <div class="opt opt-target">
         <label for="optTarget">目标格式</label>
         <select id="optTarget">
-          <optgroup label="画世界Pro">
-            <option value="bru" selected>画世界Pro .bru</option>
+          <optgroup label="画世界 Pro">
+            <option value="bru" selected>画世界 Pro 笔刷 .bru</option>
           </optgroup>
           <optgroup label="Photoshop">
-            <option value="abr">Photoshop .abr</option>
+            <option value="abr">Photoshop 笔刷 .abr</option>
             <option value="tpl">Photoshop 工具预设 .tpl</option>
           </optgroup>
           <optgroup label="Procreate">
-            <option value="brushset">Procreate（笔刷库 / 笔刷组）</option>
-            <option value="brush">Procreate .brush</option>
+            <option value="brush">Procreate 单支笔刷 .brush</option>
+            <option value="brushset">Procreate .brushset / .brushlibrary</option>
           </optgroup>
-          <optgroup label="优动漫 / CLIP STUDIO PAINT">
-            <option value="udongman">优动漫 CSP .abr（兼容）</option>
-            <option value="udongman_sut">CLIP STUDIO PAINT / 优动漫 .sut</option>
-            <option value="udongman_mtd">优动漫 .mtd 助手包（内含 .sut）</option>
+          <optgroup label="CLIP STUDIO PAINT / 优动漫">
+            <option value="udongman_sut">CSP / 优动漫 子工具 .sut</option>
+            <option value="udongman_mtd">优动漫 助手包 .mtd</option>
+            <option value="udongman">CSP / 优动漫 兼容笔刷 .abr</option>
           </optgroup>
-          <optgroup label="其他软件">
-            <option value="gopaint">华为天生会画 .gobrush（画世界不认）</option>
-            <option value="gopaint_set">华为天生会画 .gobrushes（成组）</option>
-            <option value="ibispaint">爱笔思画 .ipv（笔刷图案）</option>
-            <option value="sai2">SAI2 散布（素材 / 原生工具组）</option>
-            <option value="kbundle">Krita .bundle</option>
-            <option value="gbr">GIMP .gbr</option>
-            <option value="gih">GIMP .gih</option>
-            <option value="myb">MyPaint .myb</option>
-            <option value="prbr">Infinite Painter .prbr / .przp（实验）</option>
-            <option value="painter">Corel Painter</option>
-            <option value="medibang">MediBang 笔刷包</option>
-            <option value="mbini">MediBang 云包</option>
+          <optgroup label="华为天生会画">
+            <option value="gopaint">天生会画 单支笔刷 .gobrush</option>
+            <option value="gopaint_set">天生会画 笔刷组 .gobrushes</option>
           </optgroup>
-          <optgroup label="图片 / 批量">
-            <option value="png">笔尖 PNG（MediBang）</option>
-            <option value="texture_png">纹理 PNG（导出笔刷纹理灰度图）</option>
-            <option value="all">全部格式（自动打包）</option>
+          <optgroup label="其他绘画软件">
+            <option value="ibispaint">爱笔思画 笔刷图案 .ipv</option>
+            <option value="painter">Corel Painter .brushcategory</option>
+            <option value="gbr">GIMP 静态笔刷 .gbr</option>
+            <option value="gih">GIMP 动态笔刷 .gih</option>
+            <option value="prbr">Infinite Painter .prbr / .przp</option>
+            <option value="kbundle">Krita 资源包 .bundle</option>
+            <option value="medibang">MediBang 本地笔刷包 .zip</option>
+            <option value="mbini">MediBang 云笔刷包 .zip</option>
+            <option value="myb">MyPaint 笔刷 .myb</option>
+            <option value="sai2">SAI2 散布笔刷包 .zip</option>
+          </optgroup>
+          <optgroup label="图片与批量导出">
+            <option value="png">笔尖图片 .png</option>
+            <option value="texture_png">纹理图片 .png</option>
+            <option value="all">全部常规格式</option>
           </optgroup>
         </select>
       </div>
@@ -175,7 +177,7 @@
                       <option value="files" selected>逐支 .prbr 和备用笔尖</option>
                       <option value="native">原生笔刷组 .przp</option>
                     </select>
-                    <small>原生组可在 Infinite Painter 中一次导入。圆度写入内嵌笔尖，角度由 PRBR 控制；如未自动识别笔尖，请在 Head 页导入同名 .head.png。</small>
+                    <small>此功能仍在试验中。原生组可在 Infinite Painter 中一次导入。圆度写入内嵌笔尖，角度由 PRBR 控制；如未自动识别笔尖，请在 Head 页导入同名 .head.png。</small>
                   </div>
                 </div>
               </div>
@@ -257,6 +259,7 @@
               </div>
               <div class="fmt-panel" data-for="gopaint gopaint_set all">
                 <div class="fmt-title">天生会画专属</div>
+              <small>导入画世界 Pro 时，请选择 .bru 格式。</small>
                 <div class="opt-row">
                   <div class="opt">
                     <label for="optGoScatter">默认散布</label>
