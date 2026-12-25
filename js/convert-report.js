@@ -1728,7 +1728,7 @@
         }
       }
       if (fields.size) warnings.push('画世界 → Procreate：' + [...fields].join(' / ') +
-        '只保存在 BrushConv 回转数据中，未单独写入原生压感。请保留原 BRU，导入后试画轻重笔。');
+        '未作为独立压感参数保留，轻重笔效果可能变化。请保留原 BRU，导入后试画轻重笔。');
       return warnings;
     }
 

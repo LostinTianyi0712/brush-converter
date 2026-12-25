@@ -4,9 +4,9 @@
 
   function create(deps) {
     const {
-      util, png, hsjModel, procreate, bru, rawBrushUnchanged, MIN_TEXTURE_SCALE, sanitizeName,
+      util, png, hsjModel, bru, rawBrushUnchanged, sanitizeName,
       packDisplayName, genUuid, grainLayerWillApply, grainStaysInTip, rawVarintField,
-      nativeArchiveUntouched, procreateGrainPng, pressureKeys, nativePressureEdit,
+      pressureKeys, nativePressureEdit,
       nativeBruSubInkSource, bruAbsentFields, CSP_PAINT_MIX_WARNING, PC_PAINT_MIX_WARNING,
       MISSING_BRU_MATERIAL, SUB_PAPER_WARNING, yieldTick, abortError, convertReportMod,
       abrTransferWarnings, kritaFlowWarnings, makeBru, bruPredictBakeProtection, bruBuiltinMainRef,
@@ -110,45 +110,6 @@
       return out;
     }
 
-    // Only the short-lived clone made by this export call may cross the
-    // second check at the dual-pair split. Never trust a supplied pair flag.
-    const guardedScalePairs = new WeakSet();
-    function nativePairScaleClamp(before, clean) {
-      const child = before.dualSubBrush;
-      if (!before.dualOn || !child || !before.dualTip || before.dualTip !== child.tip ||
-          !(before.textureScale > 0 && before.textureScale < MIN_TEXTURE_SCALE) ||
-          clean.textureScale !== MIN_TEXTURE_SCALE || !before._rawGrain || before._rawArchive === child._rawArchive ||
-          before._pcNativeArchiveEligible !== undefined || before._pcNativePairState !== undefined ||
-          !nativeArchiveUntouched(before) || !nativeArchiveUntouched(child) ||
-          before._rawBrushState !== util.brushFingerprint({...clean, textureScale:before.textureScale}) ||
-          !Array.isArray(before._rawEntries)) return false;
-      // The visible fingerprint deliberately skips private fields. Cross-check
-      // both original layers, their own records, and their decoded materials.
-      for (const [layer, prefix] of [[before, ''], [child, 'Sub01/']]) {
-        if (!layer._rawShape || !layer._params || !Array.isArray(layer._rawEntries) ||
-            layer.textureScale !== layer._rawNormalized?.textureScale) return false;
-        for (const [file, data] of [['Brush.archive', layer._rawArchive], ['Shape.png', layer._rawShape], ['Grain.png', layer._rawGrain]]) {
-          const entries = before._rawEntries.filter(e => e.name === prefix + file);
-          if (data ? entries.length !== 1 || data !== entries[0].data : entries.length) return false;
-          if (prefix) {
-            const own = layer._rawEntries.filter(e => e.name === file);
-            if (data ? own.length !== 1 || data !== own[0].data : own.length) return false;
-          }
-        }
-        const native = procreate.validatedNativeParams(layer._rawArchive);
-        if (!native || native.textureScale !== layer.textureScale ||
-            JSON.stringify(native) !== JSON.stringify(layer._params)) return false;
-        const tip = procreate.decodeShape({data:() => layer._rawShape}, false);
-        if (!tip || util.brushFingerprint({tip}) !== layer._rawTipState) return false;
-        if (layer._rawGrain) {
-          if (!procreateGrainPng(layer._rawGrain)) return false;
-          const g = png.decode(layer._rawGrain);
-          if (util.brushFingerprint({tip:{w:g.width,h:g.height,rgba:g.rgba}}) !== layer._rawGrainState) return false;
-        } else if (layer._grainRgba) return false;
-      }
-      return true;
-    }
-
 
     const abrBruGroupOwners = new WeakMap();
     function buildBruDualPairBrushes(brush, opts) {
@@ -175,10 +136,8 @@
       const pairAdj = hsjModel.computeDualPairAdjustments(brush, info, sub);
       const clipSubScatter = pairAdj.clipSubScatter;
       // 仅一次同步配对共享像素摘要；写包与下次导出仍会重新验证原地改图。
-      const pixelHashes = new WeakMap();
       const sec = Object.assign({}, info, sub, {
         group: brush.group, groupPath: brushGroupPath(brush),
-        _pcNativeArchiveEligible: nativeArchiveUntouched(sub, pixelHashes),
         _pcLinkedSecondary: true,
         // Linked pairs can meet both the main and secondary low-load glaze predicates.
         _pcGlazeOpacityApplied: pairAdj.matched.includes('low-load-glaze-pair'),
@@ -269,8 +228,6 @@
         }
       }
       const primary = Object.assign({}, brush, {
-        _pcNativeArchiveEligible: nativeArchiveUntouched(brush, pixelHashes) || (guardedScalePairs.has(brush) &&
-          brush._pcNativePairState === util.brushFingerprint(brush, pixelHashes)),
         bruUuid: priUuid,
         bruDualRefUuid: pkgUuid,
         dualSubName: sec.name,
@@ -291,8 +248,6 @@
         const mode = brush._params.burntEdgesBlendModeExtended ?? brush._params.burntEdgesBlendMode;
         if (mode === 9 || mode === 19) primary._pcBurntBorderSubUuid = secUuid;
       }
-      if (primary._pcNativeArchiveEligible) primary._pcNativePairState = util.brushFingerprint(primary, pixelHashes);
-      if (sec._pcNativeArchiveEligible) sec._pcNativePairState = util.brushFingerprint(sec, pixelHashes);
       if (brush.source === 'abr' && brush._rawAbrPack?.groupRuns) abrBruGroupOwners.set(sec, brush);
       return { primary: primary, secondary: sec, primaryUuid: priUuid, secondaryUuid: secUuid, pkgUuid: pkgUuid };
     }
@@ -803,7 +758,7 @@
 
     return {
       dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, resolveDualInfo,
-      guardedScalePairs, nativePairScaleClamp, buildBruDualPairBrushes, makeBruDualPair,
+      buildBruDualPairBrushes, makeBruDualPair,
       makeBruEmbedded, burntOutlineCandidate, nativeDualBorderCandidate, expandBurntOutlineVariants,
       applyBurntOutline, planBruGrouping, guardedPackOrigins, brushGroupPath, groupBrushBuckets,
       makeBruPack, makeBruPackAsync

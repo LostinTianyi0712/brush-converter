@@ -719,8 +719,7 @@
           const blend = b.bruTextureBlendMode;
           if (blend) controls.push(blend === 1 ? '混合模式（变暗）' : blend === 6 ? '混合模式（叠加）' : '混合模式');
         }
-        const skipped = b._nativeArchiveRestore || (b._rawUnknown || []).reduce((n, f) => n + f.length, 0) > 4096;
-        note(skipped ? 'unmapped' : 'backup', controls);
+        note('unmapped', controls);
         // Procreate Handbook, Brush Studio → Grain Behavior: neither jitter
         // operates under Texturized. Don't flag unchanged native preferences.
         if (restored && (!carried || carried.params.textureApplication !== 1 || !carried.jitterEdits)) return;
@@ -736,7 +735,7 @@
           if (kind === 'missing') return lead + '未能读取纹理图，Grain.png 已留空。请在 Procreate「颗粒」中重新导入原图。';
           const list = [...items].join('、');
           if (kind === 'latent') return lead + list + '已写入，但在「纹理化」下不生效。可在「颗粒」中改用「移动」后试画，纹理会随笔触移动。';
-          return lead + list + (kind === 'backup' ? '仅作往返备份，' : '') +
+          return lead + list +
             '未映射到 Procreate 的颗粒设置。请保留原 BRU。' +
             (list.includes('混合模式') ? '可在「颗粒 → 混合模式」中手动调整。' : '');
         })];
@@ -1046,13 +1045,10 @@
       if (bridgeFallback) warnings.push(bridgeFallback + ' 支笔刷的副笔源备份损坏或当前设置已更改，无法安全恢复原副笔，已保留当前画世界笔刷内容');
       const baked = list.filter(function (b) { return b._bruGrainInTip; }).length;
       if (baked) warnings.push(baked + ' 支画世界笔刷的逐笔尖纹理已合成到形状中，混合与深度动态为近似效果');
-      /* 【第232轮】未知字段总量超 4KB/支 安全阀触发时的告警（透传被跳过，字段不随 brushset 保留）。 */
-      const skippedUnknown = list.filter(function (b) { return b._rawUnknownSkipped; }).length;
-      if (skippedUnknown) warnings.push(skippedUnknown + ' 支笔刷的未知字段总量超过 4KB，已跳过透传（这些字段不随 brushset 保留）');
       return warnings;
     }
 
-    /* 【第285轮】收尾：写 brushset 容器 + 纹理/未知字段告警（原后半段原样搬移） */
+    /* 【第285轮】收尾：写 brushset 容器 + 纹理告警（原后半段原样搬移） */
     function brushsetPairSummary(bytes, list, skipped, grain, opts) {
       const warnings = [...new Set(brushsetWarnings(list).concat(grain.warnings(), goPaintPressureWarnings(list, opts),
         abrTransferWarnings(list, 'brushset', opts), kritaFlowWarnings(list, 'brushset', opts), bruPcPressureWarnings(list, 'brushset', opts)))];

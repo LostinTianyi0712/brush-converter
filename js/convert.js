@@ -1227,64 +1227,6 @@
     return Array.isArray(points) && points.length === 3 && points[0] === BLEED_START &&
       points[1] === BLEED_END && bleedPoint(points[2]) ? points[2] : null;
   }
-  function savedRenderSettings(brush, baseline, opts, keepSize) {
-    const taperOff = brush.taperOn === false && brush._rawNormalized.taperOn === true;
-    const pencilOff = opts.pressure === false || taperOff;
-    return PC_RENDER_GROUPS.map(function (group) {
-      // The generated burnt-edge helper copies main settings, but
-      // has no native Sub01 direction of its own.
-      if ((group.direction || group.stampRotation || group.position) && brush._burntOutlineHelper) return null;
-      if (renderOverridden(group, brush, opts, keepSize)) return null;
-      if (!(pencilOff && group.pressureTaper) &&
-          (group.sourceControls || group.controls).some(key =>
-            key !== group.directTilt && brush[key] !== brush._rawNormalized[key])) return null;
-      const values = group.keys.map(function (key) {
-        const v = brush._params[key];
-        if (!Number.isFinite(v) && typeof v !== 'boolean') return null;
-        return pencilOff ? (PC_PENCIL_TAPER_OFF[key] ?? v) : v;
-      });
-      // These normalized values use the same 0..1 units as the first
-      // native field. Preserve an explicit pre-export edit (including 0),
-      // without guessing per-channel trigger angles after a global change.
-      const key = group.directTilt;
-      if (key && brush[key] !== brush._rawNormalized[key]) {
-        if (!Number.isFinite(brush[key]) || !Number.isFinite(values[0])) return null;
-        values.fill(null);
-        values[0] = brush[key];
-      }
-      if (invalidRenderValues(group, values) || !values.some(v => v !== null)) return null;
-      const record = { values, controls: renderControlValues(baseline, group) };
-      if (group.stampRotation) {
-        // Only the clipped interval needs a backup; lower values retain
-        // the regular f21 conversion, including a deliberately cleared 0.
-        if (!(values[0] > 1) || baseline.angleJitterDeg !== 180) return null;
-      }
-      if (group.position) {
-        if (!matchesPlotProjection(baseline, values, brush._params.shapeCount, opts.scatterScale)) return null;
-        record.shapeCount = brush._params.shapeCount;
-        if (opts.scatterScale !== undefined) record.scale = opts.scatterScale;
-      }
-      if (group.stampRotation || group.position) {
-        record.tip = stampTipSignature(baseline.tip);
-        if (!record.tip) return null;
-      }
-      // A native zero slider alone does not mean "disable Pencil Taper".
-      // Retain that explicit intent across a later Touch slider adjustment.
-      if (group.pressureTaper && opts.pressure === false && baseline.pressure === false && values[0] === 0) {
-        record.pencilOff = true;
-      }
-      if (group.bleed) {
-        const text = nativeBleedPoint(brush._params);
-        const current = brush.procreatePressureCurves && brush.procreatePressureCurves.dynamicsPressureBleedCurve;
-        if (text && Array.isArray(current) && current.length === 3 &&
-            [[0, 0], [1, 1], bleedPoint(text)].every(([x, y], i) =>
-              Array.isArray(current[i]) && current[i].length === 2 && current[i][0] === x && current[i][1] === y)) {
-          record.bleedPoint = text;
-        }
-      }
-      return record;
-    });
-  }
   // Five-group sidecars lack pressure/jitter scalars; eleven-group
   // sidecars lack native pressure response and smoothing; twelve-group
   // sidecars lack Apple Pencil Bleed; thirteen-group sidecars lack tilt.
@@ -1658,32 +1600,6 @@
     }
     return null;
   }
-  function writePcScalar(brush, baseline, opts) {
-    const p = brush._params, before = brush._rawNormalized;
-    if (!p || !before || !baseline) return null;
-    const native = {}, snapshot = {};
-    for (const key of ['paintSize', 'minSize', 'maxSize', 'plotSpacing']) {
-      if (!Number.isFinite(p[key]) || p[key] < 0 || p[key] > 100) return null;
-      native[key] = p[key];
-    }
-    for (const key of ['sizePx', 'minSizeRatio', 'maxSizePx', 'spacingPct']) {
-      if (!Number.isFinite(baseline[key])) return null;
-      snapshot[key] = baseline[key];
-    }
-    snapshot.pressureSize = !!baseline.pressureSize; snapshot.pressure = !!baseline.pressure;
-    snapshot.canvas = bruCanvasMode(baseline);
-    // Do not capture stale source settings after an in-memory edit.
-    const sizeValid = opts.pressure === undefined && (opts.sizeScale || 1) === 1 && ['sizePx', 'minSizeRatio', 'maxSizePx', 'pressureSize', 'pressure'].every(k =>
-      (k === 'sizePx' && brush._pcScalarSyncedSize) || brush[k] === before[k]);
-    const spacingValid = !(opts.spacingOverride > 0) && brush.spacingPct === before.spacingPct;
-    const render = savedRenderSettings(brush, baseline, opts, sizeValid);
-    const data = util.utf8Encode(JSON.stringify({version: 1, native, baseline: snapshot, sizeValid, spacingValid, render}));
-    if (data.length > 8192) return null;
-    const chunk = new Uint8Array(data.length + 12), view = new DataView(chunk.buffer);
-    view.setUint32(0, data.length); chunk.set(util.utf8Encode('bcPS'), 4); chunk.set(data, 8);
-    view.setUint32(chunk.length - 4, util.crc32(chunk, 4, chunk.length - 4));
-    return chunk;
-  }
 
   // Raw assets of a Procreate dual brush whose secondary was baked into the BRU tip.
   const PC_DUAL_CHUNK = 'bcPD';
@@ -1759,14 +1675,6 @@
   }
   const PC_ARCHIVE_CHUNK = 'bcPA';
   const PC_ARCHIVE_MAX = 4 * 1024 * 1024;
-  function nativeArchiveUntouched(b, pixelHashes) {
-    // A Procreate archive rebuilt from a native BRU already carries the BRU
-    // metadata and tip for its return trip. Appending a second backup changes
-    // the tip's content ID while its original BRU metadata still refers to it.
-    return !!(b && b.source === 'procreate' && !b._bruExtra && !b._bruTexParams && !b._bruPressure &&
-      !b.shapeInverted && !b.flipX && !b.flipY && b._rawArchive && b._rawArchive.length <= PC_ARCHIVE_MAX &&
-      b._rawBrushState === util.brushFingerprint(b, pixelHashes) && b._rawGrainState === util.brushFingerprint({tip:b._grainRgba}, pixelHashes));
-  }
   function archiveLayerPrefix(b, version) {
     let normalized = b;
     if (version === 2 && b.tip && b.tip.rgba) {
@@ -1810,14 +1718,6 @@
     if (previewCache) previewCache.set(bytes, false);
     return false;
   }
-  function sourceNativePreview(brush) {
-    const entries = brush && brush._rawEntries;
-    if (!Array.isArray(entries) ||
-        brush._rawTipState !== util.brushFingerprint({tip:brush.tip}) ||
-        brush._rawGrainState !== util.brushFingerprint({tip:brush._grainRgba})) return null;
-    const matches = entries.filter(e => e.name === 'QuickLook/Thumbnail.png');
-    return matches.length === 1 && validNativePreview(matches[0].data) ? matches[0].data : null;
-  }
   function readNativeArchive(bytes) {
     if (!bytes || !png.isPng(bytes)) return null;
     for (let at=8; at+12<=bytes.length;) {
@@ -1849,35 +1749,6 @@
       at=end;
     }
     return null;
-  }
-  function writeNativeArchive(brush, baseline, opts) {
-    const archive=brush._rawArchive;
-    if (!archive || archive.length>PC_ARCHIVE_MAX) return null;
-    const name = String(baseline.name || '');
-    const fileName = sanitizeName(name, 0);
-    const record = {version:2, fingerprint:archiveLayerPrefix(baseline, 2) + fileName,
-      link:baseline.bruDualRefUuid || null, enabled:baseline.bruDualEnabled, canvas:bruCanvasMode(baseline), pressureHSV:bruPressureHSV(baseline)};
-    if (record.link && Number.isInteger(baseline.bruDualBlendMode)) {
-      const scalar = baseline._pcScalar || readPcScalar(baseline._rawTipPng);
-      const dual = scalar && scalar.render && scalar.render[1];
-      if (!dual || !Array.isArray(dual.controls) || dual.controls[1] !== baseline.bruDualBlendMode) record.dualMode = baseline.bruDualBlendMode;
-    }
-    if (name !== fileName) {
-      const writtenName = opts._noFilePassthrough ? fileName : name;
-      record.nameHash = util.md5(util.utf8Encode(writtenName));
-    }
-    const state=util.utf8Encode(JSON.stringify(record));
-    let thumbnail=sourceNativePreview(brush);
-    if (thumbnail && 12+state.length+archive.length+thumbnail.length>PC_ARCHIVE_MAX) thumbnail=null;
-    const version=thumbnail ? 2 : 1, header=version===2 ? 12 : 8;
-    const n=header+state.length+archive.length+(thumbnail ? thumbnail.length : 0);
-    if (state.length>2048 || n>PC_ARCHIVE_MAX) return null;
-    const out=new Uint8Array(n+12), view=new DataView(out.buffer);
-    view.setUint32(0,n);out.set(util.utf8Encode(PC_ARCHIVE_CHUNK),4);view.setUint32(8,version);view.setUint32(12,state.length);
-    if (version===2) view.setUint32(16,archive.length);
-    out.set(state,8+header);out.set(archive,8+header+state.length);
-    if (thumbnail) out.set(thumbnail,8+header+state.length+archive.length);
-    view.setUint32(out.length-4,util.crc32(out,4,out.length-4));return out;
   }
   // f122 is a BRU index, not a Procreate index. Resolve its actual name:
   // reversing a many-to-one approximation can turn Lighten into Screen.
@@ -2056,61 +1927,6 @@
       return Object.keys(changes).length ? bplist.patchKeyedArchive(saved.archive, changes) : saved.archive;
     } catch (_) { return null; }
   }
-  function unchangedNativePreviewLayer(layer) {
-    if (!layer) return false;
-    const fingerprint = util.brushFingerprint(layer);
-    return layer._rawBrushState === fingerprint ||
-      (!!layer._pcNativeArchiveEligible && layer._pcNativePairState === fingerprint);
-  }
-  function dualBridgeWrite(brush, baseline, previewOriginal) {
-    try {
-      const generated = zip.read(procreate.writeBrush(brush, { _keepLibraryReferences: true }));
-      const entries = [], allowed = /^(?:Sub01\/)?(?:Brush\.archive|Shape\.png|Grain\.png)$/;
-      const sourcePair = previewOriginal || brush;
-      let total = 0;
-      for (const e of generated) {
-        if (!allowed.test(e.name)) continue;
-        total += e.size;
-        if (total > PC_DUAL_MAX || e.size > (e.name.endsWith('Brush.archive') ? 4 * 1024 * 1024 : PC_GRAIN_ASSET_MAX)) return null;
-        let data = e.data();
-        const sub = e.name.startsWith('Sub01/');
-        const original = sub ? brush.dualSubBrush : brush;
-        const sourceLayer = sub ? sourcePair.dualSubBrush : sourcePair;
-        if (sourceLayer && e.name.endsWith('Brush.archive') && sourceLayer._rawArchive &&
-            unchangedNativePreviewLayer(sourceLayer) &&
-            sourceLayer._rawTipState === util.brushFingerprint({tip:sourceLayer.tip}) &&
-            sourceLayer._rawGrainState === util.brushFingerprint({tip:sourceLayer._grainRgba})) data = sourceLayer._rawArchive;
-        if (original && e.name.endsWith('Grain.png') && original._rawGrain &&
-            original._rawGrainState === util.brushFingerprint({tip: original._grainRgba})) data = original._rawGrain;
-        if (original && e.name.endsWith('Shape.png') && original._rawShape &&
-            original._rawTipState === util.brushFingerprint({tip: original.tip}) && !original.flipX && !original.flipY &&
-            !!original.shapeInverted === !!(original._rawNormalized || {}).shapeInverted) data = original._rawShape;
-        if (e.name.endsWith('.png') && !procreateGrainPng(data)) return null;
-        entries.push({name: e.name, data});
-      }
-      for (const pair of [['', sourcePair], ['Sub01/', sourcePair.dualSubBrush]]) {
-        const layer = pair[1], preview = sourceNativePreview(layer);
-        if (preview && unchangedNativePreviewLayer(layer) && total + preview.length <= PC_DUAL_MAX) {
-          entries.push({name:pair[0] + 'QuickLook/Thumbnail.png', data:preview});
-          total += preview.length;
-        }
-      }
-      if (!entries.some(e => e.name === 'Brush.archive') || !entries.some(e => e.name === 'Sub01/Brush.archive')) return null;
-      const archive = zip.write(entries);
-      const state = util.utf8Encode(JSON.stringify({ fingerprint: dualBridgeState(baseline),
-        sizePx: baseline.sizePx, name: baseline.name, bruColor: baseline.bruColor,
-        colorJitterFgBg: baseline.colorJitterFgBg, canvas: bruCanvasMode(baseline), pressureHSV: bruPressureHSV(baseline) }));
-      const n = 8 + state.length + archive.length;
-      if (n > PC_DUAL_MAX || state.length > 4096) return null;
-      const chunk = new Uint8Array(n + 12), view = new DataView(chunk.buffer);
-      view.setUint32(0, n); chunk.set(util.utf8Encode(PC_DUAL_CHUNK), 4);
-      view.setUint32(8, 1); view.setUint32(12, state.length);
-      chunk.set(state, 16); chunk.set(archive, 16 + state.length);
-      view.setUint32(chunk.length - 4, util.crc32(chunk, 4, chunk.length - 4));
-      return chunk;
-    } catch (_) { return null; }
-  }
-
   function procreateGrainPng(bytes) {
     return bytes && bytes.length >= 45 && bytes.length <= PC_GRAIN_ASSET_MAX &&
       png.isPng(bytes) && util.u32(bytes, 8) === 13 && util.ascii(bytes, 12, 4) === 'IHDR' &&
@@ -2180,12 +1996,6 @@
   }
 
   /* 从一个 Procreate 源笔刷推断标记（只在源确实没有 Shape 时产出）。 */
-  function writeProcreateMarkChunk(brush) {
-    const noShape = !!(brush && !brush._rawShape && !brush.shapeFromLibrary && brush.tipSource === 'none');
-    const bundled = brush && typeof brush.bundledShapePath === 'string' && brush.bundledShapePath ? brush.bundledShapePath : undefined;
-    return buildMarkChunk(noShape, bundled);
-  }
-
   function readProcreateMarkChunk(bytes) {
     if (!bytes || !png.isPng(bytes)) return null;
     for (let at = 8; at + 12 <= bytes.length;) {
@@ -2213,61 +2023,6 @@
       at = end;
     }
     return null;
-  }
-
-  function writeProcreateGrainChunk(brush, unbakedTip, originalBrush, targetF123, targetTexture, targetSettings, targetHasTexture) {
-    if (brush.source !== 'procreate' || brush._bruExtra || brush._bruTexParams) return null;
-    const libraryOnly = !brush._rawGrain && procreateLibraryGrain(brush.bundledGrainPath) &&
-      ((!brush._grainRgba && !brush.hasTexture) || brush.grainFromLibrary);
-    if (!libraryOnly && !procreateGrainPng(brush._rawGrain)) return null;
-    const grain = libraryOnly ? new Uint8Array(0) : brush._rawGrain;
-    const params = procreate.grainArchiveScalars(brush._params);
-    params.grainDepth = (libraryOnly || brush.hasTexture) ? (brush.textureDepth === undefined ? 0.6 : brush.textureDepth) : 0;
-    if (Number.isFinite(targetF123) && targetF123 >= 0 && targetF123 <= 1 && targetTexture && targetTexture.length &&
-        targetSettings && [targetSettings.scale, targetSettings.brightness, targetSettings.contrast].every(Number.isFinite)) {
-      params._bruF123 = targetF123;
-      params._bruTextureMd5 = util.md5(targetTexture).toUpperCase();
-      params._bruSettings = targetSettings;
-    }
-    if (!targetHasTexture) params._bruTextureAbsent = true;
-    if (libraryOnly) params._bundledGrainPath = brush.bundledGrainPath;
-    // 第347轮（缺陷清单 L824）：源 Procreate 笔刷原本无 Shape.png（如缪斯之梦主笔「无 Shape、只有 Grain」）时，
-    // 记录 _noShape 标记（及可选 bundledShapePath），经 BRU 往返回写 brushset 时不再凭空补合成硬圆 Shape.png。
-    if (!brush._rawShape && !brush.shapeFromLibrary && brush.tipSource === 'none') {
-      params._noShape = true;
-      if (brush.bundledShapePath) params._bundledShapePath = brush.bundledShapePath;
-    }
-    let shape = new Uint8Array(0);
-    const original = originalBrush || brush;
-    if (libraryOnly && original.grainFromLibrary && original._rawShape &&
-        original._rawTipState === util.brushFingerprint({tip:original.tip}) && !original.flipX && !original.flipY) {
-      shape = original._rawShape;
-      params._shapeInverted = !!original.shapeInverted;
-    } else if (unbakedTip) {
-      const { w, h, rgba } = unbakedTip;
-      const gray = new Uint8Array(w * h);
-      for (let i = 0; i < gray.length; i++) gray[i] = rgba[i * 4 + 3];
-      shape = png.encodeGray(w, h, gray);
-    }
-    if (shape.length && !procreateGrainPng(shape)) return null;
-    const data = util.utf8Encode(JSON.stringify(params));
-    const payloadLength = PC_GRAIN_HEADER + data.length + grain.length + shape.length;
-    const chunk = new Uint8Array(payloadLength + 12);
-    const view = new DataView(chunk.buffer);
-    view.setUint32(0, payloadLength);
-    chunk.set(util.utf8Encode(PC_GRAIN_CHUNK), 4);
-    view.setUint32(8, 1);
-    view.setUint32(12, data.length);
-    view.setUint32(16, grain.length);
-    chunk.set(data, 20);
-    chunk.set(grain, 20 + data.length);
-    chunk.set(shape, 20 + data.length + grain.length);
-    view.setUint32(chunk.length - 4, util.crc32(chunk, 4, chunk.length - 4));
-    return chunk;
-  }
-
-  function addProcreateGrainChunk(bytes, chunk) {
-    return util.concat([bytes.subarray(0, bytes.length - 12), chunk, bytes.subarray(bytes.length - 12)]);
   }
 
   function procreateGrainState(brush) {
@@ -2890,14 +2645,14 @@
   const exportBruPackMod = isNode ? require('./export-bru-pack.js') : root.BC.exportBruPack;
   const {
     dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, resolveDualInfo,
-    guardedScalePairs, nativePairScaleClamp, buildBruDualPairBrushes, makeBruDualPair,
+    buildBruDualPairBrushes, makeBruDualPair,
     makeBruEmbedded, burntOutlineCandidate, nativeDualBorderCandidate, expandBurntOutlineVariants,
     applyBurntOutline, planBruGrouping, guardedPackOrigins, brushGroupPath, groupBrushBuckets,
     makeBruPack, makeBruPackAsync
   } = exportBruPackMod.create({
     util, png, hsjModel, procreate, bru, rawBrushUnchanged, MIN_TEXTURE_SCALE, sanitizeName,
     packDisplayName, genUuid, grainLayerWillApply, grainStaysInTip, rawVarintField,
-    nativeArchiveUntouched, procreateGrainPng, pressureKeys, nativePressureEdit,
+    pressureKeys, nativePressureEdit,
     nativeBruSubInkSource, bruAbsentFields, CSP_PAINT_MIX_WARNING, PC_PAINT_MIX_WARNING,
     MISSING_BRU_MATERIAL, SUB_PAPER_WARNING, yieldTick, abortError, convertReportMod,
     // 报告与单支导出也使用双笔判断，等实际打包时再调用它们。
@@ -2979,10 +2734,8 @@
     isKritaSpikedTip, synthTip, dualNeedsPair, makeBruEmbedded, bruProcreateColor, bruSecondaryJitter,
     hardnessFromAlpha, isPlainHardDisc, BRU_MAX_SIZE_PX, BRU_AUTO_SPACING_PCT, BRU_MIN_SPACING_PCT,
     bruIndependentTexture, dormantBruTexture, bruTextureBytes, expandTinyBinaryTip, isBinarySquareTip,
-    applyProcreateCanvas, writePcScalar, libraryBridgeState, nativeArchiveUntouched,
-    writeNativeArchive, allowNativeProcreateRestore, eligibleNativeArchive, dualBridgeWrite,
-    procreateGrainPng, procreateLibraryGrain, buildMarkChunk, writeProcreateMarkChunk,
-    writeProcreateGrainChunk, addProcreateGrainChunk, unchangedProcreateGrain, burntOutlineCandidate,
+    applyProcreateCanvas,
+    burntOutlineCandidate,
     nativeDualBorderCandidate, applyBurntOutline, scaleBruLinkTemplate, scaleBruF121InMeta,
     nativePressureEdit, bridgedPressureEdit, editedPressureFields, bruV7DirectionOff,
     nativeBruWriteKeys, nativeBruFloatFields, editEmbeddedPressure, readMetaField7, bruFieldNumberSet,
@@ -3105,16 +2858,6 @@
         }
         if ((writerName === 'makeBruPack' || writerName === 'makeBruPackAsync') &&
             args[1]?._compactPrimaries?.size) guardedPackOrigins.set(clean, b);
-        if (!crossFormat && b && (nativeArchiveUntouched(b) ||
-            (b._pcNativeArchiveEligible && b._pcNativePairState === util.brushFingerprint(b)))) {
-          clean._pcNativeArchiveEligible = true;
-          clean._pcNativePairState = util.brushFingerprint(clean);
-          if (writerName === 'makeBruDualPair') {
-            try {
-              if (nativePairScaleClamp(b, clean)) guardedScalePairs.add(clean);
-            } catch (_) { /* Incomplete original evidence: keep the ordinary guarded export. */ }
-          }
-        }
         return clean;
       };
       if (Array.isArray(first)) {

@@ -9,7 +9,7 @@
       isKritaSpikedTip, synthTip, dualNeedsPair, makeBruEmbedded, bruProcreateColor, bruSecondaryJitter,
       hardnessFromAlpha, isPlainHardDisc, BRU_MAX_SIZE_PX, BRU_AUTO_SPACING_PCT, BRU_MIN_SPACING_PCT,
       bruIndependentTexture, dormantBruTexture, bruTextureBytes, expandTinyBinaryTip, isBinarySquareTip,
-      applyProcreateCanvas, procreateGrainPng, burntOutlineCandidate,
+      applyProcreateCanvas, burntOutlineCandidate,
       nativeDualBorderCandidate, applyBurntOutline, scaleBruLinkTemplate, scaleBruF121InMeta,
       nativePressureEdit, bridgedPressureEdit, editedPressureFields, bruV7DirectionOff,
       nativeBruWriteKeys, nativeBruFloatFields, editEmbeddedPressure, readMetaField7, bruFieldNumberSet,
@@ -169,7 +169,6 @@
 
     function makeBruInner(brush, opts) {
       opts = opts || {};
-      const originalBrush = brush;
       // Procreate imports from our BRU bridge normally reconstruct the original
       // native pair. An explicit static output is not that default: detach the
       // live link, but keep the secondary mask for the existing guarded blend.
@@ -300,22 +299,20 @@
         : null;
       let textureBaked = false, kritaStaticSubtract = false;
       let edgeGammaOn = false;
-      let unbakedTip;
       /* 【第435轮（作者：Lead）】本次输出实际使用的纹理深度：烘焙深度被截断时（`_bakeDepthCap`）用它写
-         f123 / bcPG chunk，而不改 brush.textureDepth 本身。 */
+         f123，而不改 brush.textureDepth 本身。 */
       let texDepthEff = brush.textureDepth;
       // 反相或关闭烘焙后，不能沿用上一次导出对深色纹理的不透明度补偿。
       let bakeDepthCap = null;
       /* 【第401轮（作者：Lead）】#119：hardness 由笔尖 alpha 反推（L2847 hardnessFromAlpha），
          而烘焙会改变 alpha 分布 → 烘焙越强硬度越低。这里在烘焙前留一份原始笔尖引用，
-         供硬度反推使用；单独开变量是为了不动 unbakedTip 的语义（它还给 writeProcreateGrainChunk 用）。 */
+         供硬度反推使用。 */
       let tipForHardness;
       /* 【第419轮（作者：Antigravity）】保留 fromSubGrain 时主笔移动颗粒烘进主笔尖（满足移动主颗粒+固定副纸纹双保留），
          把真正的衰减根因归口到下方两处：独立纹理层亮度/对比/反相改读 sub 源参数，以及 flow 补偿不再被 fromSubGrain 屏蔽。 */
       if (brush.source !== 'bru' && brush.hasTexture && opts.noTextureBake !== true && (!texMatchId || (match && match.fromSubGrain))) {
         const texture = textureGray(brush);
         if (texture) {
-          if (brush.source === 'procreate' && procreateGrainPng(brush._rawGrain)) unbakedTip = { w, h, rgba };
           tipForHardness = rgba;   /* 【第401轮】烘焙前的原始笔尖（下一行起 rgba 会被换成副本） */
           const bakeDepth = brush.textureDepth === undefined ? 0.35 : brush.textureDepth;
           /* 【第435轮（作者：Lead）】把烘焙参数提成变量，供「深度截断」重烘复用（原为内联字面量）。 */
@@ -361,7 +358,7 @@
             rgba = new Uint8Array(tipForHardness);
             bakeTextureIntoRGBA(rgba, w, h, bakeOpts, capDepth, grainTone, bakeFloor);
             bakeDepthCap = { rawRatio: rawDepthRatio, sourceDepth: bakeDepth, depth: capDepth };
-            /* 只把截断后的深度交给**本次输出**（f123 / bcPG chunk），绝不写回 brush.textureDepth ——
+            /* 只把截断后的深度交给**本次输出**（f123），绝不写回 brush.textureDepth ——
                同一个 brush 对象会被多次转换（关纹理、开纹理、打包），写回会让后一次调用读到被改过的源值
                （`bru_periodic_grain_test` 第 61 行就是这么被打红的）。 */
             texDepthEff = capDepth;
@@ -425,7 +422,7 @@
       // only on the rim. Multiply preserves this converted coverage mask.
       const effectiveTextureBlendMode = hardMixGrain ? 0 : brush.bruTextureBlendMode;
       // Procreate hard-mix Grain encodes ink darkness; BRU texture pixels encode
-      // coverage. Convert polarity once, while retaining source Grain in bcPG.
+      // coverage. Convert polarity once.
       const effectiveTextureInverted = match && match.noInvert ? false
         : (hardMixGrain ? !layerSource.textureInverted : layerSource.textureInverted);
       const subLayerTone = subLayerBrush && subLayerBrush._params && !subLayerBrush._bruTexParams && !subLayerBrush._nativeTexFromBru
@@ -461,11 +458,10 @@
           (!brush._bruTipShapeHash || (brush._rawShape && util.md5(brush._rawShape) === brush._bruTipShapeHash))) ||
         (brush._rawTipPng && brush._rawTipPng.length && brush._bruForceRawTipPng)
       );
-      let pngBytes = canRestoreTipRaw
+      const pngBytes = canRestoreTipRaw
         ? new Uint8Array(brush._bruTipRaw || brush._rawTipPng)
         // 中大图降低无损压缩强度，笔尖像素及尺寸保持不变。
         : png.encode(w, h, encodeRgba, w * h >= 128 * 128 ? 1 : undefined);
-      const predecodedTip = !canRestoreTipRaw ? { w, h, rgba: encodeRgba } : null;
       const sizeScale = opts.sizeScale || 1;
       let sizePx = (brush.sizePx || 100) * sizeScale;
       /* 【第421轮（作者：Antigravity）】画世界Pro 会将 PNG 笔尖的非透明外接框自动拉满至 f8（sizePx），
@@ -556,7 +552,6 @@
       // Both adjustments limit opacity. Use the stricter limit once.
       const outputOpacity = densityOpacity === null ? calibratedOpacity : Math.min(densityOpacity, calibratedOpacity);
       if (densityInfo) densityInfo.opacity = Math.round(outputOpacity * 100) / 100;
-      const rawUnchanged = !brush._rawState || Object.keys(brush._rawState).every(function (key) { return brush[key] === brush._rawState[key]; });
       // 单色白底的描边走 applyBurntOutline。已标定的原生双色对沿用画世界变暗、亮度和强度 100% 的默认值。
       const automaticBorder = opts._linkTargetPresent && nativeDualBorderCandidate(brush, opts);
       const burntBorder = (!brush.borderOn && !automaticBorder && !burntOutlineApplied && !burntOutlineCandidate(brush, opts) &&

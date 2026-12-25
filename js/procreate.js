@@ -38,12 +38,6 @@
     if (!(span > 0)) return 0.5;
     return Math.max(0, Math.min(1, area / span));
   }
-  function bytesToB64(bytes) {
-    if (typeof Buffer !== 'undefined' && Buffer.from) return Buffer.from(bytes).toString('base64');
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
-  }
   function b64ToBytes(s) {
     if (typeof Buffer !== 'undefined' && Buffer.from) return new Uint8Array(Buffer.from(s, 'base64'));
     const bin = atob(s), out = new Uint8Array(bin.length);
@@ -51,20 +45,6 @@
     return out;
   }
 
-  /* 【第291轮（作者：Claude）R290-04】副笔尖 RGB 是否「单一非白色」（如焦边描边的深色副笔 07050a）。
-     Procreate 的 Shape 只有灰度，副笔尖颜色出去就没了；只在颜色单一时记成 [r,g,b] 带回，彩色笔尖不处理。 */
-  function uniformTipRgb(tip) {
-    const px = tip && tip.rgba;
-    if (!px || !(tip.w > 0) || !(tip.h > 0) || px.length !== tip.w * tip.h * 4) return undefined;
-    let r = -1, g = -1, b = -1;
-    for (let i = 0; i < px.length; i += 4) {
-      if (!px[i + 3]) continue;
-      if (r < 0) { r = px[i]; g = px[i + 1]; b = px[i + 2]; continue; }
-      if (px[i] !== r || px[i + 1] !== g || px[i + 2] !== b) return undefined;
-    }
-    if (r < 0 || (r === 255 && g === 255 && b === 255)) return undefined;
-    return [r, g, b];
-  }
   function isProcreate(bytes) {
     if (!zip.isZip(bytes)) return false;
     try {
@@ -266,8 +246,7 @@
   /* 画世界 BRU 源若开启大小压感但 minSizeRatio >= 0.999（最小尺寸=100%），压力对尺寸无实际缩小作用；
      若直接写 Procreate minSize = maxSize，既会锁死尺寸滑块，又会使 roundnessArchiveParam 的
      [minSize, maxSize] 插值跨度坍缩为 0，把扁笔刷（如 24% 亮片、53% 铁锈铺）强行变成 100% 正圆。
-     改为写出 minSize=0 + dynamicsPressureSize=0（物理上同样恒为 sizePx 且滑块与圆度完全正常），
-     并在 brushConvBruExtra 记 fullMinSizeNoop 保证 BRU↔brushset 往返无损。 */
+     改为写出 minSize=0 + dynamicsPressureSize=0（物理上同样恒为 sizePx 且滑块与圆度完全正常）。 */
   function bruFullMinSizeNoop(brush) {
     if (!brush || brush.source !== 'bru' || brush._carriedProcreateGrain) return false;
     const pressure = brush.pressureSize === undefined ? brush.pressure : brush.pressureSize;
@@ -1037,7 +1016,7 @@
       countJitterPct: countJitterRaw * 100,
       source: 'procreate'
     };
-    /* 【第224轮】brushset 不存 BRU 的纹理参数，导出时写在 archive 的 brushConvBruTex 里。
+    /* 【第224轮】旧版转换器将 BRU 纹理参数写在 archive 的 brushConvBruTex 里。
        读回后立刻落到公开字段上（而不是等 makeBru 再 patch）—— 否则调用方显式改过的
        textureInverted / textureDepth 会被存档里的旧值覆盖回去，f29/f123 全写错。 */
     if (fromGoPaint && pressSize > 0 && fullSize > 0) {
@@ -2262,7 +2241,6 @@
     // (renderingMaxTransfer=true) 服从 α = maxOpacity^3.5 且整笔钳制，导致 op ≤ 0.15 时四舍五入为 0/255 完全不出墨。
     // 对 BRU 源且 0 < opacity < 1 的笔刷，改用强烈混合·非钳制（renderingMaxTransfer=false, renderingRecursiveMixing=true，
     // 第342轮实测单章 α ≈ maxOpacity^2.5 且支持重叠累积），并按 op^(1/2.5) 折算 maxOpacity；
-    // 源线性值同时记录在 brushConvBruExtra.opacity 供 BRU↔brushset 往返无损还原。
     const rawOpacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
     const bruLowOp = brush.source === 'bru' && rawOpacity > 0 && rawOpacity < 1;
     const outMaxOpacity = bruLowOp ? Math.pow(rawOpacity, 1 / 2.5) : rawOpacity;
@@ -2729,16 +2707,6 @@
       params.textureApplication = grainRef.textureApplication;
     }
     if (opts.noTextureBake === true && brush.source === 'procreate') nativeGrainOff(params, params);
-    /* 纹理的 BRU 参数（缩放/亮度/对比度/反相/深度/混合）Procreate 侧没有对等存储位，
-       不存下来转回 bru 时会被重置成默认值 —— 实测「还行」textureScale 1 → 0.0215
-       （缩到 1/46、平铺密到看不见，肉眼看就是「不出墨」），brightness 51→100。 */
-    /* 【第225轮·真机】BRU 有一组数值 Procreate 没有对等存储位，不存下来转回时会被重算而失真：
-       「蜡笔」hardness 0.39 → 0.988（软笔变硬笔，墨量涨 4~5 倍）、maxSizePx 500 → 70、
-       「34亮片」scatterPct 207 → 100（散布收紧，墨芯深一倍）。真机像素量化已确认这些是主因。 */
-    /* 【第236轮·清理】这里以前每支都写一份 78 键的 `brushConvBruFull` 快照，
-       但全仓没有任何读取点（第227轮的「全字段还原」方案已回滚）。属于纯死变量，
-       白占 archive 体积（每支几百字节到 1KB），删除。字段保真现在走两条路：
-       逐字段 `brushConvBruExtra` + 白名单外的未知字段原样透传。 */
     return bplist.writeKeyedArchive(params, 'SilicaBrush', ['SilicaBrush', 'ValkyrieBrush', 'NSObject']);
   }
 
