@@ -7,9 +7,9 @@
 
   /* 网盘与 GitHub 下载源：发现新版本时通过公告式弹窗展示 */
   const PAN_URLS = {
-    baidu: 'https://pan.baidu.com/s/18i_OApPdGxrISveMVE0tCg?pwd=ykvp',
-    baiduCode: 'ykvp',
-    quark: 'https://pan.quark.cn/s/2c3de2001a25',
+    baidu: 'https://pan.baidu.com/s/1vfaOx9ka-9Nn6xhL1v45kw?pwd=vhn8',
+    baiduCode: 'vhn8',
+    quark: 'https://pan.quark.cn/s/e9e0ef86c883',
     github: 'https://github.com/LostinTianyi0712/brush-converter/releases/latest'
   };
 

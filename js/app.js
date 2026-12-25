@@ -2645,7 +2645,7 @@
   if (previewListMod) previewListMod.initPreviewToolbar();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.187';
+const APP_VERSION = '2.8.188';
 /* 检查更新总开关：已开启（顶部横幅 + 公告式下载弹窗 + 底栏手动检查）；
    放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = true;
@@ -2813,6 +2813,19 @@ const UPDATE_ENABLED = true;
     shapeLibMod = window.BCApp.shapeLib.createShapeLib({
       BC, state, $, window, document, location, toast, pushLog, setProgress, sleep,
       isBusy, render, parseRecord, parsedTipLimit, libraryResourceCount,
+      async libraryUpdateHint() {
+        // 版本服务不可达时仍可从可用镜像下载，本地缓存无需联网检查。
+        let timer, info;
+        try {
+          info = updateUiMod?.UPDATE.latest || await Promise.race([checkForUpdate({ silent: true }), new Promise(resolve => {
+            timer = setTimeout(() => resolve(null), 3000);
+          })]);
+        } finally { clearTimeout(timer); }
+        if (!info || !BC.update.isNewer(info.version, APP_VERSION)) return '';
+        return window.BrushNative || window.BrushDesktop
+          ? '请先更新笔刷转换器至 v' + info.version + '，再下载图库。已有图库仍可使用。'
+          : '请刷新网页更新至 v' + info.version + '，再下载图库。已有图库仍可使用。';
+      },
       installHsjBytes: (bytes, signal, runToken) => hsjLibMod ? hsjLibMod.installHsjBytes(bytes, signal, runToken) : false,
       backfillHsjShapesInFiles: () => backfillHsjShapesInFiles()
     });

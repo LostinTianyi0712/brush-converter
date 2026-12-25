@@ -9,7 +9,7 @@
     return '<h2>公告</h2>' +
       '<div class="modal-body">本工具<b>免费发布</b>，获取地址：<br>' +
       '<a href="https://xhslink.cn/o/3oISiVWckx3" target="_blank" rel="noopener">小红书发布页</a>　' +
-      '<a href="https://pan.quark.cn/s/2c3de2001a25" target="_blank" rel="noopener">夸克网盘下载</a><br>' +
+      '<a href="https://pan.quark.cn/s/e9e0ef86c883" target="_blank" rel="noopener">夸克网盘下载</a><br>' +
       'GitHub：<a href="https://github.com/LostinTianyi0712" target="_blank" rel="noopener">LostinTianyi0712</a><br>' +
       'QQ：<b>941034827</b><br>' +
       '如付费获取，请联系商家退款。</div>' +

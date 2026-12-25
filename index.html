@@ -355,14 +355,17 @@
               <div class="opt-section">素材库</div>
               <div class="opt-row">
                 <div class="opt opt-shapelib">
-                  <label>内置笔尖图库（可选，Procreate 缺图时用）</label>
+                  <label>Procreate 笔尖与颗粒图库（可选）</label>
                   <div class="shapelib-btns">
                     <button id="btnShapeLibDir" type="button" class="btn ghost">选择图库文件夹</button>
                     <button id="btnShapeLib" type="button" class="btn ghost">选择图库 ZIP / 图片</button>
                   </div>
                   <div id="shapeLibText" class="hint">未加载：缺图时只能用合成圆头</div>
-                  <button id="btnShapeLibDownload" type="button" class="btn ghost" hidden>下载图库包（32MB）</button>
-                  <button id="btnShapeLibDownloadFull" type="button" class="btn ghost" hidden title="高清图库约 577MB，手机空间紧张时用上面的 63MB 版">下载高清图库包（577MB）</button>
+                  <div class="hint">两版都含相同的 560 张笔尖和颗粒图，选一版即可。用于补回笔刷中只保存了名称的内置素材。</div>
+                  <div class="hint"><b>精简版</b> · 最长边 512 px，适合手机和日常转换，下载快、占用小。</div>
+                  <button id="btnShapeLibDownload" type="button" class="btn ghost" hidden>下载精简版（约 63MB）</button>
+                  <div class="hint"><b>原图版</b> · 保留原始分辨率，适合大尺寸笔尖和精细纹理。建议在电脑上使用，8 个分卷自动合并。</div>
+                  <button id="btnShapeLibDownloadFull" type="button" class="btn ghost" hidden title="高清图库约 577MB，手机空间紧张时用上面的 63MB 版">下载原图版（约 577MB）</button>
                   <div id="shapeLibStore" class="hint" hidden></div>
                   <button id="btnShapeLibClear" type="button" class="btn ghost" hidden>删除已下载的图库</button>
                   <button id="btnShapeLibVerify" type="button" class="btn ghost" hidden>检查图库</button>
@@ -575,7 +578,7 @@
     <div class="ul-head">发现新版本 <b id="ulVer"></b> · 任选一种方式获取</div>
     <div class="ul-btns">
       <button id="ulSite" type="button" class="btn ghost">GitHub 下载页</button>
-      <button id="ulBaidu" type="button" class="btn ghost">百度网盘（提取码 ykvp）</button>
+      <button id="ulBaidu" type="button" class="btn ghost">百度网盘（提取码 vhn8）</button>
       <button id="ulQuark" type="button" class="btn ghost">夸克网盘</button>
       <button id="ulQuarkCopy" type="button" class="btn ghost">复制夸克链接</button>
     </div>

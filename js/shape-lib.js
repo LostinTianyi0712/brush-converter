@@ -10,7 +10,7 @@
       key: 'lite',
       parts: ['Procreate内置笔尖图库_精简512.zip'],
       zipName: 'Procreate内置笔尖图库_精简512.zip',
-      label: '图库包 · 精简512（自动下载）',
+      label: '精简版 · 最长边 512 px',
       doneText: '图库包已下载并导入',
       totalMB: 63,
     },
@@ -21,7 +21,7 @@
         'Procreate内置笔尖图库_原图.zip.part4', 'Procreate内置笔尖图库_原图.zip.part5', 'Procreate内置笔尖图库_原图.zip.part6',
         'Procreate内置笔尖图库_原图.zip.part7', 'Procreate内置笔尖图库_原图.zip.part8'],
       zipName: 'Procreate内置笔尖图库_原图.zip',
-      label: '图库包 · 原图高清（自动下载）',
+      label: '原图版 · 原始分辨率',
       doneText: '原图图库包已下载并导入',
       totalMB: 577,
     },
@@ -81,12 +81,18 @@
     const full = document.getElementById('btnShapeLibDownloadFull');
     const installed = !!(state.shapeLib && state.shapeLib.size);
     if (lite && lite.dataset && lite.dataset.label) {
-      if (installed) {
+      if (installed && state.shapeLibLegacyLite) {
+        lite.hidden = false;
+        lite.disabled = false;
+        lite.textContent = '更新至 560 张（约 63MB）';
+        lite.title = '原有 292 张可继续使用，无需先删除。';
+      } else if (installed) {
         lite.disabled = true;
         lite.textContent = '图库已安装';
         lite.title = '图库已经导入（' + state.shapeLib.size + ' 张），不用再下载；要换或删见下面的「删除已下载的图库」';
       } else {
         lite.disabled = false;
+        lite.hidden = false;
         lite.textContent = lite.dataset.label;
         lite.title = '';
       }
@@ -95,7 +101,7 @@
       if (installed) {
         // 不管装的是哪一档，216MB 那份都先别让点：重复下 216MB 既费流量又容易塞满手机
         full.disabled = true;
-        full.textContent = state.shapeLibPackKey === 'full' ? '高清图库已安装' : '高清图库包（先删除当前图库）';
+        full.textContent = state.shapeLibPackKey === 'full' ? '原图版已安装' : '原图版（先删除当前图库）';
         full.title = state.shapeLibPackKey === 'full'
           ? '已经在用原图高清图库，无需再下载'
           : '已经装了图库（' + state.shapeLib.size + ' 张）。想换 577MB 高清版，先点下面「删除已下载的图库」，再点这里下载';
@@ -206,15 +212,17 @@
       } catch (e) { /* 程序目录没有图库包：下面走联网下载 */ }
       // 用户点过「删除已下载的图库」：下次启动别再偷偷下 32MB，等他主动点下载/导入
       if (shapeLibUserCleared()) {
-        throw new Error('图库已删除：要用时点「下载图库包（63MB）」重新安装，或手动选图库文件');
+        throw new Error('图库已删除：要用时点「下载精简版（约 63MB）」重新安装，或手动选图库文件');
       }
     }
     if (typeof fetch === 'function') {
-      // 网页版：同源 shape-lib.zip；安卓/桌面（file:// 壳）：本地取不到时改从站点/镜像拉
-      const urls = shapeLibSourceUrls('shape-lib.zip');
+      const hint = deps.libraryUpdateHint && await deps.libraryUpdateHint();
+      if (hint) { toast(hint, 9000); throw Object.assign(new Error(hint), { updateRequired: true }); }
+      const name = SHAPE_LIB_PACKS.lite.zipName;
+      const urls = shapeLibSourceUrls(name);
       if (onProgress) onProgress(0);
       const blob = await raceDownloadBlob(urls, onProgress);
-      return { bytes: new Uint8Array(await blob.arrayBuffer()), name: 'shape-lib.zip', path: '' };
+      return { bytes: new Uint8Array(await blob.arrayBuffer()), name: name, path: '' };
     }
     throw new Error('当前环境读不到内置图库');
   }
@@ -256,6 +264,7 @@
         state.shapeLibBuiltIn = true;
         state.shapeLibLabel = [got.name || '图库包', variant].filter(Boolean).join(' · ');
         state.shapeLibBytes = got.bytes.length;
+        state.shapeLibLegacyLite = map.size === 292 && got.bytes.length === 33146896;
         state.shapeLibPackKey = got.bytes.length > 120 * 1048576 ? 'full' : 'lite';
         updateShapeLibText();
         const fixed = await reparseWithShapeLib();
@@ -267,7 +276,7 @@
         // 安卓 App 已经内置精简图库：把「下载精简512」按钮收起来，避免用户再去联网拉 32MB（手机上会很慢）
         if (window.BrushNative) {
           const liteBtn = document.getElementById('btnShapeLibDownload');
-          if (liteBtn && state.shapeLibBuiltIn) liteBtn.hidden = true;
+          if (liteBtn) liteBtn.hidden = !state.shapeLibLegacyLite;
         }
         loaded = true;
         return { ok: true, count: map.size, fixed: fixed, label: state.shapeLibLabel };
@@ -276,7 +285,7 @@
         state.shapeLibBuiltIn = false;
         updateShapeLibText();
         pushLog('图库包加载失败：' + state.shapeLibError);
-        return { ok: false, error: state.shapeLibError };
+        return { ok: false, error: state.shapeLibError, updateRequired: !!e.updateRequired };
       } finally {
         if (downloadTick) {
           if (shapeDlTick === downloadTick) shapeDlProgressStop();
@@ -499,6 +508,9 @@
       toast('图库 ZIP 不完整，已忽略这批文件；原有图库保持不变', 8000);
       return false;
     }
+    if (strictPack && state.shapeLibLegacyLite && map.size < 560) {
+      throw new Error('下载的图库不足 560 张，原有图库保持不变');
+    }
     if (hsjScriptBytes) {
       if (typeof installHsjBytes === 'function') {
         try { await installHsjBytes(hsjScriptBytes); } catch (e) { pushLog('画世界笔尖库读取失败：' + e.message); }
@@ -511,6 +523,7 @@
     forceReparse = !!forceReparse || !!state.shapeLib;
     state.shapeLib = map;
     state.shapeLibBytes = inputBytes;
+    state.shapeLibLegacyLite = map.size === 292 && inputBytes === 33146896 && list.length === 1;
     state.shapeLibBuiltIn = false; // 用户自己选的图库优先于内置（通常是原始高分辨率图）
     state.shapeLibLabel = libLabel || '自选图库';
     setShapeLibUserCleared(false); // 又装上了：恢复启动自动加载
@@ -604,7 +617,7 @@
   /* #301：网页版一键下载图库包并自动导入。
      选项区的常驻按钮和缺图笔刷提示里的指引按钮共用这一个流程：
      流式显示下载进度 → 喂给 loadShapeLibrary → 自动 reparse 补回真笔尖。
-     #303：精简512（32MB 单文件，推荐）与原图高清（216MB 分 3 卷，浏览器自动合并）两档可选。 */
+     #303：精简版（约 63MB 单文件）与原图版（约 577MB 分 8 卷，自动合并）两档可选。 */
   /* 图库包跨会话记忆：安装包/网页每次重开都要重下 32MB 太浪费，下过一次就存 IndexedDB。
      只存精简档（32MB）；原图 216MB 不存，避免撑爆配额。 */
   const ShapeLibStore = (function () {
@@ -1337,16 +1350,19 @@
   async function downloadShapeLibPack(btn, pack) {
     pack = pack || SHAPE_LIB_PACKS.lite;
     if (shapeLibDlBusy) return;
-    if (state.shapeLib && state.shapeLibPackKey === 'full' && pack.key === 'lite') { toast('已加载原图高清图库包，无需再下载精简版', 4000); return; }
-    if (state.shapeLib && state.shapeLibPackKey === pack.key) { toast('这个图库包已经加载过了，无需重复下载', 4000); return; }
+    if (state.shapeLib && !state.shapeLibLegacyLite && state.shapeLibPackKey === 'full' && pack.key === 'lite') { toast('已加载原图高清图库包，无需再下载精简版', 4000); return; }
+    if (state.shapeLib && state.shapeLibPackKey === pack.key && !state.shapeLibLegacyLite) { toast('这个图库包已经加载过了，无需重复下载', 4000); return; }
     if (isBusy()) { toast('正在转换，稍后再下载图库包', 5000); return; }
     shapeLibDlBusy = true;
     const label = btn.textContent;
     try {
       btn.disabled = true;
+      const hint = deps.libraryUpdateHint && await deps.libraryUpdateHint();
+      if (hint) { toast(hint, 9000); btn.textContent = label; btn.disabled = false; return; }
       const totalBytes = pack.totalMB * 1048576;
       // 安卓 App：原生下载（接口存在时优先），完成后再从私有目录读字节导入
-      if (window.BrushNative && typeof window.BrushNative.shapeLibDownloadStart === 'function') {
+      // 升级旧图库时先校验完整新包，避免原生下载提前覆盖本地旧文件。
+      if (!state.shapeLibLegacyLite && window.BrushNative && typeof window.BrushNative.shapeLibDownloadStart === 'function') {
         // 单卷、多卷都交给原生：写盘 + Range 续传，关掉进程再点接着下（原神同款行为）
         // 原生失败（例如 CDN 乱发 gzip 触发的 ID1ID2）不要就此停住：清掉 .part，退回下面网页内下载重试
         try {
@@ -1519,7 +1535,7 @@
       const dlFull = $('#btnShapeLibDownloadFull');
       if (dlFull) {
         dlFull.hidden = false;
-        /* 原图分 3 卷：空闲时先做一次 HEAD 预检（异步，不阻塞界面），
+        /* 原图分 8 卷：空闲时先做一次 HEAD 预检（异步，不阻塞界面），
            拿到每卷体积与是否支持 Range，点击时就能立刻开下，少一次握手等待 */
         (function preflightLibrary() {
           const n = window.BrushNative;
@@ -1539,7 +1555,7 @@
             window.__shapeLibPreflight = info;
             const mb = (info.total / 1048576).toFixed(1);
             if (!shapeLibDlBusy && dlFull.dataset.label && dlFull.textContent === dlFull.dataset.label) {
-              dlFull.textContent = '下载高清图库包（' + mb + 'MB）';
+              dlFull.textContent = '下载原图版（约 ' + mb + 'MB）';
               dlFull.dataset.label = dlFull.textContent;
             }
             pushLog('图库预检：' + mb + 'MB，断点续传 ' + (info.ranges ? '可用' : '不可用（整卷重下）'));
@@ -1573,6 +1589,7 @@
             if (ok || cacheCleared) {
               state.shapeLib = null;
               state.shapeLibPackKey = null;
+              state.shapeLibLegacyLite = false;
               window.__shapeLibCacheText = null;
               // 原生侧已被叫停，这里把按钮文案也还原，别停在「下载中」
               shapeLibDlBusy = false;
@@ -1633,7 +1650,7 @@
             state.shapeLibPackKey = key;
             window.__shapeLibCacheText = 'App 数据已缓存下载过的图库（' + Math.round(size / 1048576) + 'MB，升级安装不丢，卸载一起删）';
             pushLog('启动时从 App 数据恢复图库 ' + key + '：' + state.shapeLib.size + ' 张 / ' + size + 'B');
-            toast('已恢复上次下载的图库（' + state.shapeLib.size + ' 张），不用重新下载', 5000);
+            toast(state.shapeLibLegacyLite ? '已恢复 292 张旧图库，可在图库设置更新至 560 张' : '已恢复上次下载的图库（' + state.shapeLib.size + ' 张），不用重新下载', 5000);
             return;
           }
         }

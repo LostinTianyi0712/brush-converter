@@ -579,25 +579,9 @@
     return null;
   }
 
-  /* 【第287轮】缺图提示统一出口。
-     起因（真实用户反馈）：图库明明已加载（卡片上已有「图库补回」标签），提示却仍是
-     「缺少内置笔尖原图 Procreate_Library/Pelion_Shape.png；…跨软件圆头仅为近似」，
-     用户只能理解成「下载图库没生效」。真因是**内置图库 292 张里没有任何 *_Shape.png**——
-     Procreate 内置笔刷（Pelion / Huntsman / Shearwater 之类）的 Shape 只在 App 内，
-     导出包里只留引用（Procreate_Library/xxx_Shape.png）。所以必须把两种原因分开报：
-       库没装     → 去下载（现有按钮）
-       库在场但没这张 → 下载一百次也没有，得从 Procreate 导出该笔刷，或把 Shape.png 放进图库文件夹
-     判定不需要新增字段：库是否非空、有没有引用、tip/shapeFromLibrary 是否已补上，提示点全都拿得到。 */
-  /* 【第300轮】Procreate_Library/ 前缀的引用来自 Procreate 5.4 及以上的内置库。
-     单看「库里没有」还不足以解释「为什么我的内置图库也没有」——本工具这份图库是从 5.3.8 提的，
-     5.3.8 的 622 个资源里既没有 Procreate_Library 这个前缀，也没有 Pelion 这批新笔刷。
-     【第302轮（作者：Claude）R302-02】第301轮后精简图库已并入 5.4.15 的 Procreate_Library，
-     「图库取自 5.3.8、再下载也补不上」对精简图库不再成立。还会缺图的只剩两种：挂的是原图图库包
-     （仍只有 5.3.8 资源），或笔刷来自比 5.4.15 更新的 Procreate。 */
-  const NEWER_LIB_HINT = '注意：Procreate_Library/ 前缀是 Procreate 5.4 及以上的内置资源命名。' +
-    '精简内置图库已收录 Procreate 5.4.15 的这组图，仍然缺图通常是两种情况：' +
-    '① 挂的是「原图图库包」（目前只有 5.3.8 的资源）——改用精简图库即可补上；' +
-    '② 笔刷来自比 5.4.15 更新的 Procreate，新增的内置图图库里还没有。';
+  // 两档图库的文件名相同，切换分辨率无法补齐缺少的引用。
+  const NEWER_LIB_HINT = 'Procreate_Library/ 是 Procreate 5.4 及以上的内置资源路径。' +
+    '当前精简版和原图版均含 560 张素材，覆盖 5.3.8 和 5.4.15 的内置笔尖与颗粒。';
 
   function missingShapeWarning(brush, withName, shapeResources) {
     const p = brush && brush.bundledShapePath;
@@ -610,9 +594,10 @@
     const backfilled = !!(brush && (brush.shapeFromLibrary || brush.tip));
     if (libCount > 0 && !backfilled) {
       return prefix + '缺少内置笔尖原图 ' + p + '：内置图库 ' + libCount + ' 张里没有这张' +
-        '（它是 Procreate 内置笔刷自带的形状，Procreate 导出笔刷时只写引用、不打包像素——' +
-        '所以再导一次也一样）。' + NEWER_LIB_HINT + '原图只在 Procreate 安装包里（Procreate_Library/ 这组 xxx_Shape.png）：' +
-        '取出来后放进图库文件夹并重新挂载图库就能补回；拿不到就只能用合成圆头近似';
+        '。该笔刷在 Procreate 导出时只保存了素材引用。' +
+        (/^Procreate_Library\//i.test(p) ? NEWER_LIB_HINT : '') +
+        (libCount === 292 ? '如果使用的是旧版图库，请更新转换器并下载 560 张图库。' : '') +
+        '可将同名图片放进图库文件夹并重新加载。缺图时只能用合成圆头近似';
     }
     return prefix + '缺少内置笔尖原图 ' + p + '；Procreate原生导出保留引用，跨软件圆头仅为近似';
   }

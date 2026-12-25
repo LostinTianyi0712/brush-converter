@@ -381,6 +381,11 @@
             libBtn.onclick = async function (ev) {
               ev.preventDefault();
               ev.stopPropagation();
+              if (native && typeof window.BrushNative.shapeLibLength === 'function' && Number(window.BrushNative.shapeLibLength()) <= 0) {
+                const packs = getShapeLibPacks ? getShapeLibPacks() : null;
+                await downloadShapeLibPack(libBtn, packs && packs.lite);
+                return;
+              }
               libBtn.disabled = true;
               libBtn.textContent = '正在加载内置图库…';
               const r = await loadBundledShapeLib({
@@ -396,13 +401,14 @@
                 return;
               }
               libBtn.textContent = '加载内置笔尖图库（补回真图）';
+              if (r && r.updateRequired) return;
               toast('内置图库不可用，请手动选择文件夹：' + ((r && r.error) || ''), 9000);
               const dirInput = $('#shapeLibDirInput');
               if (dirInput) dirInput.click();
               else { const zi = $('#shapeLibInput'); if (zi) zi.click(); }
             };
           } else {
-            libBtn.textContent = '没有图库包？一键下载并自动导入（63MB）';
+            libBtn.textContent = '下载精简版（约 63MB，最长边 512 px）';
             libBtn.onclick = async function (ev) {
               ev.preventDefault();
               ev.stopPropagation();
@@ -413,14 +419,14 @@
           wr.appendChild(document.createElement('br'));
           wr.appendChild(libBtn);
           if (!window.BrushDesktop) {
-            // 原图高清档：216MB 分 3 卷自动合并（网页与安卓 App 都可用，安卓壳走站点绝对地址）
+            // 原图版分 8 卷自动合并。
             const fullBtn = document.createElement('button');
             fullBtn.type = 'button';
             fullBtn.className = 'btn ghost';
             fullBtn.style.marginTop = '8px';
             fullBtn.style.marginLeft = '8px';
-            fullBtn.title = '原图高清 577MB，GitHub 限速分 8 卷，浏览器自动下载合并；建议电脑端使用';
-            fullBtn.textContent = '或下载原图高清包（577MB）';
+            fullBtn.title = '两版均含 560 张素材。原图版保留原始分辨率，8 个分卷自动合并，建议在电脑上使用。';
+            fullBtn.textContent = '下载原图版（约 577MB，原始分辨率）';
             fullBtn.onclick = async function (ev) {
               ev.preventDefault();
               ev.stopPropagation();
@@ -431,13 +437,6 @@
           }
         } else if (state.shapeLib && state.shapeLib.size && rec.brushes &&
                    rec.brushes.some(function (b) { return b && !b.tip && b.bundledShapePath; })) {
-          /* 【第287轮】图库**已经加载**，但里面没有这几张：
-               Procreate 内置笔刷（Pelion / Huntsman / Shearwater 之类）的 Shape.png 只在
-               Procreate App 里，导出的 brushset 只留引用（Procreate_Library/xxx_Shape.png）。
-               内置图库来自 5.3.8，没有 5.4 的 Procreate_Library/*_Shape.png —— 所以「再下载一次图库」永远补不上。
-               【第302轮（作者：Claude）R302-02】上面这句已过时：第301轮精简图库并入了 5.4.15 的 Procreate_Library；
-               原图图库包仍只有 5.3.8 资源。所以提示里补一句「挂原图包的改用精简图库」。
-               这里给的是真能补上的动作：把缺的 Shape.png 放进图库文件夹，重新挂一次。 */
           const missNames = rec.brushes.filter(function (b) { return b && !b.tip && b.bundledShapePath; })
             .map(function (b) { return String(b.bundledShapePath).split(/[\\/]/).pop(); });
           const uniqMiss = missNames.filter(function (v, i) { return missNames.indexOf(v) === i; });
@@ -446,10 +445,9 @@
           note.style.marginTop = '6px';
           note.textContent = '图库已加载（' + state.shapeLib.size + ' 张），但这 ' + uniqMiss.length +
             ' 张不在里面：' + uniqMiss.slice(0, 4).join('、') + (uniqMiss.length > 4 ? ' 等' : '') +
-            ' —— 它们是 Procreate 内置笔刷自带的形状，笔刷包里只存了引用。' +
-            'Procreate 导出笔刷时只写引用、不打包这些像素（再导一次也一样），原图只在 Procreate 安装包的 ' +
-            'Procreate_Library/ 这组里：把它们放进图库文件夹并重新挂载图库就能补回真笔尖，拿不到就只能用合成圆头近似。' +
-            '（精简内置图库已收录 Procreate 5.4.15 的这组图；如果你挂的是「原图图库包」，它目前只有 5.3.8 的资源，改用精简图库即可。）';
+            (state.shapeLibLegacyLite
+              ? '。当前是旧图库，请在图库设置中更新至 560 张。'
+              : '。精简版和原图版收录的素材相同。可将缺少的同名图片放进图库文件夹，再重新选择文件夹。');
           wr.appendChild(document.createElement('br'));
           wr.appendChild(note);
           const fixBtn = document.createElement('button');
