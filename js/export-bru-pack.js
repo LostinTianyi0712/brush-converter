@@ -111,6 +111,107 @@
     }
 
 
+    // 垂直于行笔方向的宽条纹连续叠印时，前后两次减法会擦空彼此的缝隙。
+    // 用副笔的墨量重心定位一个印距的条纹，两端平滑交接。非条纹笔尖沿用原补偿。
+    function stripeWindow(tip, sub, spacing) {
+      const { w, h, rgba } = tip;
+      if (!rgba || w !== h || w < 32 || rgba.length !== w * h * 4 ||
+          !(spacing >= 15 && spacing <= 30) || !(sub.angleJitterDeg <= 5) ||
+          Math.abs(sub.angle % 180) !== 90 || sub.bruRotationMode !== 1) return null;
+      let moment = 0, total = 0, stripes = 0, inside = false, first = h, last = -1;
+      for (let y = 0; y < h; y++) {
+        const start = y * w * 4;
+        const solid = rgba[start + Math.floor(w / 2) * 4 + 3] >= 128;
+        if (solid && !inside) stripes++;
+        inside = solid;
+        if (solid) {
+          first = Math.min(first, y);
+          last = y;
+        }
+        for (let i = start + 3; i < start + w * 4; i += 4) {
+          moment += y * rgba[i];
+          total += rgba[i];
+        }
+      }
+      const step = spacing * h / 100;
+      if (stripes < 4 || last - first <= step || !total) return null;
+      const mid = moment / total;
+      const out = new Uint8Array(rgba);
+      // 将相邻一印的少量覆盖折入空隙，给副笔点距变化留出衔接余量。
+      const jump = 4 * w * Math.round(step);
+      for (let y = 0; y < h; y++) {
+        const gain = Math.max(0, Math.min(1, 0.5 + (step / 2 - Math.abs(y - mid)) / (step * 0.16)));
+        for (let i = y * w * 4 + 3; i < (y + 1) * w * 4; i += 4) {
+          const other = Math.max(rgba[i - jump] || 0, rgba[i + jump] || 0);
+          out[i] = Math.round((rgba[i] + 0.04 * other * (1 - rgba[i] / 255)) * gain);
+        }
+      }
+      return { w, h, rgba:out };
+    }
+
+    // 同步旋转的减法双笔在整层相减时，相邻副印会把前一印的细缝填实。
+    // 先在相同的笔尖坐标系逐像素相减，将线条留在随主笔旋转的遮罩中。
+    // 只处理实心底与镂空副笔重合的情形。空结果、稀疏或独立的图案保留原双笔。
+    function subtractStamp(a, b) {
+      if (!a?.rgba || !b?.rgba || !a.w || a.w !== b.w || a.h !== b.h || a.w !== a.h ||
+          a.rgba.length !== a.w * a.h * 4 || b.rgba.length !== a.rgba.length) return null;
+      const rgba = new Uint8Array(a.rgba);
+      let ink = 0, remaining = 0, center = 0;
+      // 两层导出时使用同一印径，直接按归一化坐标配准。
+      for (let i = 3; i < rgba.length; i += 4) {
+        ink += rgba[i];
+        rgba[i] = Math.max(0, rgba[i] - b.rgba[i]);
+        remaining += rgba[i];
+      }
+      if (ink < a.w * a.h * 255 * 0.25 || remaining < ink * 0.04 || remaining > ink * 0.5) return null;
+      // 只剩外圈时不能再次扣除中心。
+      const lo = Math.floor(a.w / 4), hi = a.w - lo;
+      for (let y = lo; y < hi; y++) {
+        for (let x = lo; x < hi; x++) center += rgba[(y * a.w + x) * 4 + 3];
+      }
+      if (center < remaining * 0.02) return null;
+      // 外圈包围中心细线时，沿半径渐隐一个扇区，开口随主笔旋转，避免每印留下完整圆环。
+      if (remaining - center > remaining / 2 && a.w >= 32) {
+        // 在连续的宽环内侧引入副笔的弧线断口，保留主笔外沿和中央细线。
+        for (let y = 0; y < a.h; y++) {
+          const v = y / a.h - 0.5;
+          for (let x = 0; x < a.w; x++) {
+            const i = (y * a.w + x) * 4 + 3;
+            if (!rgba[i]) continue;
+            const u = x / a.w - 0.5;
+            const r = Math.sqrt(u * u + v * v);
+            const weight = Math.min(1, (r - 0.19) * 24, (0.345 - r) * 30);
+            if (weight <= 0) continue;
+            // 从副笔稍靠内、错开约 8° 的位置采样，用原有纹路打断环带。
+            const row = Math.floor((0.5 + v * 0.87 + u * 0.12) * a.h);
+            const col = Math.floor((0.5 + u * 0.87 - v * 0.12) * a.w);
+            const j = row * a.w + col;
+            rgba[i] = Math.round(rgba[i] * (1 - weight * b.rgba[4 * j + 3] / 255 * 0.42));
+          }
+        }
+        // 在外环另一侧错开一个较窄的断口，随旋转打散相邻印迹的同心弧。
+        for (let y = 0; y < a.h * 0.5; y++) {
+          const dy = 0.5 - y / a.h;
+          for (let x = 0; x < a.w; x++) {
+            const i = (y * a.w + x) * 4 + 3;
+            const edge = Math.abs(x / a.w - 0.5 - dy * 0.6) - dy * 0.18;
+            if (dy > 0.12 && edge < 0.02) {
+              rgba[i] = Math.round(rgba[i] * Math.max(0, edge * 25 + 0.5));
+            }
+          }
+        }
+        for (let y = Math.ceil(a.h / 2); y < a.h; y++) {
+          const dy = y / a.h - 0.5;
+          for (let x = 0; x < a.w; x++) {
+            const i = (y * a.w + x) * 4 + 3;
+            const edge = Math.abs(x / a.w - 0.5) - dy * 0.19;
+            rgba[i] = Math.round(rgba[i] * Math.min(1, Math.max(0, edge * 24 + 0.5)));
+          }
+        }
+      }
+      return {w:a.w, h:a.h, rgba};
+    }
+
     const abrBruGroupOwners = new WeakMap();
     function buildBruDualPairBrushes(brush, opts) {
       const d = brush.dualTip;
@@ -134,6 +235,12 @@
         !!brush._params && !!(sub && sub._params);
       // 所有画世界Pro 双笔拆对补偿已收拢至 core/model-hsjpro.js: DUAL_PAIR_RULES
       const pairAdj = hsjModel.computeDualPairAdjustments(brush, info, sub);
+      const keepWetEdge = hsjModel.useWetOverlayEdge(brush, sub, info.diameter, opts);
+      if (keepWetEdge) {
+        pairAdj.subSize = info.diameter;
+        pairAdj.sizeSynced = false;
+        pairAdj.secOpacity = info.opacity ?? sub.opacity;
+      }
       const clipSubScatter = pairAdj.clipSubScatter;
       // 仅一次同步配对共享像素摘要；写包与下次导出仍会重新验证原地改图。
       const sec = Object.assign({}, info, sub, {
@@ -172,6 +279,50 @@
       // 不把整份模板当作独立笔刷的元数据，否则会覆盖新分配的引用。
       const inkSource = nativeBruSubInkSource(brush);
       if (inkSource) sec._bruInkSource = inkSource;
+      let cutTip;
+      // 满流量的减法副笔叠印后会擦空笔芯。保留双笔关系，让每次落印仅扣除部分墨量。
+      if (isNativeProDual && Number(brush.procreateDualBlendMode) === 7 && !brush._bruExtra &&
+          (brush.dualBlendMode === 7 || brush.dualBlendMode === 'subtract') &&
+          brush.angleJitterDeg >= 180 && sub.sizePx >= brush.sizePx && brush.sizePx > 0 &&
+          !brush.hasTexture && !sub.hasTexture && !brush.shapeFromLibrary && !sub.shapeFromLibrary &&
+          sec.flowPct === 1 && sec.opacity === 1 && sec.spacingPct > 0 && opts?.fidelity !== false) {
+        if (sub.sizePx > 2 * brush.sizePx) {
+          const windowed = !(opts?.spacingOverride > 0) && !brush.bruDualRefUuid &&
+            stripeWindow(tip, sub, sec.spacingPct);
+          if (windowed) {
+            sec.tip = windowed;
+            // 保留间距抖动，降低错位叠印时每次减去的墨量。
+            sec.flowPct = 0.805;
+            sec.spacingJitterPct = Math.max(sec.spacingJitterPct || 0, 9);
+          } else {
+            sec.flowPct = 0.72;
+            if (!(opts?.spacingOverride > 0)) sec.spacingPct = Math.max(sec.spacingPct, 32);
+          }
+        } else {
+          // 相近笔径的旋转副笔连续重叠时，限制整层擦除量，拉开落印以保留卷曲边缘。
+          // 仅对中等间距的同步双笔使用实绘标定，密集或离散笔尖沿用原来的限流。
+          if (sec.spacingPct >= 20 && sec.spacingPct <= 35 && Math.abs(brush.spacingPct - sec.spacingPct) < 1) {
+            if (!(opts?.spacingOverride > 0) && sub.sizePx <= 1.25 * brush.sizePx && !brush.bruDualRefUuid) {
+              cutTip = subtractStamp(brush.tip, tip);
+            }
+            if (cutTip) {
+              // 原副笔仍可编辑。对齐印径并限制整层擦除，给相邻发丝保留透墨空间。
+              sec.sizePx = brush.sizePx;
+              // 限制旋转副笔累计擦除量，保留断弧之间的发丝。
+              sec.opacity = 0.72;
+              sec.spacingPct *= 0.75;
+              sec.spacingJitterPct = Math.max(sec.spacingJitterPct || 0, 23);
+            } else {
+              sec.flowPct = 0.8;
+              sec.opacity = 0.96;
+              if (!(opts?.spacingOverride > 0)) sec.spacingPct *= 1.18;
+            }
+          } else {
+            sec.flowPct = 0.65;
+          }
+          if (!cutTip) sec.sizePx = Math.max(brush.sizePx, sec.sizePx * 0.9);
+        }
+      }
       /* 【第291轮（作者：Claude）R290-04】本工具从画世界双笔导出的 brushset 转回 BRU：
          Procreate 形状只有灰度、直径只存整数，靠 brushConvBruExtra 记下的副笔颜色 / 精确尺寸 / 名字还原。
          深色副笔（焦边描边、f38「颜色」）要按原色涂回并跳过白遮罩，否则框变白看不见。
@@ -237,6 +388,11 @@
         dualOn: false,
         dualTip: undefined
       });
+      if (cutTip) {
+        primary.tip = cutTip;
+        primary.spacingJitterPct = Math.max(primary.spacingJitterPct || 0, 38);
+      }
+      if (keepWetEdge) primary._wetOverlayEdgeSub = secUuid;
       if (pairAdj.priFlow !== undefined) primary.flowPct = pairAdj.priFlow;
       if (pairAdj.priOpacity !== undefined) primary.opacity = pairAdj.priOpacity;
       if (pairAdj.priSecondaryLimit !== undefined) primary._pcSecondaryLimit = pairAdj.priSecondaryLimit;

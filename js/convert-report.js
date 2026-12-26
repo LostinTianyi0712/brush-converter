@@ -915,12 +915,22 @@
         const changes = [];
         const reportSpacing = (label, spacing) => {
           const value = override === undefined ? spacing : override;
-          if (value === 0) changes.push(label + '自动间距按' + BRU_AUTO_SPACING_PCT + '%写出');
+          if (value === 0) {
+            const layer = label === '主笔' && brush.source === 'procreate' && brush.hasTexture
+              ? bruIndependentTexture(brush, bruReportOptions(opts)) : null;
+            const auto = label === '主笔' ? hsjModel.autoLineSpacing(brush, BRU_AUTO_SPACING_PCT, layer) : BRU_AUTO_SPACING_PCT;
+            changes.push(label + '自动间距按' + auto + '%写出');
+          }
           else if (value > 0 && value < BRU_MIN_SPACING_PCT) {
             changes.push(label + '间距按当前BRU写出下限设为' + BRU_MIN_SPACING_PCT + '%');
           }
         };
         reportSpacing('主笔', brush.spacingPct);
+        if (override === undefined) {
+          const stamp = procreate.sparseStampBruSpacing(brush);
+          if (stamp > brush.spacingPct)
+            changes.push('按印章有效宽度折算为' + formatSpacingPercent(stamp) + '，实际点距待验证');
+        }
         if (brush.source !== 'bru' && !brush._bruExtra) {
           const requested = override ?? brush.spacingPct;
           const size = withExportSettings(brush, opts).sizePx;
@@ -1165,7 +1175,15 @@
             if (!(pixels && opts.noTextureBake !== true)) return '未写出（缺少原图或已关闭烘焙，禁用空纹理避免无墨）';
             const match = bruIndependentTexture(brush, opts);
             if (match && match.fromSubGrain) return '近似（主笔颗粒烘入笔尖，副笔颗粒写入固定在画布上的独立纹理层）';
-            if (match && match.grainLayer) return '近似（颗粒原图写入画世界独立纹理层、固定在画布；深度按真机标定 ×0.69）';
+            if (match?.split) return '近似（笔尖半透明区域叠入随印颗粒，笔芯保留固定底纹，非连续滚动）';
+            if (match?.perDab) return '实验（已启用每个笔尖设置纹理，按重叠量重算纹理，间距约 ' + Number(match.step.toFixed(2)) + '%；可能改变深浅，非连续滚动）';
+            if (match?.dense === 'mist') return '近似（湿喷笔保留独立纹理层并随散布折减湿边上限，无法沿笔触滚动）';
+            if (match?.dense === 'screen') return '近似（源纹理缩放为零，按约 5% 周期平铺为独立细网纹，压感优先保留未编辑的笔端锥度）';
+            if (match?.dense === 'fine') return '近似（细颗粒按原图取样重排为独立纹理层，近似旋转，不能沿笔触滚动，压感模式优先保留未编辑的笔端锥度）';
+            if (match?.dense === 'moving') return '近似（密集移动颗粒保留独立纹理，按笔径估算周期，无法跟随笔触滚动或旋转）';
+            if (match?.dense === 'spray') return '近似（喷点保留独立纹理，固定纹理原点，压感优先采用未编辑的笔端收尖，混合与旋转近似）';
+            if (match?.fixedPaperFill) return '近似（颗粒原图写入画世界独立纹理层，固定图案保留源深度并关闭随机偏移，周期需实绘核对）';
+            if (match && match.grainLayer) return '近似（独立纹理层固定在画布；深度按纹理类型调整，实际效果待验证）';
             if (match && match.custom) return '近似（规则网点的原纹理图写入独立纹理；移动方式和缩放仍需实绘核对）';
             if (match) return '参数映射（与画世界内置 ' + match.id + ' 逐像素相同；普通硬边圆可写独立纹理，非圆默认烘焙）';
             return opts.bruTexAsset && opts.bruTexAsset !== 'off'
@@ -1224,9 +1242,12 @@
             if (written?.wetEdgesOn === true) {
               status = '参数映射（已写入湿边开关，实际笔触待验证）';
             } else if (Number(b.wetEdgesAmount || 0) < 0.6) {
-              status = '未开启（湿边强度低于 60%，避免描边过黑）';
+              status = '未开启（湿边强度低于 60%，避免描边过黑；密集颗粒可能降低墨量近似湿边）';
+            } else if (!secondary && !written && opts?.pressure !== false && dual &&
+                (dualRoute === 'pair' || dualRoute === 'compact') && hsjModel.isWetOverlayGlaze(b)) {
+              status = '近似（双层强湿边按导出路径保留，实际笔触待验证）';
             } else if (!secondary && b.scatterOn && b.scatterPct >= 10) {
-              status = '未开启（散布不低于 10%，避免描边过黑）';
+              status = '未开启（散布不低于 10%，避免描边过黑；单笔可能降低墨量近似湿边）';
             } else if (written?.wetEdgesOn === false) {
               status = '未开启（此层未启用湿边）';
             } else if (dual) {
@@ -1234,7 +1255,8 @@
               status = '近似（按层转换，散布或独立颗粒层可能关闭湿边）';
             } else {
               const match = bruIndependentTexture(b, bruReportOptions(opts || {}));
-              status = match && match.grainLayer ? '未开启（独立颗粒层避免黑边）'
+              const keepWet = match?.dense === 'fine' && b.grainBlendMode === 19;
+              status = match?.grainLayer && !keepWet ? '未开启（独立颗粒层避免黑边）'
                 : '参数映射（启用湿边，实际笔触待验证）';
             }
           }

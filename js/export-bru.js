@@ -281,7 +281,13 @@
       const keepNoShape = !!(brush.bruProceduralTip && !bakingDual && (nativeProcedural || bridgeTipUnchanged));
       const builtinRef = builtinTipKey(brush);
       const bridgeBuiltin = !!(builtinRef && bridgeExtra && (bridgeExtra.builtinTipRef === builtinRef || brush._tipFromBuiltin === brush.oldTexId));
-      const edgeGamma = requestedBruTipGamma(brush, opts);
+      const wetGlaze = opts.pressure !== false && !(match && match.grainLayer) &&
+        brush.bruDualEnabled && brush.bruDualRefUuid && brush.bruDualSubBrush &&
+        hsjModel.isWetOverlayGlaze(brush);
+      const wetEdge = wetGlaze && brush._wetOverlayEdgeSub &&
+        brush._wetOverlayEdgeSub === brush.bruDualSubBrush.bruUuid &&
+        opts.tipEdgeGamma == null && brush.tipEdgeGamma == null && !(opts.spacingOverride > 0);
+      const edgeGamma = wetEdge ? hsjModel.wetOverlayEdge.gamma : requestedBruTipGamma(brush, opts);
       // The native resource and an explicitly changed bitmap are mutually
       // exclusive. Never point attached new bytes back at the old psN.
       const nativeBuiltinMain = nativeMainRef && builtinRef && !nativeMainBitmap &&
@@ -303,16 +309,94 @@
          f123，而不改 brush.textureDepth 本身。 */
       let texDepthEff = brush.textureDepth;
       // 反相或关闭烘焙后，不能沿用上一次导出对深色纹理的不透明度补偿。
-      let bakeDepthCap = null;
+      let bakeDepthCap = null, wetTexture = null, movingLimit = 1;
       /* 【第401轮（作者：Lead）】#119：hardness 由笔尖 alpha 反推（L2847 hardnessFromAlpha），
          而烘焙会改变 alpha 分布 → 烘焙越强硬度越低。这里在烘焙前留一份原始笔尖引用，
          供硬度反推使用。 */
       let tipForHardness;
+      if (match?.perDab && match.opacityRatio && customTexture) {
+        // 逐印重叠会抹平纹理。把原图的低透墨部分刻进笔尖本身，跟随旋转和缩放。
+        // 以实际笔径限制采样密度，避免 2K 笔尖缩到几十像素时小孔消失。
+        const paper = match.plain;
+        const side = Math.max(12, Math.min(512, Math.round(brush.sizePx * (opts.sizeScale || 1))));
+        // 自带颗粒已含散布，不再额外加宽。其余笔尖横向错开约一个颗粒。
+        const drift = match.contactFraction ? 0 : Math.min(5, 150 / side);
+        // 限制额外的纵向间距抖动，避免大笔径的落印距离忽长忽短。
+        const pitchPx = side * match.step / 100;
+        match.stepJitter = Math.min(22, 100 * 1.55 / pitchPx);
+        // 按局部颗粒明暗排序，分区保留透墨点，避免全图阈值形成整条空带。
+        const contact = new Float32Array(side * side);
+        const fraction = match.contactFraction ?? (match.oil ? 0.35 : 0.47);
+        for (let y = 0; y < side; y += 4) for (let x = 0; x < side; x += 4) {
+          const block = [];
+          for (let j = y; j < Math.min(y + 4, side); j++) {
+            const sy = Math.floor((j + 0.5) * paper.h / side);
+            for (let i = x; i < Math.min(x + 4, side); i++) {
+              const sx = Math.floor((i + 0.5) * paper.w / side);
+              block.push({index:j * side + i, tone:paper.gray[sy * paper.w + sx]});
+            }
+          }
+          block.sort((a, b) => b.tone - a.tone);
+          const keep = fraction * block.length;
+          // 相同亮度共用同一透墨率，以免纯色块按扫描顺序变成条带。
+          for (let i = 0; i < block.length;) {
+            let end = i + 1;
+            while (end < block.length && block[end].tone === block[i].tone) end++;
+            const alpha = Math.min(1, Math.max(0, (keep - i) / (end - i)));
+            while (i < end) contact[block[i++].index] = alpha;
+          }
+        }
+        // 用相邻格的接触密度修正透墨率，降低跨分区相连的斑块。
+        const adjusted = new Float32Array(contact.length);
+        for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+          const i = y * side + x;
+          const left = y * side + (x + side - 1) % side, right = y * side + (x + 1) % side;
+          const up = (i + contact.length - side) % contact.length, down = (i + side) % contact.length;
+          const nearby = (contact[left] + contact[right] + contact[up] + contact[down]) / 4;
+          adjusted[i] = Math.max(0, Math.min(1, contact[i] + 0.12 * (fraction - nearby)));
+        }
+        contact.set(adjusted);
+        tipForHardness = rgba;
+        rgba = new Uint8Array(rgba);
+        for (let y = 0; y < h; y++) {
+          const row = Math.floor((y+0.5)*side/h)*side;
+          for (let x = 0; x < w; x++) {
+            const i = (y*w+x)*4+3;
+            rgba[i] = Math.round(rgba[i] * contact[row + Math.floor((x+0.5)*side/w)]);
+          }
+        }
+        if (!rgba.some((v, i) => i % 4 === 3 && v)) rgba = tipForHardness;
+        else if (opts.scatterScale === undefined || opts.scatterScale === 1) match.drift = drift;
+      }
+      if (match?.split && customTexture) {
+        // 纹理层维持笔芯颗粒，笔尖坐标中的接触图随每次落印移动、缩放及转向。
+        // 按局部明暗调制半透明区，完全透明和完全不透明处不变。
+        const { gray, w:tw, h:th } = match.plain;
+        const roll = Math.min(1, brush.textureMovement ?? brush._params.textureMovement);
+        const pitch = Math.max(0.05, brush.textureScale || 0.05);
+        const angle = brush.textureRotation || 0, cs = Math.cos(angle), sn = Math.sin(angle);
+        tipForHardness = rgba;
+        rgba = new Uint8Array(rgba);
+        const amount = roll * brush.textureDepth;
+        const center = hsjModel.textureMeanOfPlain(match.plain) / 255;
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          const i = (y*w+x)*4+3;
+          if (!rgba[i]) continue;
+          const u = ((x+0.5)/w - 0.5) / pitch, v = ((y+0.5)/h - 0.5) / pitch;
+          const a = u*cs+v*sn+0.5, b = v*cs-u*sn+0.5;
+          const value = gray[Math.floor((b-Math.floor(b))*th)*tw+Math.floor((a-Math.floor(a))*tw)] / 255;
+          const alpha = rgba[i] / 255;
+          const relief = (value - center) * amount * alpha * (1 - alpha);
+          rgba[i] = Math.round(255 * (alpha + relief));
+        }
+      }
       /* 【第419轮（作者：Antigravity）】保留 fromSubGrain 时主笔移动颗粒烘进主笔尖（满足移动主颗粒+固定副纸纹双保留），
          把真正的衰减根因归口到下方两处：独立纹理层亮度/对比/反相改读 sub 源参数，以及 flow 补偿不再被 fromSubGrain 屏蔽。 */
       if (brush.source !== 'bru' && brush.hasTexture && opts.noTextureBake !== true && (!texMatchId || (match && match.fromSubGrain))) {
         const texture = textureGray(brush);
         if (texture) {
+          if (brush.wetEdgesOn) wetTexture = texture;
+          if (!match) movingLimit = hsjModel.bakedMovingLimit(brush, texture, opts);
           tipForHardness = rgba;   /* 【第401轮】烘焙前的原始笔尖（下一行起 rgba 会被换成副本） */
           const bakeDepth = brush.textureDepth === undefined ? 0.35 : brush.textureDepth;
           /* 【第435轮（作者：Lead）】把烘焙参数提成变量，供「深度截断」重烘复用（原为内联字面量）。 */
@@ -376,7 +460,7 @@
          烘焙 PNG 笔尖时只剩 ±4%，因为坡度已经写死在 PNG 的 alpha 里。
          所以「想让 Procreate 转出来的笔更软/更硬」唯一有效的旋钮是这里：a' = 255·(a/255)^γ
            γ > 1 → 边缘更软更宽、实心核更小；γ < 1 → 边缘更硬更窄。
-         默认（未传 tipEdgeGamma，或传 1）时**整段不执行**，rgba / encodeRgba / pngBytes 与旧版逐字节相同。 */
+         除软边双笔罩染补偿外，仅按用户显式设置调整。 */
       if (edgeGamma !== undefined) {
         const lut = new Uint8Array(256);
         for (let i = 0; i < 256; i++) {
@@ -386,7 +470,7 @@
         for (let i = 3; i < gammaRgba.length; i += 4) if (gammaRgba[i]) gammaRgba[i] = lut[gammaRgba[i]];
         rgba = gammaRgba;
         edgeGammaOn = true;
-        brush._tipEdgeGamma = edgeGamma;
+        if (!wetEdge) brush._tipEdgeGamma = edgeGamma;
       }
       // Keep native BRU RGB and its inversion flag together. Cross-format masks
       // already encode coverage in alpha: do not force shape inversion to repair
@@ -451,9 +535,25 @@
       } else if (brush.source !== 'bru' && !brush._keepTipRgb) {
         /* _keepTipRgb：第290轮焦边描边的深色副笔，靠笔尖自身 RGB（f38「颜色」）画出深框，不能规整成白 */
         encodeRgba = png.toMaskRgba(rgba);
+        // 大幅旋转的散布印章在缩小后易产生锯齿。对高分辨率单印遮罩做轻量覆盖采样。
+        if (brush.source === 'procreate' && !brush._bruExtra && !brush.dualOn && !textureBaked &&
+            match?.dense === 'spray' && brush.scatterCount === 1 && brush.scatterPct >= 50 &&
+            brush.angleJitterDeg > 180 && brush.sizePx > 0 && opts.fidelity !== false &&
+            Math.min(w, h) >= 4 * brush.sizePx * (opts.sizeScale || 1)) {
+          const mask = encodeRgba;
+          encodeRgba = new Uint8Array(mask);
+          const r = Math.min(3, Math.floor(Math.min(w, h) / (2 * brush.sizePx * (opts.sizeScale || 1))));
+          const area = (2 * r + 1) ** 2;
+          for (let y = r; y < h - r; y++) for (let x = r; x < w - r; x++) {
+            const i = 4 * (y * w + x) + 3;
+            let sum = 0;
+            for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) sum += mask[i + 4 * (dy * w + dx)];
+            encodeRgba[i] = Math.round(sum / area);
+          }
+        }
       }
       /* 【第405轮】edgeGammaOn 时不能复用源笔尖原字节 —— 那就把刚算出的 gamma 结果丢掉了。 */
-      const canRestoreTipRaw = !bakingDual && !textureBaked && !edgeGammaOn && (opts.sizeScale || 1) === 1 && (
+      const canRestoreTipRaw = !match?.perDab && !match?.split && !bakingDual && !textureBaked && !edgeGammaOn && (opts.sizeScale || 1) === 1 && (
         (brush._bruTipRaw && brush._bruTipRaw.length && bridgeTipUnchanged &&
           (!brush._bruTipShapeHash || (brush._rawShape && util.md5(brush._rawShape) === brush._bruTipShapeHash))) ||
         (brush._rawTipPng && brush._rawTipPng.length && brush._bruForceRawTipPng)
@@ -483,15 +583,25 @@
       const keepMaxRatio = sizeScale === 1 && (!nativeSize || !Number.isFinite(nativeSize.maxSizePx) ||
         maxSizePx === nativeSize.maxSizePx);
       const keepSizeRatio = keepMaxRatio && (!nativeSize || sizePx === nativeSize.sizePx);
-      let spacingPct = opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct;
+      let spacingPct = match?.perDab ? match.step : opts.spacingOverride > 0 ? opts.spacingOverride : procreate.sparseStampBruSpacing(brush);
       /* 【第186轮】Procreate 的 spacing 最小可调值是 1%，存成 0 表示「自动间距」而不是
          「无限密」。以前一律钳到 BRU 下限 0.1%，画世界按 dab 逐个盖印，256px 笔尖
          每 0.25px 落一次，网格/网点/描边这类低 alpha 笔尖的间隙被相邻 dab 填满，
          整支笔刷糊成一坨（用户实测两张截图：先黑带、后被我错误归一再变淡块）。
-         现在 0（或负值/非数）按 10% 自动间距处理；明确的小值仍保 0.1 下限。 */
-      if (!(spacingPct > 0)) spacingPct = BRU_AUTO_SPACING_PCT;
+         自动间距一般按 10% 处理，实心小线笔用 1%；明确的小值仍保 0.1 下限。 */
+      if (!(spacingPct > 0)) spacingPct = hsjModel.autoLineSpacing(brush, BRU_AUTO_SPACING_PCT, match);
       spacingPct = Math.max(BRU_MIN_SPACING_PCT, Math.min(1000, spacingPct));
-      const usePressure = opts.pressure === undefined ? (pressureSizeOn(brush) || !!brush.pressureOpacity) : !!opts.pressure;
+      // 原笔只由压力控制流量时，开启传递并保持整笔不透明度恒定（避免与固定喷纹湿边限墨叠加过度减墨）。
+      const flowTransfer = brush._params?.dynamicsPressureOpacityTransfer || 0;
+      const flowOnly = brush.source === 'procreate' && !brush._bruExtra && !brush.dualOn &&
+        !brush.bruDualEnabled && !brush.dualSubBrush && opts.pressure !== false && opts.fidelity !== false &&
+        !(match?.dense === 'spray' && brush.wetEdgesOn) &&
+        !brush.pressureOpacity && brush.minFlowRatio === undefined && brush.bruPressureFlowInfluence === undefined &&
+        brush.minOpacityRatio === 1 && flowTransfer >= 0.5 && (brush._params?.dynamicsPressureOpacity || 0) <= 0;
+      const fullTransfer = match?.dense === 'moving' && opts.pressure !== false && brush.pressureOpacity &&
+        flowTransfer === 1 && brush.minFlowRatio === undefined &&
+        brush.bruPressureFlowInfluence === undefined;
+      const usePressure = opts.pressure === undefined ? (pressureSizeOn(brush) || !!brush.pressureOpacity || flowOnly) : !!opts.pressure;
       const preservedPencilFloor = brush.source === 'procreate' && brush.pressureSize &&
         opts.pressure !== false && Number.isFinite(brush._bruPcProjectedSizeFloor) &&
         brush.minSizeRatio === brush._rawNormalized?.minSizeRatio &&
@@ -502,6 +612,25 @@
         brush.minOpacityRatio === brush._rawNormalized.minOpacityRatio;
       const nativeInk = nativeBruFloatFields(brush, brush._rawMeta || brush._bruInkSource, nativeBruWriteKeys);
       const nativeMinOpacity = nativeInk.minOpacityRatio ? brush.minOpacityRatio : undefined;
+      const opacityFloor = hsjModel.opacityOnlyFloor(brush, opts, match);
+      // 精细移动颗粒常同时保存触摸和笔端锥度，BRU 只支持一套。保留手动修改。
+      const pencil = brush._params;
+      // 压力可能只控制流量，此时尺寸和不透明度开关都为关。
+      const penDynamics = usePressure || (opts.pressure !== false && pencil?.dynamicsPressureOpacityTransfer > 0);
+      const wetPen = brush.source === 'procreate' && !brush._bruExtra && !brush.dualOn &&
+        !brush._pcLinkedSecondary && !brush.dualSubBrush && !brush.bruDualEnabled && brush.wetEdgesOn &&
+        brush.scatterOn && brush.scatterCount === 1 &&
+        brush.grainDepthJitter === 0 && pencil?.textureApplication === 0 && pencil.dynamicsPressureOpacityTransfer === 1 &&
+        brush.spacingPct > 0.1 && opts.fidelity !== false;
+      const usePenTaper = (match?.dense === 'fine' || match?.dense === 'moving' || match?.dense === 'screen' || match?.dense === 'spray' || wetPen ||
+        (brush.source === 'procreate' && !brush._bruExtra && !brush.dualOn && !brush._pcLinkedSecondary &&
+          !brush.dualSubBrush && !brush.bruDualEnabled && opts.fidelity !== false &&
+          (brush.pressureSize || brush.pressureOpacity || flowTransfer >= 0.9))) && penDynamics && brush.taperOn &&
+        brush._rawNormalized && ['taperOn', 'taperSize', 'taperOpacity', 'taperStartLength', 'taperEndLength']
+          .every(key => brush[key] === brush._rawNormalized[key]) &&
+        (pencil.pencilTaperSize > 0.001 || pencil.pencilTaperOpacity > 0.001) &&
+        [pencil.pencilTaperSize, pencil.pencilTaperOpacity, pencil.pencilTaperStartLength, pencil.pencilTaperEndLength]
+          .every(v => Number.isFinite(v) && v >= 0 && v <= 1);
       // 画世界单独保有 f9 和 f50；两者不是可互相重算的同一个参数。
       // 同格式重建只在原几何不动时留住 f9；缩放、改比例和改压感仍走原计算路径。
       const beforeSize = brush._rawState;
@@ -547,10 +676,27 @@
         }
       }
       const sourceOpacity = brush.opacity ?? 1;
-      const calibratedOpacity = hsjModel.compensateOpacity(bakeDepthCap ? Object.assign({}, brush, { _bakeDepthCap: bakeDepthCap }) : brush,
+      // 将低载荷折减从整笔透明度移到单次流量，轻压处保留湿边，重压可继续累积。
+      const calibratedOpacity = wetGlaze ? sourceOpacity : hsjModel.compensateOpacity(bakeDepthCap ? Object.assign({}, brush, { _bakeDepthCap: bakeDepthCap }) : brush,
         sourceOpacity, match);
       // Both adjustments limit opacity. Use the stricter limit once.
-      const outputOpacity = densityOpacity === null ? calibratedOpacity : Math.min(densityOpacity, calibratedOpacity);
+      const sparseWetSpray = opts.fidelity !== false && brush.source === 'procreate' && !brush._bruExtra && !brush.dualOn &&
+        brush.scatterOn && brush.scatterCount > 1 && brush.scatterPct >= 50 && !brush.hasTexture &&
+        (opts.spacingOverride || brush.spacingPct) >= 5 && brush.wetEdgesAmount > 0 && brush.wetEdgesAmount < 0.6;
+      const procreateWetEdgeSuppressed = !!(!wetGlaze && brush.source === 'procreate' && !brush._bruExtra && brush.wetEdgesOn &&
+        ((match && match.grainLayer && !(match.dense === 'fine' && brush.grainBlendMode === 19)) ||
+         (brush.scatterOn && (brush.scatterPct || 0) >= 10) ||
+         Number(brush.wetEdgesAmount || 0) < 0.6));
+      // 颗粒已单独乘入墨量。横向散布超过笔径时覆盖稀疏，不再套满墨区的湿边上限。
+      const mistLimit = match?.dense === 'mist' || (sparseWetSpray && procreateWetEdgeSuppressed) ? hsjModel.wetCoreLimit(brush.wetEdgesAmount *
+        Math.max(0, 1 - (brush.scatterPct / 100) ** 2)) : undefined;
+      const wetLimit = mistLimit !== undefined ? mistLimit : procreateWetEdgeSuppressed && match?.dense
+        ? hsjModel.wetCoreLimit(brush.wetEdgesAmount)
+        : procreateWetEdgeSuppressed && !match && opts.fidelity !== false
+        ? hsjModel.wetInkLimit(brush, wetTexture, outputSpacing) : 1;
+      const projectedOpacity = calibratedOpacity * (match?.opacityRatio ?? 1);
+      const baseOpacity = densityOpacity === null ? projectedOpacity : Math.min(densityOpacity, projectedOpacity);
+      const outputOpacity = Math.min(baseOpacity, wetLimit, movingLimit);
       if (densityInfo) densityInfo.opacity = Math.round(outputOpacity * 100) / 100;
       // 单色白底的描边走 applyBurntOutline。已标定的原生双色对沿用画世界变暗、亮度和强度 100% 的默认值。
       const automaticBorder = opts._linkTargetPresent && nativeDualBorderCandidate(brush, opts);
@@ -576,9 +722,7 @@
       }
       const nativeProcreateMixLow = brush.source === 'procreate' && !brush._bruExtra &&
         Number.isFinite(brush.dynamicsMix) && brush.dynamicsMix > 0 && brush.dynamicsMix < 0.5;
-      const procreateWetEdgeSuppressed = !!(brush.source === 'procreate' && !brush._bruExtra && brush.wetEdgesOn &&
-        ((match && match.grainLayer) || (brush.scatterOn && (brush.scatterPct || 0) >= 10) ||
-         Number(brush.wetEdgesAmount || 0) < 0.6));
+      const scatter = hsjModel.compensateScatterPct(brush, opts, subFlatInk);
       const meta = {
         name: brush.name || '',
         bruShapeInverted: bridgedShapeFlag ? !!nativeShape && !!brush.shapeInverted : !!brush.bruShapeInverted,
@@ -664,12 +808,12 @@
           (fromRaw || []).concat(fromSet || []).concat(fromExtra || []).forEach(function (f) { if (out.indexOf(f) < 0) out.push(f); });
           return out.length ? out : undefined;
         })(),
-        minOpacityRatio: nativeMinOpacity ?? (usePressure ? (brush.minOpacityRatio === undefined ? 0.25 : brush.minOpacityRatio) : 1),
+        minOpacityRatio: nativeMinOpacity ?? opacityFloor ?? (usePressure ? (brush.minOpacityRatio === undefined ? 0.25 : brush.minOpacityRatio) : 1),
         bruSmallAlpha: useOriginalMinOpacity ? bruPressure.minOpacity : nativeMinOpacity,
         pressure: usePressure,
         // 把能写进 .bru 的其它参数一起带上（纹理/散布/抖动/锥度/湿边/混色/颜色动态/圆度硬度/流量）
         pressureSize: opts.pressure === undefined ? pressureSizeOn(brush) : !!opts.pressure,
-        pressureOpacity: opts.pressure === false ? false : !!brush.pressureOpacity,
+        pressureOpacity: opts.pressure === false ? false : flowOnly || !!brush.pressureOpacity,
         /* 第194轮：压力页标定字段（f67/f117/f134/f138/f139）。默认值 = 画世界面板默认，
            undefined 时 bru.js 不写这些字段，输出与旧版完全一致。 */
         bruFlowSmooth: brush.bruFlowSmooth,
@@ -691,9 +835,12 @@
         /* 【第399轮（作者：Lead）】接上第388轮烘焙流量守恒补偿：把烘焙后 alpha 保留率交给模型层，
            它据此在稀疏点距区间上调 flowPct，抵消 grainBake 的乘性压淡。
            hasTexLayer=true 表示纹理走了独立层、没烘进笔尖，不该补偿。 */
-        flowPct: hsjModel.compensateFlowPct(flowBrush, outputSpacing, sizePx, textureBaked, bruPressure,
+        flowPct: wetGlaze ? (wetEdge ? hsjModel.wetOverlayEdge.flow : hsjModel.WET_OVERLAY_FLOW)
+          : hsjModel.compensateFlowPct(flowBrush, outputSpacing, sizePx, textureBaked, bruPressure,
           textureBaked ? { bakeAlphaRatio: rgba && rgba.__bakeAlphaRatio, hasTexLayer: !!(texMatchId && !(match && match.fromSubGrain)) } : undefined),
-        minFlowRatio: brush.minFlowRatio === undefined && bruPressure ? bruPressure.minFlow : brush.minFlowRatio,
+        minFlowRatio: flowOnly ? Math.max(0, 1 - flowTransfer) : fullTransfer ? 0 : opacityFloor !== undefined ? 1 : wetGlaze && brush.minFlowRatio === undefined
+          ? Math.max(0, 1 - brush._params.dynamicsPressureOpacityTransfer)
+          : (brush.minFlowRatio === undefined && bruPressure ? bruPressure.minFlow : brush.minFlowRatio),
         // 真机单变量样本中 f25 或 f51 改变时 f26 可以保持不变。原生来源单独保留它；
         // 其余仍走原 brushset 过桥和缺省逻辑，不由 f26 反推任何面板值。
         bruSmallFlow: nativeInk.bruSmallFlow ? brush.bruSmallFlow : bruPressure && brush.minFlowRatio === undefined &&
@@ -737,12 +884,12 @@
         // mode 0、从 .brushset 进来却是 1。无显式值时一律 0（关）。
         bruRotationMode: brush.bruRotationMode !== undefined ? brush.bruRotationMode : (brush.source === 'abr' ? ({0:0,2:3,5:2,6:1,7:1}[brush.dynamicsControlAngle || 0] || 0) : 0),
         sizeJitterPct: brush.sizeJitterPct,
-        spacingJitterPct: brush.spacingJitterPct,
+        spacingJitterPct: match?.stepJitter && !(opts.spacingOverride > 0) ? Math.max(brush.spacingJitterPct || 0, match.stepJitter) : brush.spacingJitterPct,
         flowJitterPct: brush.flowJitterPct,
         countJitterPct: brush.countJitterPct,
-        scatterOn: subFlatInk ? false : brush.scatterOn,
+        scatterOn: subFlatInk ? false : match?.drift ? true : brush.scatterOn,
         // 【第366轮 Phase 2】散布跨引擎补偿归口至 core/model-hsjpro.js（14 支实测：Procreate→画世界Pro = 1/√cnt，ABR 沿用 0.15）。
-        scatterPct: hsjModel.compensateScatterPct(brush, opts, subFlatInk),
+        scatterPct: match?.drift && !subFlatInk ? Math.max(match.drift, scatter || 0) : scatter,
         scatterBothAxes: brush.scatterBothAxes,
         scatterCount: hsjModel.compensateScatterCount(brush),
         // App 内置纹理库资源 id（f6）：只在目标不是原生 BRU 且调用方/源笔刷指定了 id 时才写。
@@ -769,8 +916,10 @@
         /* 【第231轮】f99（bruTexturePerTip 的反相存储位）按源值写：源有值跟源，
            源没有（非 BRU 语义的 custom 纹理）才按既有推断置 false。 */
         // 固定纸纹没有移动模式的抖动。主笔移动颗粒已合成，不把它的随机值移给副纸纹。
-        textureOffsetJitter: !subLayerBrush && !!brush.textureOffsetJitter,
-        bruTexturePerTip: match && match.custom && brush.bruTexturePerTip === undefined ? false : brush.bruTexturePerTip,
+        textureOffsetJitter: !subLayerBrush && !match?.fixedPaperFill && match?.dense !== 'spray' && !!brush.textureOffsetJitter,
+        // 逐印跟随使用画世界原生的每笔尖纹理开关。f99 反向存储，开启时省略。
+        bruTexturePerTip: match?.perDab ? true :
+          (match && match.custom && brush.bruTexturePerTip === undefined ? false : brush.bruTexturePerTip),
         // 第206轮：内置纹理精确命中时照抄原生结构（见上方 texMatch 注释）；未命中时这三项都是 undefined/false，输出不变
         noShape: !nativeMainBitmap && (keepNoShape || (texMatchNoShape && !nativeBuiltinMain)) || undefined,
         bruBuiltinTipRef: keepBuiltinTip,
@@ -800,8 +949,8 @@
         grainDepthJitter: !subLayerBrush && (nativeGrainJitter || (brush.grainDepthJitter > 0 && (texMatchId || texAssetId)))
           ? brush.grainDepthJitter : undefined,
         taperOn: brush.taperOn,
-        _bruMappedTaperStart: bruTaperLength(brush, true),
-        _bruMappedTaperEnd: bruTaperLength(brush, false),
+        _bruMappedTaperStart: usePenTaper ? 8 * pencil.pencilTaperStartLength : bruTaperLength(brush, true),
+        _bruMappedTaperEnd: usePenTaper ? 8 * pencil.pencilTaperEndLength : bruTaperLength(brush, false),
         /* 【第232轮】源 BRU 显式带 f77/f78 的标记必须传下去：bru.js 的写侧靠它决定
            「锥度开关关着也要把尺寸/透明度写出来」。少了这个键，轻舟「色块平铺」f77=0.36 往返成 1。 */
         _bruTaperFields: brush._bruTaperFields === true,
@@ -818,8 +967,8 @@
         _bruHollowAlpha: brush._bruHollowAlpha,
         _bruF135: keepMaxRatio ? brush._bruF135 : undefined,
         _bruF136: keepSizeRatio ? brush._bruF136 : undefined,
-        taperSize: brush.taperSize,
-        taperOpacity: brush.taperOpacity,
+        taperSize: usePenTaper ? pencil.pencilTaperSize : brush.taperSize,
+        taperOpacity: usePenTaper ? pencil.pencilTaperOpacity : brush.taperOpacity,
         /* 【第355轮实机对照】画世界湿边 f100=1 在固定画布颗粒层(#07/#13/#16)、高散布粒子(#33/#34) 及
            Procreate 轻湿边(<0.6, 受 f101 反向压黑)下会产生硬黑边/整条变黑；强湿边(>=0.6)非颗粒非散步笔保留湿边，
            且 f129 默认置 0（wetEdgesDepth=1）对齐画世界软水彩。BRU 源与 _bruExtra 往返完全不动。 */

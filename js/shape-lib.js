@@ -68,6 +68,7 @@
     const parsedTipLimit = deps.parsedTipLimit || (() => 512);
     const libraryResourceCount = deps.libraryResourceCount || (() => 0);
     const installHsjBytes = deps.installHsjBytes;
+    const installHsjTexBytes = deps.installHsjTexBytes;
     const backfillHsjShapesInFiles = deps.backfillHsjShapesInFiles;
 
   /* ---------------- 内置笔尖图库（Procreate 内置 shape 资源） ----------------
@@ -391,12 +392,14 @@
        PNG 与 baseline JPEG 只存原始字节，core 用到时才同步解码；
        只有 progressive JPEG 必须在这解一次，解完烘成灰度 PNG 存起来（同样不常驻 RGBA）。 */
     let hsjScriptBytes = null;
+    let hsjTexScriptBytes = null;
     /* R205-01/02：每个输入文件先写进独立的 out，整包读全了才并进总 map / hsjScriptBytes。
        一个坏 ZIP 不会留下半张图，也不会把随包的笔尖库脚本装上去。 */
-    function newOut() { return { map: new Map(), script: null, count: 0 }; }
+    function newOut() { return { map: new Map(), script: null, texScript: null, count: 0 }; }
     async function addOne(name, bytes, out) {
       const base = String(name || '').split(/[\\/]/).pop().toLowerCase();
       if (base === 'hsj-shapes.js' && bytes && bytes.length > 1024) { out.script = bytes; return; }
+      if (base === 'hsj-textures.js' && bytes && bytes.length > 1024) { out.texScript = bytes; return; }
       if (!/\.(png|jpe?g)$/i.test(base)) return;
       let entry = bytes;
       if (/\.jpe?g$/i.test(base) && jpegScanKind(bytes) === 'progressive') {
@@ -453,7 +456,7 @@
               } catch (err) { /* 旧包/自定义包索引不可用：按实际读到的资源数装载 */ }
               continue;
             }
-            if (base === 'hsj-shapes.js' || /\.(png|jpe?g)$/i.test(base)) await addOne(base, e.data(), out);
+            if (base === 'hsj-shapes.js' || base === 'hsj-textures.js' || /\.(png|jpe?g)$/i.test(base)) await addOne(base, e.data(), out);
             if (Date.now() >= deadline) {
               setProgress(0.15 + 0.5 * ((i + 1) / entries.length), '正在读取图库 ' + out.map.size + ' 张…');
               await sleep(0);
@@ -467,6 +470,7 @@
           }
           for (const [k, v] of out.map) map.set(k, v);
           if (out.script) hsjScriptBytes = out.script;
+          if (out.texScript) hsjTexScriptBytes = out.texScript;
           inputBytes += bytes.byteLength;
           setProgress(null);
         } else {
@@ -487,6 +491,7 @@
           await addOne(f.name, imageBytes, out);
           for (const [k, v] of out.map) map.set(k, v);
           if (out.script) hsjScriptBytes = out.script;
+          if (out.texScript) hsjTexScriptBytes = out.texScript;
           inputBytes += imageBytes.byteLength;
         }
       } catch (e) {
@@ -511,11 +516,14 @@
     if (strictPack && state.shapeLibLegacyLite && map.size < 560) {
       throw new Error('下载的图库不足 560 张，原有图库保持不变');
     }
-    if (hsjScriptBytes) {
-      if (typeof installHsjBytes === 'function') {
+    if (hsjScriptBytes || hsjTexScriptBytes) {
+      if (hsjScriptBytes && typeof installHsjBytes === 'function') {
         try { await installHsjBytes(hsjScriptBytes); } catch (e) { pushLog('画世界笔尖库读取失败：' + e.message); }
       }
-      if (!map.size) return !!(BC && BC.hsjShapes);
+      if (hsjTexScriptBytes && typeof installHsjTexBytes === 'function') {
+        try { await installHsjTexBytes(hsjTexScriptBytes); } catch (e) { pushLog('画世界纹理库读取失败：' + e.message); }
+      }
+      if (!map.size) return !!((hsjScriptBytes && BC && BC.hsjShapes) || (hsjTexScriptBytes && BC && BC.hsjTextures));
     }
     if (!map.size) { toast('图库里没有 PNG/JPG：请选择包含内置笔尖图的 ZIP 或文件夹', 8000); return false; }
     if (converted) pushLog('图库里有 ' + converted + ' 张 progressive JPEG 已用 canvas 解出并转存为灰度 PNG');

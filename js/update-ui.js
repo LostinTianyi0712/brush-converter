@@ -6,14 +6,34 @@
   const defaultDoc = typeof document !== 'undefined' ? document : null;
 
   /* 网盘与 GitHub 下载源：发现新版本时通过公告式弹窗展示 */
-  const PAN_URLS = {
+  const defaults = {
     baidu: 'https://pan.baidu.com/s/1vfaOx9ka-9Nn6xhL1v45kw?pwd=vhn8',
     baiduCode: 'vhn8',
     quark: 'https://pan.quark.cn/s/e9e0ef86c883',
     github: 'https://github.com/LostinTianyi0712/brush-converter/releases/latest'
   };
 
+  const browserUrls = { ...defaults };
+
+  // 只允许两个网盘的 HTTPS 分享地址。百度链接与提取码必须配套。
+  function downloadUrls(value) {
+    const urls = { ...defaults };
+    if (!value || typeof value !== 'object') return urls;
+    if (typeof value.quark === 'string' && /^https:\/\/pan\.quark\.cn\/s\/[A-Za-z0-9_-]+$/.test(value.quark)) {
+      urls.quark = value.quark;
+    }
+    const match = typeof value.baidu === 'string' &&
+      /^https:\/\/pan\.baidu\.com\/s\/[A-Za-z0-9_-]+(?:\?pwd=([A-Za-z0-9]{4}))?$/.exec(value.baidu);
+    if (match && typeof value.baiduCode === 'string' && /^[A-Za-z0-9]{4}$/.test(value.baiduCode) &&
+        (!match[1] || match[1] === value.baiduCode)) {
+      urls.baiduCode = value.baiduCode;
+      urls.baidu = value.baidu.split('?')[0] + '?pwd=' + value.baiduCode;
+    }
+    return urls;
+  }
+
   function createUpdateUi(deps) {
+    const PAN_URLS = isNode ? { ...defaults } : browserUrls;
     deps = deps || {};
     const BC = deps.BC || {};
     const APP_VERSION = deps.APP_VERSION || '';
@@ -42,10 +62,11 @@
   function updateNative() { return !!(window.BrushNative || window.BrushDesktop); }
   function updateSources() {
     const lib = BC.update;
+    const local = updateNative() || location?.protocol === 'file:';
     return lib.sources({
       siteBase: SITE_BASE, rawBase: SITE_RAW_BASE,
-      mirrors: SITE_MIRRORS, cdn: SITE_CDN, native: updateNative()
-    });
+      mirrors: SITE_MIRRORS, cdn: SITE_CDN, native: local
+    }).filter(url => !local || url !== 'version.json');
   }
   async function fetchLatestVersion() {
     const urls = updateSources();
@@ -54,8 +75,14 @@
       try {
         const res = await fetch(BC.update.bust(u), { cache: 'no-store' });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        const info = BC.update.normalize(await res.json());
-        if (!info) throw new Error('内容不是版本信息');
+        const json = await res.json();
+        const info = BC.update.normalize(json);
+        if (!info || !/^\d+\.\d+(?:\.\d+)?$/.test(info.version)) throw new Error('内容不是版本信息');
+        // 镜像可报告版本，但不能改变下载目的地。离线包内的 version.json 也不参与覆盖。
+        const source = new URL(res.url || u, location?.href || SITE_BASE);
+        if (source.origin + source.pathname === SITE_BASE + 'version.json') {
+          info.downloads = json.downloads;
+        }
         return info;
       } catch (e) { lastErr = e; }
     }
@@ -128,7 +155,7 @@
           '<div class="update-modal-item">' +
             '<div class="update-modal-meta">' +
               '<div class="update-modal-title">百度网盘</div>' +
-              '<div class="update-modal-sub">提取码：<b>' + PAN_URLS.baiduCode + '</b></div>' +
+              '<div class="update-modal-sub">提取码：<b id="updateBaiduCode">' + PAN_URLS.baiduCode + '</b></div>' +
             '</div>' +
             '<div class="update-modal-btns">' +
               '<button type="button" class="btn ghost" data-um="baidu">前往下载</button>' +
@@ -234,6 +261,20 @@
       el.text.textContent = '已是最新版本 v' + APP_VERSION + (info && info.date ? '（线上 ' + String(info.date).slice(0, 10) + '）' : '');
     }
   }
+  function applyDownloads(value) {
+    Object.assign(PAN_URLS, downloadUrls(value));
+    for (const link of document.querySelectorAll?.('a[data-quark-download]') || []) {
+      link.href = PAN_URLS.quark;
+    }
+    const button = document.getElementById('ulBaidu');
+    if (button) button.textContent = '百度网盘（提取码 ' + PAN_URLS.baiduCode + '）';
+    const code = document.getElementById('updateBaiduCode');
+    if (code) code.textContent = PAN_URLS.baiduCode;
+    for (const id of ['ulHint', 'updateModalHint']) {
+      const hint = document.getElementById(id);
+      if (hint) hint.textContent = '';
+    }
+  }
   async function checkForUpdate(opts) {
     opts = opts || {};
     if (!UPDATE_ENABLED) return null;          // 关闭时任何调用都静默退出
@@ -242,6 +283,7 @@
     if (!opts.silent) renderUpdate('checking');
     try {
       const info = await fetchLatestVersion();
+      applyDownloads(info.downloads);
       UPDATE.latest = info; UPDATE.error = null;
       const newer = BC.update.isNewer(info.version, APP_VERSION);
       /* 静默检查只在「有新版」时写底栏，避免每次启动都多一行字 */
@@ -255,6 +297,7 @@
       }
       return info;
     } catch (e) {
+      applyDownloads(null);
       UPDATE.error = e;
       if (!opts.silent) renderUpdate('error', null, e);
       if (!opts.silent) toast('检查更新失败：' + (e.message || e), 5000);
@@ -301,7 +344,7 @@
     };
   }
 
-  const api = { PAN_URLS, createUpdateUi };
+  const api = { PAN_URLS: browserUrls, createUpdateUi };
   if (isNode) module.exports = api;
   else root.BCApp = Object.assign(root.BCApp || {}, { updateUi: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

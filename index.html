@@ -221,6 +221,14 @@
                     </select>
                   </div>
                   <div class="opt">
+                    <label for="optBruMoving">Procreate 移动颗粒（单笔独立纹理）</label>
+                    <select id="optBruMoving">
+                      <option value="auto" selected>优先保留纹理（默认）</option>
+                      <option value="split">混合跟随（笔尖半透明区移动，保留底纹）</option>
+                      <option value="tip">逐印跟随（实验，补偿叠墨，可能变色或出现条带）</option>
+                    </select>
+                  </div>
+                  <div class="opt">
                     <label for="optBruDensity">笔迹浓度</label>
                     <select id="optBruDensity">
                       <option value="off" selected>按笔刷特性补偿（默认）</option>
@@ -377,9 +385,11 @@
                   <div class="shapelib-btns">
                     <button id="btnHsjDownload" type="button" class="btn ghost">下载笔尖库（14MB）</button>
                     <button id="btnHsjTexDownload" type="button" class="btn ghost">下载纹理库（31MB）</button>
+                    <button id="btnHsjImport" type="button" class="btn ghost">导入笔尖 / 纹理库</button>
                   </div>
                   <div id="hsjLibText" class="hint">画世界内置笔尖库（可选）：画世界 BRU 的内置笔尖（ps*）需要它来回填原图</div>
                   <div id="hsjTexText" class="hint">画世界内置纹理库（可选）：BRU 的纹理（pt*，156 张）需要它补上纹理像素</div>
+                  <input id="hsjLibInput" type="file" accept=".js,.zip" multiple hidden>
                 </div>
               </div>
             </div>

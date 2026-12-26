@@ -143,6 +143,9 @@
   m.textureDepthCap = function (brush, rawRatio) {
     if (!brush || brush.source !== 'procreate' || brush._bruExtra) return null;
     if (!brush.hasTexture) return null;
+    const p = brush._params || {};
+    // 高混色无载荷涂抹笔（如 Soft Round Blender）本身低不透明度出墨，不能拉高到 1.0 变成实心黑棒。
+    if (Number(p.dynamicsMix) >= 0.5 && !(Number(p.dynamicsLoad) > 0)) return null;
     const r = Number(rawRatio);
     if (!(r > 0) || r >= m.BAKE_DEPTH_CAP_RATIO) return null;
     const depth = brush.textureDepth === undefined ? 0.35 : Number(brush.textureDepth);
@@ -182,7 +185,8 @@
       if (opts && opts.scatterScale !== undefined) sc = opts.scatterScale;
       else if (brush.source === 'abr') sc = 0.15;
       else if (brush.source === 'procreate' && !brush._bruExtra) {
-        sc = 1 / m.scatterDivisorProcreate(brush.scatterCount);
+        // 数量已合并到一枚时，用实际写出的数量计算扩宽补偿。
+        sc = 1 / m.scatterDivisorProcreate(m.compensateScatterCount(brush));
       }
     }
     return Math.min(1000, brush.scatterPct * sc);
@@ -375,6 +379,226 @@
     return Math.max(0.01, Math.min(20, brush.textureScale / Math.SQRT2));
   };
 
+  // 满深度、无压感的硬圆铺纸只靠独立纹理表现明暗。排除暗底、反相、
+  // 烧边及已调色图案，避免覆盖绘画笔原有的真机补偿。
+  m.isFixedPaperFill = function (b, plain) {
+    if (!plain || plain.w < 1024 || plain.h < 1024 || !plain.gray?.length ||
+        b.source !== 'procreate' || b._bruExtra || b._nativeTexFromBru || b._bruTexParams ||
+        !b.shapeFromLibrary || !/(?:^|[\\/])Brush-Preset-Hard[.]png$/i.test(b.bundledShapePath) ||
+        b.dualOn || b.bruDualRefUuid || b._pcLinkedSecondary || b.scatterOn || b.scatterCount > 1 ||
+        b.pressureSize || b.pressureOpacity || b.taperOn || b.wetEdgesOn || b.textureInverted ||
+        b.textureBrightness || b.textureContrast || b._params?.burntEdgesAmount ||
+        b._params?.textureApplication !== 1 || b.grainBlendMode !== 1 || b.textureDepth !== 1 ||
+        b.opacity !== 1 || b.flowPct !== 1 || !(b.spacingPct > 0 && b.spacingPct <= 1.5)) return false;
+    const mean = m.textureMeanOfPlain(plain);
+    return mean >= 0.4 * 255 && mean <= 0.8 * 255;
+  };
+
+  // 固定图案的黑区就是留白。f123 非零会给留白铺底，降低亮度也消不掉这层底色。
+  // 仅覆盖满深度、无调色的单笔。区分高反差图案和低反差的满幅硬圆铺纸。
+  m.fixedGrainMask = function (b, plain, opts) {
+    if (b.source !== 'procreate' || b._params?.textureApplication !== 1 || b.grainBlendMode !== 1 ||
+        !b._rawGrain?.length || b._patternPixels || b._bruExtra || b._bruTexParams || b._nativeTexFromBru ||
+        b.dualOn || b.dualSubBrush || b.bruDualRefUuid || b._pcLinkedSecondary ||
+        b.scatterOn || b.scatterCount > 1 || b.taperOn || b.wetEdgesOn || b._params.burntEdgesAmount ||
+        b.textureInverted || b.textureBrightness || b.textureContrast || b.textureDepth !== 1 ||
+        b.grainDepthJitter || b.opacity !== 1 || b.flowPct !== 1 ||
+        !(plain.w >= 512 && plain.h >= 512 && plain.gray?.length) ||
+        opts?.bruGrainLayer === 'off' || opts?.fidelity === false ||
+        (opts?.spacingOverride || b.spacingPct || 0) > m.GRAIN_LAYER_MAX_SPACING) return false;
+    // 细条纹周期可能正好等于抽样步长。软圆压感纸纹在近似纯色时复核全部像素。
+    let std = m.grainStd(plain);
+    if (std < 8 && b.pressureOpacity) std = m.grainStd(plain, true);
+    if (std < 8) return false;
+    const hard = b.shapeFromLibrary && /(?:^|[\\/])Brush-Preset-Hard[.]png$/i.test(b.bundledShapePath);
+    // 软圆满深度纸纹若仅有透明度压感，压感只调笔迹，不应回填纹理暗部。
+    if (b.pressureOpacity) return !!(b.shapeFromLibrary && /(?:^|[\\/])Brush-Preset-Soft[.]png$/i.test(b.bundledShapePath) &&
+      !b.pressureSize && !b.textureRotation &&
+      b._params.dynamicsPressureOpacity === 1 && b._params.dynamicsPressureOpacityTransfer === 0);
+    if (hard && !b.pressureSize && std < 40) return true;
+    if (std < 40) return false;
+    const pixels = plain.gray, stride = Math.max(1, Math.floor(pixels.length / 65536));
+    let dark = 0, count = 0;
+    for (let i = 0; i < pixels.length; i += stride) {
+      if (pixels[i] < 16) dark++;
+      count++;
+    }
+    return dark >= count * 0.1 || (hard && !b.pressureSize);
+  };
+
+  // 极密笔印会将烘入笔尖的颗粒重复覆盖。BRU 无沿轨迹滚动的等价参数，
+  // 仅在单笔密集叠印时保留独立纹理，周期以源笔径估计，移动退化为每笔偏移。
+  m.denseGrainKind = function (b, opts) {
+    if (b.source !== 'procreate' || !b._params || b._bruExtra || b._nativeTexFromBru || b._bruTexParams ||
+        b.dualOn || b.dualSubBrush || b.bruDualRefUuid || b._pcLinkedSecondary || b.embeddedSubPng?.length ||
+        !b.hasTexture || !(b.textureDepth >= 0.5) ||
+        opts?.bruGrainLayer === 'off' || opts?.fidelity === false || opts?.noTextureBake) return null;
+    const spacing = opts?.spacingOverride || b.spacingPct;
+    // 高流量极细线性加深移动颗粒若烘进笔尖会被密集叠印抹平，改走细颗粒独立层。
+    if (b._params.textureApplication === 0 && b._params.textureMovement === 1 && !b.textureInverted &&
+        b.grainBlendMode === 19 && b._rawGrain?.length && b.wetEdgesOn && b.wetEdgesAmount >= 0.9 &&
+        b.flowPct > 0.9 && b.textureScale > 0 && b.textureScale < 0.05 && spacing > 0 && spacing <= 10) return 'fine';
+    // 自定义暗底（含多印叠印的 0.7+ 深度）或满深度二值高反差移动颗粒若走烘焙会被密集叠印盖死，改走独立层。
+    if (b._params.textureApplication === 0 && !b.grainFromLibrary && !b.textureInverted &&
+        b.grainBlendMode === 1 && b._rawGrain?.length && spacing >= 0 && spacing <= 15 &&
+        ((opts?._plainDarkMean && (b.textureDepth >= 0.9 || (b.textureDepth >= 0.7 && b.scatterCount > 1))) ||
+         (opts?._plainHighContrast && b.textureDepth >= 0.9))) {
+      return b.textureScale < 0.05 ? 'fine' : 'moving';
+    }
+    if (!(b.textureDepth >= 0.9)) return null;
+    if ((b._params.textureApplication === 0 || b._params.textureApplication === 1) &&
+        b._params.textureScale === 0 && b.textureScale <= 0.01 &&
+        b._params.textureMovement === 0 && b.textureDepth === 1 && b._rawGrain?.length &&
+        b.grainBlendMode === 1 && !b.textureInverted && b.taperOn && !b.wetEdgesOn &&
+        b.angleJitterDeg >= 180 && spacing === 0) return 'screen';
+    // 源缩放为零的满深度超密滚动颗粒若烘进笔尖会被彻底抹平，改走细颗粒独立层。
+    if (b._params.textureApplication === 0 && b._params.textureScale === 0 && b.textureScale <= 0.01 &&
+        b._params.textureMovement === 1 && b.textureDepth === 1 && b._rawGrain?.length &&
+        b.grainBlendMode === 1 && !b.textureInverted && b.scatterOn && b.taperOn &&
+        b.flowPct === 1 && !b.pressureSize && !b.pressureOpacity && spacing > 0 && spacing <= 1) return 'fine';
+    if (!(b.textureScale > 0)) return null;
+    // 湿喷笔有独立纸纹时，不将同一块颗粒反复烘进随机转动的笔印。
+    if (b._params.textureApplication === 0 && b._params.textureMovement === 1 && !b.textureInverted &&
+        b.grainBlendMode === 1 && b.grainFromLibrary && b.scatterOn && b.scatterPct >= 10 &&
+        b.wetEdgesAmount >= 0.6 && b.wetEdgesOn && !b.pressureSize && !b.pressureOpacity &&
+        b.flowPct > 0 && b.flowPct < 1 && spacing >= 0 && spacing <= 1) return 'mist';
+    // 无散布的满深度固定画布纸纹（如水粉/干刷叠加或颜色加深），密集叠印时保留独立纸纹层。
+    if (b._params.textureApplication === 1 && !b.grainRotationFollow && !b.textureInverted &&
+        (b.grainBlendMode === 10 || b.grainBlendMode === 20) && !b.scatterOn &&
+        b.textureDepth >= 0.99 && spacing >= 0 && spacing <= 1.5) return 'spray';
+    if (!(spacing > 0 && spacing <= 10)) return null;
+    if (b._params.textureApplication === 0 && b._params.textureMovement === 1 && !b.textureInverted &&
+        b.grainBlendMode === 20 && b._rawGrain?.length && b.scatterOn && b.textureScale < 0.1 &&
+        b.taperOn && b.flowPct === 1 && spacing < 0.1) return 'fine';
+    // 反相图库纸纹仍写原图，反相只交给 BRU 开关。
+    if (b.textureInverted) {
+      if (b._params.textureApplication === 1 && !b.grainRotationFollow && !b.textureRotation &&
+          b.grainBlendMode === 10 && b.grainFromLibrary && b.scatterOn && b.pressureSize &&
+          b.taperOn && !b.wetEdgesOn && b.textureDepth === 1 && spacing <= 1) return 'spray';
+      return null;
+    }
+    // 亮底或多印高散布的满深度固定画布喷纹按画布固定，烘进笔尖会随笔印转动或叠黑。
+    if (b._params.textureApplication === 1 && !b.grainRotationFollow && b.grainBlendMode === 1 &&
+        b.scatterOn && b.scatterCount > 1 && b.pressureSize &&
+        b.textureDepth === 1 && b._rawGrain?.length && !(b._params.burntEdgesAmount >= 0.1) &&
+        (b.textureBrightness > 0 || b.scatterPct >= 50)) return 'spray';
+    if (b._params.textureApplication === 1 && !b.grainRotationFollow && b.grainBlendMode === 20 && b.scatterOn &&
+        (b.grainFromLibrary || (b.wetEdgesAmount >= 0.9 && b.scatterCount >= 4))) return 'spray';
+    // 极密的细颗粒散布笔若烘进笔尖会叠成实色。
+    if (b._params.textureApplication === 0 && b._params.textureMovement === 1 &&
+        b._rawGrain?.length && b.grainBlendMode === 1 && b.scatterOn && b.flowPct === 1 &&
+        !b.wetEdgesOn && !b.pressureOpacity && b.textureScale < 1 && spacing < 0.1) return 'fine';
+    // 普通图库笔保留原有烘焙，完全滚动且每个笔径叠印至少 500 次时例外。
+    const rolling = b.grainFromLibrary && b._params.textureMovement === 1 && b.textureScale > 1 && spacing <= 0.2;
+    if (b._params.textureApplication === 0 && spacing <= 2 && b.grainBlendMode === 1 &&
+        b.flowPct >= 0.5 && !(b.scatterPct > 10) && (rolling || b.grainRotationFollow ||
+          b.grainDepthJitter > 0 || b.scatterCount > 1)) return 'moving';
+    return null;
+  };
+
+  // 有些散布笔和固定纸纹笔只让压力控制不透明度。将压力系数折到最小不透明度，
+  // 并保持流量恒定，避免同一压力被乘两次。
+  m.opacityOnlyFloor = function (b, opts, match) {
+    const p = b._params;
+    if (b.source !== 'procreate' || b._bruExtra || b.dualOn || b.bruDualRefUuid || b._pcLinkedSecondary ||
+        (!b.scatterOn && !match?.fixedPaperFill) || !b.pressureOpacity || opts.pressure === false || opts.fidelity === false ||
+        !(p?.dynamicsPressureOpacity > 0 && p.dynamicsPressureOpacity <= 1) ||
+        p.dynamicsPressureOpacityTransfer !== 0 || b.minFlowRatio !== undefined ||
+        b.bruPressureFlowInfluence !== undefined || !Number.isFinite(b.minOpacityRatio)) return undefined;
+    return 1 - p.dynamicsPressureOpacity * (1 - b.minOpacityRatio);
+  };
+
+  // 自动间距的高散布喷点在通用 10% 下容易断开，保留手动间距和普通印章。
+  function isAutoSpray(b) {
+    return b.source === 'procreate' && !b._bruExtra && !b.dualOn && !b.bruDualRefUuid &&
+      !b._pcLinkedSecondary && b.spacingPct === 0 && b.scatterOn && b.scatterPct >= 100 &&
+      b.sizeJitterPct >= 50 && b.scatterCount > 1;
+  }
+
+  // 湿边关闭时近似满墨区的透射损失。仅用于原本会压黑的单笔，保留已标定双笔和低流量。
+  m.wetCoreLimit = function (amount) {
+    return 1 - Math.abs(Math.sin(4.5) / 4.5) * Math.min(1, amount || 0);
+  };
+  m.wetInkLimit = function (b, texture, spacing) {
+    if (b.source !== 'procreate' || !b._params || b._bruExtra || b.dualOn || b.bruDualRefUuid ||
+        b._pcLinkedSecondary || !b.wetEdgesOn || !(b.wetEdgesAmount > 0) ||
+        b.opacity !== 1 || b.pressureOpacity || b._params.renderingMaxTransfer) return 1;
+    const core = m.wetCoreLimit(b.wetEdgesAmount);
+    if (b.scatterOn && b.scatterPct >= 10) return core;
+    if (!texture?.gray?.length || b._params.textureApplication !== 0 || b.grainBlendMode !== 1 ||
+        b.textureDepth < 0.5 || b.flowPct < 0.4 || spacing > 10) return 1;
+    // 密集笔印会反复覆盖烘入形状的暗纹。用调色后的平均透墨量限制饱和区。
+    return core * Math.max(0.15, meanTransmission(b, texture));
+  };
+
+  // 密集的移动颗粒烘进每枚笔印后，叠印会逐渐填满透明区。
+  // 单层高流量散布笔用源纹理平均透墨量限制饱和区，不叠加湿边补偿。
+  m.bakedMovingLimit = function (b, texture, opts) {
+    if (b.source !== 'procreate' || b._params?.textureApplication !== 0 || b._bruExtra ||
+        b.dualOn || b.dualSubBrush || b._pcLinkedSecondary || b.bruDualRefUuid ||
+        !b.scatterOn || !(b._rawGrain?.length || (b.grainFromLibrary && b.scatterPct >= 50 && b._grainRgba?.rgba?.length)) ||
+        b.textureInverted || opts.fidelity === false ||
+        b._params.renderingMaxTransfer || !texture?.gray?.length || texture.w < 128 || texture.h < 128) return 1;
+    const spacing = opts.spacingOverride || b.spacingPct;
+    // 原始缩放为零时导出已被钳到 1%。密集压感笔的细纹仍会被反复填平。
+    const pencil = !b.wetEdgesOn && b.pressureOpacity && b.pressureSize && b.grainBlendMode === 1 &&
+      b._params.textureScale === 0 && b.textureScale <= 0.01 && b.flowPct === 1 && spacing <= 1;
+    const fineWet = b.wetEdgesOn && b.wetEdgesAmount >= 0.9 && b.grainBlendMode === 19 &&
+      b.flowPct > 0.9 && b.textureScale > 0 && b.textureScale < 0.05 && spacing <= 10;
+    if ((pencil || fineWet) && b.opacity === 1 && b.textureDepth >= 0.5 && spacing > 0 && m.grainStd(texture) >= 8) {
+      return Math.max(0.15, meanTransmission(b, texture));
+    }
+    const maxSp = b.scatterPct >= 50 ? 8 : 5;
+    if (b.wetEdgesOn ||
+        b._params.textureMovement !== 1 ||
+        b.grainBlendMode !== 1 || b.flowPct !== 1 || b.opacity !== 1 || b.pressureOpacity ||
+        !(b.textureDepth >= 0.7 && b.textureScale > 0 && spacing > 0 && spacing <= maxSp)) return 1;
+    if (m.grainStd(texture) < 8) return 1;
+    return Math.max(0.15, meanTransmission(b, texture));
+  };
+
+  function meanTransmission(b, texture) {
+    const pixels = texture.gray, stride = Math.max(1, Math.floor(pixels.length / 65536));
+    const contrast = 1 + (b.textureContrast || 0) / 100, offset = (b.textureBrightness || 0) / 100;
+    let sum = 0, count = 0;
+    for (let i = 0; i < pixels.length; i += stride) {
+      sum += Math.min(1, Math.max(0, 0.5 + offset + contrast * (pixels[i] / 255 - 0.5)));
+      count++;
+    }
+    return 1 - b.textureDepth * (1 - sum / count);
+  }
+
+  // 双层均使用强湿边、低载荷叠加时，保留主笔湿边。已有流量折减负责抑制叠印。
+  // 第792轮 84px 曲线与 25/60/100% 定压线的模拟折中，尚未做目标软件标定。
+  m.WET_OVERLAY_FLOW = 0.38;
+  m.isWetOverlayGlaze = function (b) {
+    const p = b._params, sub = b.dualSubBrush;
+    return b.source === 'procreate' && !b._bruExtra && !b._nativeDualFromBru &&
+      (b.dualOn || (b.bruDualEnabled && b.bruDualRefUuid)) && b.procreateDualBlendMode === 11 &&
+      b.wetEdgesOn && b.wetEdgesAmount >= 0.9 && sub?.wetEdgesOn && sub.wetEdgesAmount >= 0.9 &&
+      b.pressureOpacity && b.flowPct === 1 && b.opacity === 1 && p?.renderingMaxTransfer && p.renderingModulatedTransfer &&
+      p.dynamicsLoad > 0 && p.dynamicsLoad <= 0.15 && p.dynamicsPressureOpacity >= 0.9 &&
+      p.dynamicsPressureOpacityTransfer >= 0.9 && b.scatterOn && b.scatterPct >= 10 &&
+      b.scatterPct < 40 && b.scatterCount >= 5 && b.spacingPct >= 15 && !p.burntEdgesAmount;
+  };
+
+  // 第793轮，软边叠加罩染。保留可信的副尖几何与不透明度，流量只折减一次。
+  // 主笔边缘覆盖和流量联合取值来自模拟，不能单独套在其他湿边笔上。
+  m.wetOverlayEdge = Object.freeze({gamma:0.40, flow:0.22});
+  m.useWetOverlayEdge = function (b, sub, diameter, opts) {
+    if (!m.isWetOverlayGlaze(b) || opts?.pressure === false || opts?.tipEdgeGamma != null ||
+        b.tipEdgeGamma != null || opts?.spacingOverride > 0 || b.textureDepth > 0.5 ||
+        !(sub?._params?.dynamicsLoad > 0) || !Number.isFinite(sub._params.paintSize) || sub.scatterOn || sub.flowPct !== 1 || sub.opacity !== 1 ||
+        sub.pressureOpacity || sub._params.dynamicsLoad > 0.15 ||
+        m.isProcreateUiPresetSize(sub._params.paintSize) ||
+        !(diameter > b.sizePx && diameter <= 1.5 * b.sizePx && diameter <= m.BRU_MAX_SIZE_PX)) return false;
+    const rgba = b.tip?.rgba;
+    if (!rgba?.length || b.tip.w * b.tip.h * 4 !== rgba.length) return false;
+    let soft = 0;
+    for (let i = 3; i < rgba.length; i += 4) if (rgba[i] > 0 && rgba[i] < 128) soft++;
+    return soft >= rgba.length / 4 * 0.2;
+  };
+
   m.computeGrainUiDepth = function (brush, match) {
     let uiDepth = Math.max(0, Math.min(1, brush.textureDepth === undefined ? 1 : Number(brush.textureDepth) || 0));
     // 主笔移动纹理已烘焙，副笔纸纹又衰减一次。只限制同为模式 8 的深纹双笔。
@@ -422,7 +646,64 @@
     acceptRatio: 0.9,         // 愿意接受「目标直径」的 90%
     capPct: 4                 // 只在 ≤4% 区间内抬（真机 4% 已到 0.84×f8，再高无收益）
   };
-  /* 返回「为了保住直径，间距至少要多少」；不改已有更大的间距，也不超过 capPct */
+  // 小号实心线笔在放大后也要连续。除下列专门处理外沿用原自动间距。
+  m.autoLineSpacing = function (brush, fallback, match) {
+    if (isAutoSpray(brush)) return 4;
+    // 硬圆差值双笔的细轮廓易断裂。只缩小主笔的自动间距，不改副笔步进和标定墨量。
+    if (brush.source === 'procreate' && brush.spacingPct === 0 && !brush._bruExtra &&
+        brush.procreateDualBlendMode === 6 && (brush.dualOn || brush.bruDualEnabled) && brush.dualSubBrush && !brush.scatterOn &&
+        brush.shapeFromLibrary && /(?:^|[\\/])Brush-Preset-Hard[.]png$/i.test(brush.bundledShapePath)) return 4;
+    // 无散布的满深度固定画布纸纹（水粉/干刷），纸纹在独立画布层，2% 间距保持连续不露圆盘锯齿。
+    if (brush.source === 'procreate' && brush.spacingPct === 0 && !brush._bruExtra &&
+        !brush.dualOn && !brush.scatterOn && !(brush.scatterCount > 1) && brush.hasTexture &&
+        brush._params?.textureApplication === 1 && !brush.grainRotationFollow && !brush.textureInverted &&
+        (brush.grainBlendMode === 10 || brush.grainBlendMode === 20) && brush.textureDepth >= 0.99) return 2;
+    // 已走独立移动/细颗粒纹理层的低散布自动间距笔，纹理在画布层无烘焙糊死风险，按 4% 连续步进。
+    if (brush.source === 'procreate' && brush.spacingPct === 0 && !brush._bruExtra &&
+        !brush.dualOn && !(brush.scatterPct > 5) && !(brush.scatterCount > 1) &&
+        match?.grainLayer && (match.dense === 'moving' || match.dense === 'fine')) return 4;
+    const blankTex = !brush.hasTexture || (!brush.textureInverted &&
+      brush._grainRgba?.rgba?.length && brush._grainRgba.rgba.every(v => v === 255));
+    // 无纹理或极浅平滑纸纹（均值>=220、标准差<8）的纯流量压感连续发丝/绘线笔，按 4% 自动步进，避免 1% 叠黑或 10% 断稀。
+    if (brush.source === 'procreate' && brush.spacingPct === 0 && !brush._bruExtra &&
+        !brush.dualOn && !brush.scatterOn && !(brush.scatterCount > 1) && brush.tip &&
+        (brush._params?.dynamicsPressureOpacityTransfer || 0) >= 0.9 && !brush.pressureSize && !brush.pressureOpacity) {
+      let nearBlank = blankTex;
+      if (!nearBlank && !brush.textureInverted && brush._grainRgba?.rgba?.length >= 16) {
+        const g = brush._grainRgba.rgba, n = g.length / 4;
+        const step = Math.max(1, Math.floor(n / 4096));
+        let sum = 0, sum2 = 0, cnt = 0;
+        for (let i = 0; i < n; i += step) { const v = g[i * 4]; sum += v; sum2 += v * v; cnt++; }
+        const mean = sum / cnt, sd = Math.sqrt(Math.max(0, sum2 / cnt - mean * mean));
+        if (mean >= 220 && sd < 8) nearBlank = true;
+      }
+      if (nearBlank) return 4;
+    }
+    // 小号实心线笔保持 1% 连续间距（纯白空白纹理含内置 Blank 与 8×8 空白占位）；内置柔边小线笔按 4% 连续步进。
+    if (brush.source === 'procreate' && brush.spacingPct === 0 && !brush._bruExtra &&
+        brush.sizePx > 0 && brush.sizePx <= 16 && !brush.dualOn && !brush.scatterOn &&
+        !(brush.scatterCount > 1) && (brush.pressureSize || brush.shapeFromLibrary) && blankTex) {
+      const image = brush.tip;
+      if (image?.rgba && image.rgba.length === image.w * image.h * 4) {
+        let solid = 0, maxA = 0;
+        for (let i = 3; i < image.rgba.length; i += 4) {
+          const a = image.rgba[i];
+          if (a >= 192) solid++;
+          if (a > maxA) maxA = a;
+        }
+        if (solid >= image.w * image.h * 0.25) return 1;
+        if (brush.shapeFromLibrary && !brush.pressureSize && maxA >= 96) return 4;
+      }
+    }
+    // 无有效纹理（或极浅纹理 <0.2）的大中号压感绘图笔，自动间距按 2% 保持连续饱满，避免 10% 露珠偏淡。
+    if (brush.source === 'procreate' && brush.spacingPct === 0 && !brush._bruExtra &&
+        !brush.dualOn && !brush.scatterOn && !(brush.scatterCount > 1) &&
+        brush.sizePx > 16 && (brush.pressureSize || brush.pressureOpacity) &&
+        (blankTex || (brush.textureDepth || 0) < 0.2)) return 2;
+    return fallback;
+  };
+
+  /* 保住直径所需的最小间距，不降低原间距。 */
   m.spacingForBrushSize = function (spacingPct, sizePx) {
     const sp = Number(spacingPct);
     const s = Number(sizePx);
@@ -469,7 +750,7 @@
        注意不能只改 `custom` 分支：Procreate 源带 `_params` 的笔刷走的是 `mappedGrainTone` 分支，
        那里的亮度同样是 `canonicalBrightness(0)=51` —— 普查时 4 套包 0 命中就是这么发现的。 */
     const darkAdjust = function (v, neutralSource) {
-      if (v === undefined || !neutralSource || !match || !match.grainLayer) return v;
+      if (v === undefined || !neutralSource || !match || !match.grainLayer || match.dense) return v;
       /* 只认「硬图案」：纹理深度拉满(≥0.99) 且颗粒本身对比高(std≥40) —— 网点/格子这一族。
          纸纹/织物（std≈10–20）与已经过真机标定的双笔副笔尖都不在射程内。 */
       if (Number(brush.textureDepth) < 0.99 || !match.plain) return v;
@@ -682,6 +963,12 @@
       apply: function (b, baseOp) {
         const hollowSub = b.dualSubBrush || b.bruDualSubBrush;
         const subOp = hollowSub && hollowSub.opacity !== undefined ? Number(hollowSub.opacity) : 1;
+        // 满流量的宽副笔与细副笔挖空不同。两层实心区已在差值混合时抵消，
+        // 再按副笔透明度减墨会把剩余细边减半。仅限无散布的硬圆自动间距。
+        if (b.spacingPct === 0 && b.shapeFromLibrary && !b.scatterOn &&
+            /(?:^|[\\/])Brush-Preset-Hard[.]png$/i.test(b.bundledShapePath) &&
+            b.flowPct === 1 && hollowSub.flowPct === 1 && subOp === 1 &&
+            b.sizePx > 0 && hollowSub.sizePx >= b.sizePx && !hollowSub.scatterOn) return baseOp;
         /* 【第512轮真机标定】MuMu 3000px 实绘：原 0.75 系数使 op=0.467→灰 216.9（iPad 165.0，Δ+51.9 过淡），
            op=1.0→灰 62.6（Δ-102.4 过黑）；按两点实绘线性标定为 0.50（op≈0.645）。 */
         return baseOp > 0.6 ? Math.max(0.25, Math.round(baseOp * Math.max(0.35, 1 - subOp * 0.50) * 1000) / 1000) : baseOp;
@@ -702,7 +989,7 @@
           Number(b.textureDepth) >= 0.99 && sp > 0 && sp <= 1.5 && effFlowOp >= 0.95;
       },
       apply: function (b, baseOp, match) {
-        if (baseOp < 0.95) return baseOp;
+        if (baseOp < 0.95 || match.fixedPaperFill) return baseOp;
         const g = match.plain.gray, n = g.length, step = Math.max(1, Math.floor(n / 65536));
         let s = 0, k = 0;
         for (let i = 0; i < n; i += step) { s += g[i]; k++; }
@@ -996,9 +1283,9 @@
   };
 
   /* ---------- 纹理统计、低方差拉伸、无缝程序化纸纹与颗粒层路由 ---------- */
-  m.grainStd = function (plain) {
+  m.grainStd = function (plain, full = false) {
     if (!plain || !(plain.w >= 64) || !(plain.h >= 64) || !plain.gray) return 0;
-    const g = plain.gray, n = g.length, step = Math.max(1, Math.floor(n / 65536));
+    const g = plain.gray, n = g.length, step = full ? 1 : Math.max(1, Math.floor(n / 65536));
     let s = 0, s2 = 0, k = 0;
     for (let i = 0; i < n; i += step) { s += g[i]; s2 += g[i] * g[i]; k++; }
     const mean = s / k;

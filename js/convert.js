@@ -749,6 +749,99 @@
       if (!brush._rawBruTexture || !/^[0-9a-f]{32}$/i.test(String(brush.texAssetId || ''))) return null;
       return { custom: true, keepNativeId: true, plain: plainForNative };
     }
+    let dense = hsjModel.denseGrainKind(brush, opts);
+    let prePlain = null;
+    if (!dense && brush.source === 'procreate' && !brush.grainFromLibrary && !brush.textureInverted &&
+        brush.hasTexture && brush._rawGrain?.length && brush.grainBlendMode === 1 &&
+        brush._params?.textureApplication === 0 &&
+        (brush.textureDepth >= 0.9 || (brush.textureDepth >= 0.7 && brush.scatterCount > 1))) {
+      prePlain = textureGray(brush);
+      if (prePlain && prePlain.w >= 64 && prePlain.h >= 64) {
+        const darkMean = hsjModel.textureMeanOfPlain(prePlain) < 100;
+        const highContrast = brush.textureDepth >= 0.9 && hsjModel.grainStd(prePlain) >= 100;
+        if (darkMean || highContrast) {
+          dense = hsjModel.denseGrainKind(brush, Object.assign({}, opts, {
+            _plainDarkMean: darkMean, _plainHighContrast: highContrast
+          }));
+        }
+      }
+    }
+    const sprayRandomSpin = dense === 'spray' && brush.scatterOn && brush.scatterCount > 1 &&
+      (brush.angleJitterDeg || 0) >= 180;
+    if (dense && (dense !== 'spray' || sprayRandomSpin || Math.abs(brush.textureRotation || 0) <= 0.05)) {
+      const plain = prePlain || textureGray(brush.textureInverted ? { ...brush, textureInverted:false } : brush);
+      const minW = dense === 'moving' && !brush.grainFromLibrary && plain &&
+        (hsjModel.textureMeanOfPlain(plain) < 100 || hsjModel.grainStd(plain) >= 100) ? 64 : 128;
+      if (plain && plain.w >= minW && plain.h >= minW && grainHasPattern(plain)) {
+        const fixed = dense === 'spray';
+        const period = fixed ? (plain.w >= 1024 ? 900 : 256)
+          : Math.min(BRU_MAX_SIZE_PX, brush.sizePx * (opts.sizeScale || 1));
+        let scale = period * brush.textureScale / plain.w;
+        // 关闭缩放跟随的滚动纸纹转为静态时，用笔径与画布参考周期的几何平均，兼顾小笔径与纹理尺度。
+        if (dense === 'moving' && brush._params.textureZoom === 0 && !brush.grainRotationFollow &&
+            brush.grainFromLibrary && brush.textureScale > 1) scale = Math.sqrt(period * 256) * brush.textureScale / plain.w;
+        let cells;
+        if (dense === 'mist' && scale >= 0.01 && scale <= 20) {
+          // 高散布逐印重叠时衰减纹理对比，独立层保留颗粒，避免烘进笔尖重复盖印。
+          return { custom:true, plain, scale, grainLayer:true, dense, uiDepthOverride:brush.textureDepth / Math.SQRT2 };
+        }
+        if (dense === 'screen') {
+          // 纹理缩放在源端为零但仍有图案，按笔径 5% 近似细网纹。
+          cells = Math.min(16, Math.floor(Math.min(plain.w, plain.h) / 32));
+          scale = Math.max(0.01, period * 0.05 * cells / plain.w);
+        }
+        if (dense === 'moving' && brush.grainFromLibrary && brush.textureScale < 0.5 &&
+            brush.grainDepthJitter > 0 && !brush.grainRotationFollow) {
+          // 滚动与固定之间的细纹，展开为多个相位，按原笔的缩放跟随量估计间距。
+          const zoom = Math.max(0, Math.min(1, brush._params.textureZoom ?? 1));
+          cells = 8;
+          scale = cells * (period * zoom + 256 * (1 - zoom)) * brush.textureScale / plain.w;
+        }
+        if (dense === 'moving' && brush.grainRotationFollow) {
+          // 随向滚动转为固定纹理时，大纹理容易留下整块的方向性条带。用多段相位近似。
+          cells = 4;
+          scale = Math.max(0.01, scale);
+        }
+        if (dense === 'fine') {
+          // 在笔径跟随和固定画布参考周期之间插值。缩放下限作用在整张图，而非单个颗粒。
+          const zoom = Math.max(0, Math.min(1, brush._params.textureZoom ?? 1));
+          // 通用参数保护会先将零缩放抬到 1%。未手动编辑时从源记录识别零档。
+          const zeroScale = brush._params.textureScale === 0 && brush.textureScale <= 0.01 &&
+            brush._rawNormalized?.textureScale === 0;
+          const effScale = !zeroScale && brush.textureScale > 0 ? brush.textureScale : 0.05;
+          const pitch = (period * zoom + 256 * (1 - zoom)) * effScale;
+          // 多印叠加的高反差纹理易因缩小而损失细线。保留更多原图像素，周期仍按 pitch 换算。
+          const maxCells = brush.scatterOn && brush.scatterCount > 1 && brush.textureContrast >= 50 ? 8 : 32;
+          cells = Math.min(maxCells, Math.floor(Math.min(plain.w, plain.h) / 32));
+          scale = Math.max(0.01, pitch * cells / plain.w);
+        }
+        if (scale >= 0.01 && scale <= 20) {
+          // 滚动改为固定纹理后，未做多相位展开的细纹更容易出现明显重复；
+          // 已按多相位重排的油画干刷保留完整颗粒对比度，避免发糊变灰。
+          const soften = !fixed && !cells && brush.grainFromLibrary && brush.textureScale < 0.5;
+          const mean = soften ? hsjModel.textureMeanOfPlain(plain) / 255 : 1;
+          const attenuation = soften ? 0.3 + 0.5 * Math.min(1, Math.max(0, brush.grainDepthJitter || 0)) : 0;
+          const opacityRatio = 1 - attenuation * (1 - mean);
+          // 逐印模式仅处理有原图的移动单笔。保留原生桥接、固定纸纹及双笔的原有路径。
+          const canFollow = (opts.bruMoving === 'tip' || opts.bruMoving === 'split') && (dense === 'moving' || dense === 'fine') &&
+            brush.source === 'procreate' && !brush._bruExtra && !brush._nativeTexFromBru &&
+            !brush.dualOn && !brush.bruDualRefUuid && !brush._pcLinkedSecondary && !brush.dualSubBrush &&
+            !brush.textureInverted && !brush._keepTipRgb && !brush.bruProceduralTip && brush.tip?.rgba &&
+            brush.bruTexturePerTip === undefined && brush._params?.textureApplication === 0 &&
+            (brush.textureMovement ?? brush._params.textureMovement) > 0;
+          if (canFollow && opts.bruMoving === 'tip') {
+            // 满墨油画仅靠降单印灰度仍会叠平，留出间隔并在整笔端限墨。手调间距优先。
+            const oil = dense === 'moving' && cells && brush.grainFromLibrary && !brush.grainRotationFollow &&
+              brush.textureDepth >= 0.99 && brush.tip.rgba.some((a, i) => i % 4 === 3 && a < 255);
+            const step = opts.spacingOverride > 0 ? opts.spacingOverride : Math.max(oil ? 6 : 4, brush.spacingPct || 0);
+            return { custom:true, plain, scale, grainLayer:true, dense, cells, perDab:true, step, oil,
+              neutralTone:true, uiDepthOverride:1 };
+          }
+          return { custom:true, plain, scale, grainLayer:true, dense, cells, opacityRatio, split:canFollow,
+            uiDepthOverride:(1 - attenuation) * brush.textureDepth / opacityRatio };
+        }
+      }
+    }
     // A BRU texture reference carries no rotation. Preserve rotated grain by baking.
     if (brush.source === 'procreate' && (brush.grainRotationFollow || Math.abs(Number(brush.textureRotation) || 0) > 1e-4)) return null;
     const plain = textureGray(brush.textureInverted ? Object.assign({}, brush, { textureInverted:false }) : brush);
@@ -762,6 +855,13 @@
     const isHiRes = plain.w >= 1024 && !!brush._params && !brush._bruExtra;
     const scale = hsjModel.computeTextureScale(brush, plain.w, opts);
     if (!(scale >= 0.01 && scale <= 20)) return null;
+    if (hsjModel.fixedGrainMask(brush, plain, opts)) {
+      // 无移动、无缩放跟随的高分辨率纸纹不应随笔径跨过 40px 而跳变。
+      const paperScale = isHiRes && brush._params.textureZoom === 0 && brush._params.textureMovement === 0
+        ? Math.min(20, 900 * brush.textureScale / plain.w) : scale;
+      return { custom:true, scale:paperScale, plain, grainLayer:true, fixedPaperFill:true,
+        uiDepthOverride:brush.textureDepth, neutralTone:true };
+    }
     if (brush.textureDepth >= 0.8 && regularDotGrain(plain)) return { custom:true, scale, plain };
     /* 【第399轮（作者：Lead）】第388轮给 texApp=1 的小笔径（sizePx>=16、非双笔）放宽到 0.05：
        2048² 纸纹在 size=21 时 f24≈0.08，按老的 0.1 门槛会被判「不走独立层」而退烘焙。
@@ -779,6 +879,13 @@
       if (isTexturized && blend === 10 && grainStd(plain) < 22) {
         return { custom: true, scale: layerScale, plain, rawBytes: stretchLowStdGrainBytes(plain), grainLayer: true,
           uiDepthOverride: 0.85, neutralTone: true, contrastOverride: 20 };
+      }
+      // 同一层已恢复深度时，不能再套用浅层的暗纹亮度与不透明度修正。
+      // 覆盖率 alpha * (1 - depth + depth * gray)。深度衰减后再降 alpha
+      // 只能还原平均灰度，会压缩明暗范围。满深度硬圆铺纸直接保留源深度。
+      if (hsjModel.isFixedPaperFill(brush, plain)) {
+        return { custom:true, scale:layerScale, plain, grainLayer:true, fixedPaperFill:true,
+          uiDepthOverride:brush.textureDepth, neutralTone:true };
       }
       return { custom:true, scale:layerScale, plain, grainLayer:true };
     }
@@ -869,7 +976,7 @@
     if (!normalized.hasTexture && !isLargeBundledPaperBrush(normalized, opts)) return 'none';
     const hasSubApp1 = !!(normalized.dualSubBrush && normalized.dualSubBrush._params &&
       Number(normalized.dualSubBrush._params.textureApplication) === 1 && normalized.dualSubBrush._rawGrain);
-    if (!hasSubApp1 && !grainLayerCandidate(normalized, opts) && !isLargeBundledPaperBrush(normalized, opts)) return 'none';
+    if (!hasSubApp1 && !hsjModel.denseGrainKind(normalized, opts) && !grainLayerCandidate(normalized, opts) && !isLargeBundledPaperBrush(normalized, opts)) return 'none';
     try {
       const match = bruIndependentTexture(normalized, opts || {});
       if (!match || !match.grainLayer) return 'none';
@@ -922,10 +1029,213 @@
     return {id:saved.texId, data, depth:saved.depth};
   }
 
+  // 滚动颗粒在沿笔迹方向上存在局部相关性。BRU 不能记下未来轨迹，
+  // 用水平参考笔迹对循环纹理做一次短距离曝光，保留原图的高频细节。
+  function rollingGrain(gray, w, h, movement) {
+    if (!(movement > 0) || w < 3) return gray;
+    const out = new Uint8Array(gray.length);
+    const weight = Math.min(1, movement) / 4;
+    for (let y = 0; y < h; y++) {
+      const base = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = base + x, a = gray[i];
+        const delta = gray[x ? i-1 : base+w-1] + gray[x+1 < w ? i+1 : base] - 2*a;
+        const cross = gray[y ? i-w : i+w*(h-1)] + gray[y+1 < h ? i+w : x] - 2*a;
+        // 纵向补偿细节，单点变化限制在灰阶范围的 1/8 内，防止黑白边缘过冲。
+        const change = Math.max(-32, Math.min(32, weight * (delta - 0.75 * cross)));
+        out[i] = Math.min(255, Math.max(0, Math.round(a + change)));
+      }
+    }
+    return out;
+  }
+
+  // 随笔锋转动的源纹理不带固定角度。通过梯度结构张量估计纹理主轴，
+  // 旋至参考行笔方向。各向接近均匀时不强行旋转。
+  function grainAxis({ gray, w, h }) {
+    let xx = 0, yy = 0, xy = 0;
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = y*w+x, dx = gray[i+1] - gray[i-1], dy = gray[i+w] - gray[i-w];
+      xx += dx*dx;
+      xy += dx*dy;
+      yy += dy*dy;
+    }
+    if (Math.hypot(xx-yy, 2*xy) <= 0.1 * (xx+yy)) return 0;
+    return 0.5 * Math.atan2(2*xy, yy-xx);
+  }
+
+  // 将多段原纹理合成循环单元，用周期位移打散短距离对齐。
+  function fineGrainTile(plain, angle, cells, movement) {
+    const { gray, w, h } = plain;
+    const tile = new Uint8Array(gray.length);
+    const c = Math.round(cells * Math.cos(angle)), s = Math.round(cells * Math.sin(angle));
+    // 环形网格上的连续相位偏移。固定种子保证同一张源纹理重复导出一致。
+    const offsets = new Float32Array(cells * cells * 2);
+    let seed = 0x4d595df4;
+    for (let i = 0; i < offsets.length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      offsets[i] = seed / 4294967296 - 0.5;
+    }
+    const mix = (a, b, t) => a + (b - a) * t;
+    for (let y = 0; y < h; y++) {
+      const v = (y + 0.5) / h, iy = Math.floor(v * cells), dy = v * cells - iy;
+      const top = iy * cells, bottom = ((iy + 1) % cells) * cells;
+      for (let x = 0; x < w; x++) {
+        const u = (x + 0.5) / w, ix = Math.floor(u * cells), dx = u * cells - ix;
+        const right = (ix + 1) % cells;
+        const tl = 2 * (top + ix), tr = 2 * (top + right);
+        const bl = 2 * (bottom + ix), br = 2 * (bottom + right);
+        const a = c * u + s * v + mix(mix(offsets[tl], offsets[tr], dx), mix(offsets[bl], offsets[br], dx), dy);
+        const b = c * v - s * u + mix(mix(offsets[tl+1], offsets[tr+1], dx), mix(offsets[bl+1], offsets[br+1], dx), dy);
+        const px = (a - Math.floor(a)) * w, py = (b - Math.floor(b)) * h;
+        // 在像素中心双线性取样，跨边界循环。减轻斜向旋转和相位重排造成的锯齿。
+        const x0 = Math.floor(px - 0.5), y0 = Math.floor(py - 0.5);
+        const u0 = (x0 + w) % w, u1 = (x0 + 1) % w;
+        const v0 = ((y0 + h) % h) * w, v1 = ((y0 + 1) % h) * w;
+        const fx = px - 0.5 - x0, fy = py - 0.5 - y0;
+        const row0 = mix(gray[v0+u0], gray[v0+u1], fx);
+        const row1 = mix(gray[v1+u0], gray[v1+u1], fx);
+        tile[y * w + x] = Math.round(mix(row0, row1, fy));
+      }
+    }
+    return png.encodeGray(w, h, rollingGrain(tile, w, h, movement));
+  }
+
+  // 沿行笔方向累积笔尖覆盖量，再按接触墨量给各横截面加权。
+  // 透明留白不参与平均；斜向或扁平笔尖的实际重叠通常高于外框平均值。
+  function contactSpan(brush) {
+    const { rgba, w, h } = brush.tip;
+    const angle = (brush.angle || 0) * Math.PI / 180;
+    const sx = Math.sin(angle), sy = Math.cos(angle) * (brush.roundness || 100) / 100;
+    const n = Math.min(256, w, h), bins = new Float64Array(2*n+2);
+    let area = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const a = rgba[4*(y*w+x)+3] / 255;
+      if (!a) continue;
+      const v = n * (1 + sx*((x+0.5)/w-0.5) + sy*((y+0.5)/h-0.5));
+      const k = Math.floor(v);
+      bins[k] += a * (1 - (v-k));
+      bins[k+1] += a * (v-k);
+      area += a;
+    }
+    if (!area) return 0;
+    let sum = 0;
+    for (const v of bins) sum += v*v;
+    return n * sum / (area*w*h);
+  }
+
+  // 逐印乘纹理时，满深度原图直接叠印会迅速填平空隙。由累计覆盖率反推
+  // 单印所需的接触面积，按比例重映射灰阶，保留细线和中间调。
+  function contactGrain(brush, match, gray) {
+    const pastel = brush.grainFromLibrary && brush.textureScale > 1 && brush._params.textureZoom === 0;
+    const tip = brush.tip.rgba;
+    let area = 0;
+    for (let i = 3; i < tip.length; i += 4) area += tip[i];
+    const oil = match.oil;
+    const fill = pastel || (oil && brush.pressureOpacity) ? contactSpan(brush) : area * 4 / (255 * tip.length);
+    const count = brush.scatterOn ? Math.max(1, brush.scatterCount || 1) : 1;
+    // 参考中等压感下的笔径和流量；低压边缘的有效重叠小于满压中心。
+    const diameter = brush.pressureSize ? 0.5 + 0.5 * (brush.minSizeRatio || 0) : 1;
+    const ink = (1 - 0.5 * Math.max(0, brush._params.dynamicsPressureOpacity || 0)) *
+      (1 - 0.5 * Math.max(0, brush._params.dynamicsPressureOpacityTransfer || 0));
+    const overlaps = Math.max(1, 100 * fill * count * (brush.flowPct ?? 1) * diameter * ink / match.step);
+    const bins = new Uint32Array(256);
+    for (const v of gray) bins[v]++;
+    const contrast = 1 + (brush.textureContrast || 0) / 100, bias = (brush.textureBrightness || 0) / 100;
+    let mean = 0;
+    for (let j = 0; j < 256; j++) mean += bins[j] * Math.min(1, Math.max(0, 0.5 + bias + contrast * (j / 255 - 0.5)));
+    const target = 1 - brush.textureDepth * (1 - mean / gray.length);
+    // 高密度自带颗粒：独立纹理在连续落印时容易被填平。按重叠和散布数量分配笔尖接触点。
+    const custom = !brush.grainFromLibrary && brush.textureDepth >= 0.99 && brush.grainBlendMode === 1 &&
+      brush.scatterOn && brush.textureMovement > 0 && brush.spacingPct < 1 &&
+      (brush.pressureSize || brush._params.textureScale === 0);
+    let effective = overlaps;
+    if (custom) {
+      match.opacityRatio = Math.min(1, Math.max(0.45, target + 1.2 * hsjModel.grainStd(match.plain) / 255));
+      match.contactFraction = Math.max(0.06, Math.min(0.42, 1.65 / Math.sqrt(overlaps * count)));
+      // 固定笔径的零缩放颗粒反复覆盖同一位置。减半额外墨量，缩小接触面积以保留颗粒。
+      if (!brush.pressureSize && brush._params.textureScale === 0) {
+        match.opacityRatio = (match.opacityRatio + target) / 2;
+        match.contactFraction *= 0.75;
+      }
+      // 将掩膜损失折入纹理透墨率，避免同一组孔隙被衰减两次。
+      effective = Math.max(1, overlaps * match.contactFraction * 0.55);
+    } else if ((pastel && overlaps > 1) || oil) {
+      const spread = hsjModel.grainStd(match.plain) / 255;
+      match.opacityRatio = Math.max(0.05, Math.min(1, target + 1.1 * spread));
+      effective = Math.max(1, overlaps * (oil ? match.opacityRatio : 1) / (oil ? 6 : 3));
+    }
+    const coverage = 1 - Math.pow(Math.max(0, 1 - target / (match.opacityRatio || 1)), 1 / effective);
+    // 从亮部保留接触点，利用阈值附近的灰度过渡保留中间调。
+    if (pastel && match.opacityRatio && coverage < 1) {
+      let lo = -1, hi = 1;
+      const ramp = (v, cutoff) => Math.min(1, Math.max(0, (v/255 - cutoff) * 8));
+      for (let k = 0; k < 16; k++) {
+        const mid = (lo+hi)/2;
+        let total = 0;
+        for (let j = 0; j < 256; j++) total += bins[j] * ramp(j, mid);
+        if (total / gray.length > coverage) lo = mid;
+        else hi = mid;
+      }
+      return gray.map(v => Math.round(255 * ramp(v, lo)));
+    }
+    const lut = new Uint8Array(256);
+    for (let j = 0; j < 256; j++) {
+      const tone = Math.max(0, Math.min(1, 0.5 + bias + contrast * (j / 255 - 0.5)));
+      const contact = 1 - brush.textureDepth * (1 - tone);
+      lut[j] = contact > 0 ? Math.max(1, Math.min(255, Math.round(255 * coverage * contact / Math.max(1e-6, target)))) : 0;
+    }
+    return gray.map(v => lut[v]);
+  }
+
   function bruTextureBytes(brush, match) {
     if (brush.source === 'bru') return brush._rawBruTexture;
     if (!match || !match.custom) return null;
     if (match.rawBytes && match.rawBytes.length) return match.rawBytes;
+    if (match.dense === 'screen') {
+      const { gray, w, h } = match.plain;
+      const tile = new Uint8Array(gray.length);
+      for (let y = 0; y < h; y++) {
+        const offset = ((y * match.cells) % h) * w;
+        for (let x = 0; x < w; x++) tile[y*w+x] = gray[offset + (x * match.cells) % w];
+      }
+      return png.encodeGray(w, h, tile);
+    }
+    if (match.perDab) {
+      const { gray, w, h } = match.plain;
+      const points = contactGrain(brush, match, gray);
+      return match.cells ? fineGrainTile({gray:points, w, h}, brush.textureRotation || 0, match.cells, 0)
+        : png.encodeGray(w, h, points);
+    }
+    // 仅处理正片叠底移动颗粒，其他混合模式下灰阶与透墨量不成正比。
+    const movement = brush.grainBlendMode === 1 && brush._params?.textureApplication === 0
+      ? (brush.textureMovement ?? brush._params.textureMovement) : 0;
+    if (match.dense === 'fine' || (match.dense === 'moving' && match.cells)) {
+      const angle = movement > 0 && brush.grainRotationFollow ? grainAxis(match.plain) : brush.textureRotation || 0;
+      return fineGrainTile(match.plain, angle, match.cells, movement);
+    }
+    if (match.dense === 'moving' && movement > 0 && brush._params.textureZoom === 0 &&
+        brush.grainFromLibrary && brush.textureScale > 1) {
+      const { gray, w, h } = match.plain;
+      return png.encodeGray(w, h, rollingGrain(gray, w, h, movement));
+    }
+    // BRU 没有纹理角度。微旋转的固定喷纹在原分辨率重采样一次，边界循环取样。
+    if (match.dense === 'spray' && Math.abs(brush.textureRotation || 0) > 1e-4) {
+      const { gray, w, h } = match.plain;
+      const cos = Math.cos(brush.textureRotation), sin = Math.sin(brush.textureRotation);
+      const rotated = new Uint8Array(gray.length);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const u = (x * cos + y * sin) / w, v = (y * cos - x * sin) / h;
+          const sx = (u - Math.floor(u)) * w, sy = (v - Math.floor(v)) * h;
+          const x0 = Math.floor(sx), x1 = (x0 + 1) % w, y0 = Math.floor(sy), y1 = (y0 + 1) % h;
+          const dx = sx - x0, dy = sy - y0;
+          const top = gray[y0*w+x0] * (1-dx) + gray[y0*w+x1] * dx;
+          const bottom = gray[y1*w+x0] * (1-dx) + gray[y1*w+x1] * dx;
+          rotated[y*w+x] = Math.round(top * (1-dy) + bottom * dy);
+        }
+      }
+      return png.encodeGray(w, h, rotated);
+    }
     if (match.staggeredDots) {
       // 仅写 BRU 时顺时针转 90°；原始 Grain 留给 Procreate 往返，反相由纹理开关处理。
       const { gray, w, h } = match.plain;

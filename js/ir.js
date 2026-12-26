@@ -415,8 +415,8 @@
     /* 单一事实源静态契约门：对象/数组字面量含任一模式词或 switch 含 ≥2 模式词即检出，仅放行精确 file:hash64 白名单 */
     TABLE_SIGNATURES: Object.freeze([
       'abr.js:99e934e9d2b6c1e2',            // BLNM_MODES（PS 纹理混合白名单）
-      'export-abr.js:05f096727bc3a819',     // pcToPs（纹理混合模式映射）
-      'procreate.js:2c2fc0820a18fa62',      // psMap（纹理混合模式映射）
+      'export-abr.js:5d68872150adf5ea',     // pcToPs（纹理混合模式映射）
+      'procreate.js:714c9a674c24098f',      // psMap（纹理混合模式映射）
       'convert-report.js:634b22a06366e8fc', // 报告中文名称表
       'convert-report.js:567f20b41fec080c', // 报告中文名称表
       'convert-report.js:ad8e36e530aca893', // 报告近似说明表

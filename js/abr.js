@@ -1906,7 +1906,7 @@
         presetItems.push(_descItem('useTexture', 'bool', _descBool(true)));
         presetItems.push(_descItem('TxtC', 'bool', _descBool(coverage ?? true)));
         presetItems.push(_descItem('interpretation', 'bool', _descBool(true)));
-        presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'hght', it.nativeAbrTextureMode))));
+        presetItems.push(_descItem('textureBlendMode', 'enum', _descEnum('BlnM', blnmMode(it.textureBlendMode, 'Mltp', it.nativeAbrTextureMode))));
         presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', texDepthPct)));
         presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
         presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
@@ -1914,7 +1914,7 @@
           _descItem('Nm  ', 'TEXT', _descText('$$$/Presets/Patterns/' + pref.name + '=' + pref.name)),
           _descItem('Idnt', 'TEXT', _descText(pref.id))
         ])));
-        presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100))))));
+        presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100)) * 100) / 100)));
         presetItems.push(_descItem('textureBrightness', 'long', _i32be(texBrightVal)));
         presetItems.push(_descItem('textureContrast', 'long', _i32be(texContrastVal)));
       } else if (it.psTexture && patternTpl) {
@@ -1929,7 +1929,7 @@
           _descItem('Nm  ', 'TEXT', _descText('$$$/Presets/Patterns/' + patternTpl.name + '=' + patternTpl.name)),
           _descItem('Idnt', 'TEXT', _descText(patternTpl.id))
         ])));
-        presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100))))));
+        presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100)) * 100) / 100)));
         presetItems.push(_descItem('textureBrightness', 'long', _i32be(texBrightVal)));
         presetItems.push(_descItem('textureContrast', 'long', _i32be(texContrastVal)));
       } else {
@@ -1940,7 +1940,7 @@
           presetItems.push(_descItem('textureDepth', 'UntF', _descUntF('#Prc', texDepthPct)));
           presetItems.push(_descItem('minimumDepth', 'UntF', _descUntF('#Prc', minDepthPct)));
           presetItems.push(_descItem('textureDepthDynamics', 'Objc', texDepthDynObjc));
-          presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100))))));
+          presetItems.push(_descItem('textureScale', 'UntF', _descUntF('#Prc', Math.round(Math.max(1, Math.min(1000, (it.textureScale === undefined ? 1 : it.textureScale) * 100)) * 100) / 100)));
           presetItems.push(_descItem('textureBrightness', 'long', _i32be(texBrightVal)));
           presetItems.push(_descItem('textureContrast', 'long', _i32be(texContrastVal)));
         }

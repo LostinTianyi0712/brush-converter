@@ -363,6 +363,7 @@
           const appLink = document.createElement('a');
           appLink.className = 'btn primary';
           const panUrls = getPanUrls ? getPanUrls() : null;
+          appLink.setAttribute('data-quark-download', '');
           appLink.href = (panUrls && panUrls.quark) || '';
           appLink.target = '_blank';
           appLink.rel = 'noopener';

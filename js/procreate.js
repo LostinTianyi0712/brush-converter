@@ -234,6 +234,18 @@
     return Math.max(Math.min(rx, ry), Math.min(Math.max(rx, ry), along));
   }
 
+  // 独立稀疏印章与连续花边按沿笔迹方向的可见宽度换算。
+  // 画世界用有效宽度步进，BRU 原笔、双笔、散布笔和手动指定的目标间距不应再换算。
+  function sparseStampBruSpacing(brush) {
+    const base = brush.spacingPct;
+    if (brush.source !== 'procreate' || brush._bruExtra || brush.dualOn || brush.dualSubBrush ||
+        brush._pcLinkedSecondary || brush.scatterOn || brush.scatterCount > 1 ||
+        !(base >= PROCREATE_CALIB.SPARSE_TIP_MIN_SPACING_PCT && base < 1000)) return base;
+    const span = tipAlongSpanRatio(brush.tip, brush.angle);
+    if (!(span > 0.05 && span < PROCREATE_CALIB.SPARSE_TIP_MAX_SPAN_RATIO)) return base;
+    return Math.min(1000, base / span);
+  }
+
   function bruToProcreateSpacingPct(brush) {
     const base = brush.spacingPct === undefined ? 10 : brush.spacingPct;
     if (brush.source !== 'bru' || brush._carriedProcreateGrain) return base;
@@ -2228,6 +2240,12 @@
     // 第342轮实测单章 α ≈ maxOpacity^2.5 且支持重叠累积），并按 op^(1/2.5) 折算 maxOpacity；
     const rawOpacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
     const bruLowOp = brush.source === 'bru' && rawOpacity > 0 && rawOpacity < 1;
+    // 满不透明度的低流量连续喷涂也需要逐章累积。最大值混合会把整笔锁在单章流量。
+    const accumulateBru = bruLowOp || (brush.source === 'bru' && rawOpacity === 1 &&
+      brush.flowPct > 0 && brush.flowPct < 1 && brush.spacingPct > 0 && brush.spacingPct <= 10 &&
+      (!brush.hasTexture || (brush.bruProceduralTip && brush.bruTexturePerTip)) &&
+      !brush.dualOn && !brush.scatterOn && !brush._carriedProcreateGrain &&
+      brush.dynamicsGlazedFlow === undefined);
     const outMaxOpacity = bruLowOp ? Math.pow(rawOpacity, 1 / 2.5) : rawOpacity;
     // A Pixel opacity curve already carries its own low-pressure endpoint.
     const pixelOpacity = brush.source === 'krita' && brush._rawParsedFlags && brush._rawParsedFlags.pixelOpacity;
@@ -2253,9 +2271,9 @@
       minSize: sizeParams.minSize,
       maxOpacity: nativeOpacity ? nativeOpacity.maxOpacity : outMaxOpacity,
       paintOpacity: nativeOpacity ? nativeOpacity.paintOpacity : 1,
-      renderingMaxTransfer: nativeRendering?.renderingMaxTransfer ?? (bruLowOp ? false : D.renderingMaxTransfer),
-      renderingModulatedTransfer: nativeRendering?.renderingModulatedTransfer ?? (bruLowOp ? false : D.renderingModulatedTransfer),
-      renderingRecursiveMixing: nativeRendering?.renderingRecursiveMixing ?? (bruLowOp ? true : D.renderingRecursiveMixing),
+      renderingMaxTransfer: nativeRendering?.renderingMaxTransfer ?? (accumulateBru ? false : D.renderingMaxTransfer),
+      renderingModulatedTransfer: nativeRendering?.renderingModulatedTransfer ?? (accumulateBru ? false : D.renderingModulatedTransfer),
+      renderingRecursiveMixing: nativeRendering?.renderingRecursiveMixing ?? (accumulateBru ? true : D.renderingRecursiveMixing),
       // Procreate 间距允许 >100%（印章笔样本 121%），不要钳到 100；
       // 第342轮实测点距 = √2 × D × plotSpacing，故写回时除以 √2 与跨格式 1.0×D 对齐；
       // 画世界链条/花边等大片透明留白笔尖按有效内容包围盒占比折算，避免 Procreate 拉稀断开。
@@ -2321,6 +2339,11 @@
          BRU 的显式亮度与对比度继续按原有规则写入，BRU 往返用纹理快照恢复。 */
       textureBrightness: (function () {
         if (brush.textureBrightness === undefined) return D.textureBrightness;
+        // BRU 独立颗粒的中性亮度 51 不能变成 +51%，负的原生偏移也不能加 51。
+        // 保留原生显式正偏移，避免把低亮度网点压成空白。已烘焙及恢复原档不重复调色。
+        if (brush.source === 'bru' && brush.hasTexture && !opts.noTextureBake &&
+            typeof brush._bruContrastAbsent === 'boolean')
+          return brush.textureBrightness === 51 ? 0 : Math.max(-1, Math.min(1, brush.textureBrightness / 100));
         const raw = (brush.source === 'bru' && brush.textureBrightness < 0) ? 51 + brush.textureBrightness : brush.textureBrightness;
         const v = raw / 100;
         return (brush.source === 'procreate' || brush.source === 'abr' || brush.source === 'gopaint') ? Math.max(-1, Math.min(1, v)) : Math.max(0, Math.min(1, v));
@@ -2379,7 +2402,7 @@
       grainBlendMode: (function () {
         if (typeof brush.grainBlendMode === 'number' && isFinite(brush.grainBlendMode) && brush.grainBlendMode >= 0 && brush.grainBlendMode <= 28) return Math.round(brush.grainBlendMode);
         if (typeof brush.textureBlendMode === 'string') {
-          const psMap = { Nrml: 0, Mltp: 1, Drkn: 2, CBrn: 3, LBrn: 4, Lghn: 5, ScrN: 6, HrdM: 7, Ovrl: 8, SftL: 9, HrdL: 10, Dfrn: 11, Excl: 12, 'H   ': 13, Strt: 14, Colr: 15, Lmns: 16, LnrL: 19, VlLt: 20, PnLt: 21 };
+          const psMap = { Nrml: 0, Mltp: 1, ScrN: 2, Lghn: 4, Excl: 5, Dfrn: 6, HrdM: 25, LBrn: 8, CBrn: 10, Ovrl: 11, HrdL: 12, Colr: 13, Lmns: 14, 'H   ': 15, Strt: 16, SftL: 17, Drkn: 19 };
           if (psMap[brush.textureBlendMode] !== undefined) return psMap[brush.textureBlendMode];
         }
         return 1;
@@ -3268,7 +3291,7 @@
   const api = { isProcreate, folderLibraryMembers, writeFolderLibraryAsync, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
     nativePairCandidates, myPaintNonRandomBrightnessKind, bruPencilSizeGain, plotSpacingForBrush, nativePlotJitter, plotJitterForBrush, abrPressureGeometry,
     unchanged, isValidNativeArchive, validatedNativeParams, keepsLegacyTextureScale, nativeGlazedFlowBase, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, nativePixelValue, dualBlendCodes,
-    orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, tipAlongSpanRatio, isShadedRgbaBruTip, bruCoverage, bruMaskTip, opaqueLightShape, PROCREATE_CALIB };
+    orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, sparseStampBruSpacing, tipAlongSpanRatio, isShadedRgbaBruTip, bruCoverage, bruMaskTip, opaqueLightShape, PROCREATE_CALIB };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { procreate: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

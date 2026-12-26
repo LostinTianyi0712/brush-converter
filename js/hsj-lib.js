@@ -18,6 +18,7 @@
     const toast = deps.toast || (() => {});
     const pushLog = deps.pushLog || (() => {});
     const render = deps.render;
+    const isBusy = deps.isBusy || (() => false);
     const ShapeLibStore = deps.ShapeLibStore;
     const parallelRangeBlob = deps.parallelRangeBlob || (async () => null);
     const SITE_BASE = deps.SITE_BASE || 'https://lostintianyi0712.github.io/brush-converter/';
@@ -507,6 +508,127 @@
     }
   }
 
+  /* 手动导入画世界内置笔尖库（hsj-shapes.js）与纹理库（hsj-textures.js）：
+     支持直接选单个或多个 .js 文件，也支持包含它们的 .zip；先按尾部注册签名校验，
+     只放行合法库脚本，坏文件或无关脚本绝不执行也不覆盖已有缓存。 */
+  function hsjScriptSnippet(bytes, start, end) {
+    let out = '';
+    const lo = Math.max(0, start), hi = Math.min(bytes.length, end);
+    for (let i = lo; i < hi; i++) out += String.fromCharCode(bytes[i]);
+    return out;
+  }
+  function detectHsjScriptKind(bytes, name) {
+    if (!bytes || bytes.length <= 1024) return null;
+    const tail = hsjScriptSnippet(bytes, bytes.length - 512, bytes.length);
+    const hasShapes = /\{\s*['"]?hsjShapes['"]?\s*:\s*api\s*\}/.test(tail) || /['"]?\bhsjShapes['"]?\s*:\s*api\b/.test(tail);
+    const hasTextures = /\{\s*['"]?hsjTextures['"]?\s*:\s*api\s*\}/.test(tail) || /['"]?\bhsjTextures['"]?\s*:\s*api\b/.test(tail);
+    if (hasShapes && !hasTextures) return 'shapes';
+    if (hasTextures && !hasShapes) return 'textures';
+    const base = String(name || '').split(/[\\/]/).pop().toLowerCase();
+    if (hasShapes && base.indexOf('shape') >= 0) return 'shapes';
+    if (hasTextures && base.indexOf('tex') >= 0) return 'textures';
+    return null;
+  }
+  async function importHsjFiles(fileList) {
+    const list = Array.prototype.slice.call(fileList || []);
+    const res = { ok: false, shapes: false, textures: false, errors: [] };
+    if (!list.length) return res;
+    let shapesBytes = null;
+    let texturesBytes = null;
+    let zipFailed = false;
+    function takeCandidate(name, bytes) {
+      const kind = detectHsjScriptKind(bytes, name);
+      if (kind === 'shapes') shapesBytes = bytes;
+      else if (kind === 'textures') texturesBytes = bytes;
+      return kind;
+    }
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      if (!f) continue;
+      const fname = String(f.name || '');
+      const isZip = /\.zip$/i.test(fname);
+      try {
+        const raw = await f.arrayBuffer();
+        const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+        if (!bytes.length) { res.errors.push(fname + '：空文件'); continue; }
+        if (isZip) {
+          if (!BC || !BC.zip || typeof BC.zip.read !== 'function') throw new Error('ZIP 读取模块未就绪');
+          const entries = BC.zip.read(bytes);
+          let foundInZip = false;
+          for (let j = 0; j < entries.length; j++) {
+            const e = entries[j];
+            if (e.dir) continue;
+            const base = String(e.name || '').split(/[\\/]/).pop().toLowerCase();
+            if (!/\.js$/i.test(base)) continue;
+            if (takeCandidate(base, e.data())) foundInZip = true;
+          }
+          if (!foundInZip) res.errors.push(fname + '：未找到画世界笔尖库或纹理库脚本');
+        } else {
+          if (!takeCandidate(fname, bytes)) res.errors.push(fname + '：不是有效的画世界笔尖库或纹理库文件');
+        }
+      } catch (e) {
+        if (isZip) zipFailed = true;
+        const msg = (e && e.message) || String(e);
+        res.errors.push(fname + '：' + msg);
+        pushLog('画世界素材库读取失败 ' + fname + '：' + msg);
+      }
+    }
+    if (zipFailed && !shapesBytes && !texturesBytes) {
+      toast('压缩包读取失败，已忽略这批文件；原有画世界素材库保持不变', 6000);
+      return res;
+    }
+    if (!shapesBytes && !texturesBytes) {
+      toast('未识别到画世界笔尖库（hsj-shapes.js）或纹理库（hsj-textures.js），原有素材库保持不变', 6500);
+      return res;
+    }
+    if (shapesBytes) {
+      if (hsjLibState === 'loading') cancelHsjDownload();
+      const token = ++hsjRunToken;
+      try {
+        res.shapes = !!(await installHsjBytes(shapesBytes, undefined, token));
+      } catch (e) {
+        const msg = (e && e.message) || String(e);
+        res.errors.push('笔尖库安装失败：' + msg);
+        pushLog('画世界笔尖库导入失败：' + msg);
+      }
+    }
+    if (texturesBytes) {
+      if (hsjTexState === 'loading') cancelHsjTexDownload();
+      const token = ++hsjTexRunToken;
+      try {
+        res.textures = !!(await installHsjTexBytes(texturesBytes, undefined, token));
+        if (res.textures && typeof render === 'function') render();
+      } catch (e) {
+        const msg = (e && e.message) || String(e);
+        res.errors.push('纹理库安装失败：' + msg);
+        pushLog('画世界纹理库导入失败：' + msg);
+      }
+    }
+    res.ok = res.shapes || res.textures;
+    if (res.shapes && res.textures) {
+      toast('画世界笔尖库和纹理库均已导入并缓存，下次启动自动加载', 4500);
+    } else if (!res.ok) {
+      toast('画世界素材库导入失败：' + (res.errors[0] || '文件无效') + '；原有素材库保持不变', 6500);
+    }
+    return res;
+  }
+  function initHsjImportUi() {
+    const btn = document.getElementById('btnHsjImport');
+    const input = document.getElementById('hsjLibInput');
+    if (!btn || !input) return;
+    btn.addEventListener('click', function () {
+      if (isBusy()) { toast('正在转换，稍后再导入画世界素材库', 5000); return; }
+      input.click();
+    });
+    input.addEventListener('change', function (e) {
+      const files = Array.prototype.slice.call((e && e.target && e.target.files) || []);
+      if (e && e.target) e.target.value = '';
+      if (!files.length) return;
+      if (isBusy()) { toast('正在转换，稍后再导入画世界素材库', 5000); return; }
+      importHsjFiles(files);
+    });
+  }
+
     return {
       HSJ_LIB_KEY,
       HSJ_TEX_KEY,
@@ -542,7 +664,10 @@
       needsHsjTexture,
       restoreHsjResources,
       initHsjLibUi,
-      initHsjTextures
+      initHsjTextures,
+      detectHsjScriptKind,
+      importHsjFiles,
+      initHsjImportUi
     };
   }
 

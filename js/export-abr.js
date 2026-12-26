@@ -61,8 +61,19 @@
       return null;
     }
 
+    /* 非原生 ABR 的未反相全白空白纹理（如 Procreate 8×8 Blank 占位颗粒）没有可见图案，
+       跳过图案生成且不误开 PS 纹理开关。 */
+    function isBlankWhiteTexture(brush) {
+      if (!brush || brush.source === 'abr' || brush.textureInverted) return false;
+      const t = textureGray(brush);
+      if (!t || !t.gray || !t.gray.length) return false;
+      for (let k = 0; k < t.gray.length; k++) if (t.gray[k] !== 255) return false;
+      return true;
+    }
+
     /* 纹理内容指纹：同内容只生成一个图案 */
     function textureKey(brush) {
+      if (isBlankWhiteTexture(brush)) return '';
       const t = textureGray(brush);
       if (!t) return '';
       return String(t.w) + 'x' + String(t.h) + ':' + util.md5(t.gray);
@@ -76,6 +87,7 @@
       const seen = {};
       const list = [];
       for (const b of (brushList || [])) {
+        if (isBlankWhiteTexture(b)) continue;
         const t = textureGray(b);
         if (!t) continue;
         const key = String(t.w) + 'x' + String(t.h) + ':' + util.md5(t.gray);
@@ -413,11 +425,13 @@
       // 不要改独立的笔尖名、采样引用或未编辑的原生属性。原包透传在入口已单独处理。
       if (willUseRaw && name !== brush.name && name !== sanitizeName(brush.name, i)) paths.add('Nm  ');
       const textureMode = opts.textureMode === 'pattern';
-      const patternRef = (brush.hasTexture && (textureMode || willUseRaw) &&
+      const blankWhiteTex = !!brush.hasTexture && !willUseRaw && isBlankWhiteTexture(brush);
+      const effectiveHasTexture = !!brush.hasTexture && !blankWhiteTex;
+      const patternRef = (effectiveHasTexture && (textureMode || willUseRaw) &&
         ((opts.patternRefs && opts.patternRefs.get(textureKey(brush))) || opts.patternRef)) || null;
       // A new brush can only enable an independent texture with a real PAT
       // reference. Native presets may still retain their original reference.
-      const usePsTexture = !!brush.hasTexture && (willUseRaw || (textureMode && !!patternRef));
+      const usePsTexture = effectiveHasTexture && (willUseRaw || (textureMode && !!patternRef));
       // Native presets otherwise pass through with their old Txtr ID, even
       // though the companion PAT owns a new ID. Patch just the binding fields.
       if (willUseRaw && patternRef) {
@@ -432,7 +446,7 @@
       // 烘焙前复制 rgba：bakeTextureIntoRGBA 就地修改，否则会污染 brush.tip.rgba，
       // 同一支笔刷重复导出 ABR 会反复叠加，同一次运行里后续格式也会继承被烘焙的笔尖。
       let hasBakedPatternMask = false;
-      if (brush.hasTexture && !usePsTexture && !textureMode && opts.noTextureBake !== true && textureGray(brush)) {
+      if (effectiveHasTexture && !usePsTexture && !textureMode && opts.noTextureBake !== true && textureGray(brush)) {
         const original = rgba;
         rgba = new Uint8Array(rgba);
         bakeTextureIntoRGBA(rgba, w, h, brush, brush.textureDepth === undefined ? (brush.grainStrength === undefined ? 0.35 : brush.grainStrength) : brush.textureDepth);
@@ -450,13 +464,75 @@
       const fade = abrTaperFade(brush); // 锥度→渐隐（无压感占用时），报告状态与写出共用同一判定
       const resolvedDual = (brush.dualBrush || brush.dualSubBrush) ? resolveDualInfo(brush) : undefined;
       const nativePose = source.source === 'abr' && brush.poseOn ? source._abrPoseOverrides : undefined;
+      // Procreate 自动间距（0% 及浮点残差 <0.05%）物理约 4% 连续步进（无纹/纯白空白纹理压感线笔或小号实心单笔用 2%），避免被 ABR 钳位 1% 导致过密叠黑。
+      let outSpacingPct = brush.spacingPct;
+      if (source.source === 'procreate' && !(opts.spacingOverride > 0) && outSpacingPct >= 0 && outSpacingPct < 0.05) {
+        const blankTex = !effectiveHasTexture;
+        let denseLine = !brush.dualOn && !brush.scatterOn && !(brush.scatterCount > 1) &&
+          blankTex && (brush.pressureSize || brush.pressureOpacity);
+        if (!denseLine && brush.sizePx > 0 && brush.sizePx <= 16 && !brush.dualOn && !brush.scatterOn &&
+            !(brush.scatterCount > 1) && rgba && w > 0 && h > 0 && rgba.length === w * h * 4) {
+          let solid = 0;
+          for (let k = 3; k < rgba.length; k += 4) if (rgba[k] >= 192) solid++;
+          if (solid >= w * h * 0.25) denseLine = true;
+        }
+        outSpacingPct = denseLine ? 2 : 4;
+      }
+      // 补齐 Procreate 与画世界 Pro 的流量压感（PS 传递面板 prVr），显式关闭压感时保持关闭。
+      // Procreate 均匀混合（renderingMaxTransfer=true）在一笔内不累加；若仅配置流量压感而无不透明度压感，
+      // 改为映射到 PS 非累加不透明度压感（opVr），避免真实 PS 密集落印叠成死黑。
+      const pcFlowTransfer = source.source === 'procreate' && opts.pressure !== false &&
+        brush.dynamicsControlFlow === undefined && brush.abrMinFlowRatio === undefined &&
+        Number(brush._params?.dynamicsPressureOpacityTransfer) >= 0.05
+        ? Math.min(1, Number(brush._params.dynamicsPressureOpacityTransfer)) : 0;
+      const pcMaxTransferFlowAsOpacity = pcFlowTransfer > 0 && brush._params?.renderingMaxTransfer === true &&
+        !brush.pressureOpacity && brush.dynamicsControlOpacity === undefined;
+      const bruFlowPress = source.source === 'bru' && opts.pressure !== false &&
+        brush.pressureOpacity === true && brush.dynamicsControlFlow === undefined &&
+        brush.abrMinFlowRatio === undefined &&
+        Number.isFinite(brush.minFlowRatio) && brush.minFlowRatio < 0.99 &&
+        (brush.bruPressureFlowInfluence === undefined || brush.bruPressureFlowInfluence > 0);
+      const outFlowControl = opts.pressure === false && brush.dynamicsControlFlow === 2 ? 0
+        : (brush.dynamicsControlFlow !== undefined ? brush.dynamicsControlFlow
+          : (((pcFlowTransfer > 0 && !pcMaxTransferFlowAsOpacity) || bruFlowPress) ? 2 : undefined));
+      const outMinFlowRatio = brush.abrMinFlowRatio !== undefined ? brush.abrMinFlowRatio
+        : ((pcFlowTransfer > 0 && !pcMaxTransferFlowAsOpacity) ? Math.max(0, Math.min(1, 1 - pcFlowTransfer))
+          : (bruFlowPress && Number.isFinite(brush.minFlowRatio) ? Math.max(0, Math.min(1, brush.minFlowRatio)) : undefined));
+      const bruFlowOnly = bruFlowPress && brush.dynamicsControlOpacity === undefined &&
+        Number.isFinite(brush.minOpacityRatio) && brush.minOpacityRatio >= 0.99;
+      // Procreate 压力不透明度幅度（0..1）等价于 PS 最小不透明度下限 1 - pOp * (1 - minOpacity)。
+      const pcPressOpAmount = source.source === 'procreate' && opts.pressure !== false &&
+        brush.pressureOpacity === true && brush.dynamicsControlOpacity === undefined &&
+        Number(brush._params?.dynamicsPressureOpacity) > 0 && Number(brush._params?.dynamicsPressureOpacity) < 1
+        ? Number(brush._params.dynamicsPressureOpacity) : 0;
+      // Procreate 压力控制前背景色映射至 PS 颜色动态 clVr 笔压控制。
+      const pcPressSecColor = source.source === 'procreate' && opts.pressure !== false &&
+        brush.dynamicsControlColor === undefined && Number(brush._params?.dynamicsPressureSecondaryColor) > 0.01
+        ? Math.min(1, Number(brush._params.dynamicsPressureSecondaryColor)) : 0;
+      // 固定画布纹理关闭「为每个笔尖设置纹理」(TxtC=false)，避免每印重复叠糊。
+      const outTextureCoverage = brush.source === 'abr' ? brush.abrTextureCoverage
+        : (brush.source === 'bru' ? !!brush.bruTexturePerTip
+          : (brush.source === 'procreate' && brush._params && brush._params.textureApplication !== undefined
+            ? Number(brush._params.textureApplication) !== 1 : undefined));
+      // Procreate 纹理缩放按实际画布参考周期换算至 PS 图案像素百分比（含 0% 下限 0.05；兼容无 _params 或极小占位图测试）。
+      let outTextureScale = brush.textureScale;
+      if (source.source === 'procreate' && usePsTexture && brush._params &&
+          Number.isFinite(brush.textureScale) && brush.textureScale >= 0) {
+        const tg = textureGray(brush);
+        if (tg && tg.w >= 64) {
+          const isTexFixed = Number(brush._params.textureApplication) === 1;
+          const effPcScale = Math.max(0.05, brush.textureScale);
+          const refPx = isTexFixed ? (tg.w >= 1024 ? 900 : 256) : Math.max(48, Math.min(256, brush.sizePx || 100));
+          outTextureScale = Math.max(0.01, Math.min(10, refPx * effPcScale / tg.w));
+        }
+      }
       return ({
         name: name, w: w, h: h, gray: tipImg ? abr.maskFromRGBA(rgba) : undefined,
         computedMain: computedMain,
         nativeAbrMainInterpolate: source.source === 'abr' && !tipChanged ? source._abrSampledMainInterpolate : undefined,
         nativeAbrDualInterpolate: source.source === 'abr' && !dualTipChanged && !brush.dualSubBrush ? source._abrSampledDualInterpolate : undefined,
         nativeAbrUseBrushSize: source.source === 'abr' ? source._abrUseBrushSize : undefined,
-        sizePx: brush.sizePx, spacingPct: brush.spacingPct,
+        sizePx: brush.sizePx, spacingPct: outSpacingPct,
         angle: brush.angle, roundness: abrSpiked ? 100 : brush.roundness,
         flipY: !!opts.abrFlipY,
         brushFlipX: !!brush.flipX,
@@ -464,14 +540,14 @@
         flipXJitter: !!brush.flipXJitter,
         flipYJitter: !!brush.flipYJitter,
         pressureSize: pressureSizeOn(brush),
-        pressureOpacity: !!brush.pressureOpacity,
+        pressureOpacity: (!!brush.pressureOpacity && !bruFlowOnly) || pcMaxTransferFlowAsOpacity,
         dynamicsControlSize: fade.sizeCtl !== undefined ? fade.sizeCtl : (brush.dynamicsControlSize == null ? (pressureSizeOn(brush) ? 2 : (brush.tiltSizeDyn > 0 ? 3 : 0)) : brush.dynamicsControlSize),
-        dynamicsControlOpacity: fade.opacityCtl !== undefined ? fade.opacityCtl : (brush.dynamicsControlOpacity == null ? (brush.pressureOpacity ? 2 : (brush.tiltOpacityDyn > 0 ? 3 : 0)) : brush.dynamicsControlOpacity),
+        dynamicsControlOpacity: bruFlowOnly ? 0 : (pcMaxTransferFlowAsOpacity ? 2 : (fade.opacityCtl !== undefined ? fade.opacityCtl : (brush.dynamicsControlOpacity == null ? (brush.pressureOpacity ? 2 : (brush.tiltOpacityDyn > 0 ? 3 : 0)) : brush.dynamicsControlOpacity))),
         dynamicsControlAngle: brush.dynamicsControlAngle === undefined ? (brush.tiltAngleDyn > 0 ? 3 : undefined) : brush.dynamicsControlAngle,
         dynamicsControlRoundness: brush.dynamicsControlRoundness === undefined ? (brush.tiltRoundnessDyn > 0 ? 3 : undefined) : brush.dynamicsControlRoundness,
         dynamicsControlScatter: brush.dynamicsControlScatter,
         dynamicsControlCount: brush.dynamicsControlCount,
-        dynamicsControlFlow: opts.pressure === false && brush.dynamicsControlFlow === 2 ? 0 : brush.dynamicsControlFlow,
+        dynamicsControlFlow: outFlowControl,
         dynamicsFadeSteps: (fade.sizeSteps !== undefined || fade.opacitySteps !== undefined)
           ? Object.assign({}, brush.dynamicsFadeSteps,
               fade.sizeSteps !== undefined ? { size: fade.sizeSteps } : null,
@@ -504,11 +580,15 @@
           ? Math.min(brush.minSizeRatio === undefined ? 1 : brush.minSizeRatio, 1 - Math.min(1, brush.tiltSizeDyn))
           : source.source === 'abr' && Number.isFinite(source._abrSizeFloor) && !before.dynamicsControlSize &&
             brush.minSizeRatio === before.minSizeRatio ? source._abrSizeFloor : brush.minSizeRatio,
-        minOpacityRatio: !brush.pressureOpacity && brush.tiltOpacityDyn > 0
-          ? Math.min(brush.minOpacityRatio === undefined ? 1 : brush.minOpacityRatio, 1 - Math.min(1, brush.tiltOpacityDyn))
-          : source.source === 'abr' && !before.dynamicsControlOpacity && brush.minOpacityRatio === before.minOpacityRatio
-            ? (source._abrOpacityFloor === undefined ? 0 : source._abrOpacityFloor) : brush.minOpacityRatio,
-        abrMinFlowRatio: brush.abrMinFlowRatio,
+        minOpacityRatio: pcMaxTransferFlowAsOpacity
+          ? Math.max(0, Math.min(1, 1 - pcFlowTransfer))
+          : (pcPressOpAmount > 0
+            ? Math.max(0, Math.min(1, 1 - pcPressOpAmount * (1 - Math.max(0, Math.min(1, brush.minOpacityRatio === undefined ? 0 : brush.minOpacityRatio)))))
+            : (!brush.pressureOpacity && brush.tiltOpacityDyn > 0
+              ? Math.min(brush.minOpacityRatio === undefined ? 1 : brush.minOpacityRatio, 1 - Math.min(1, brush.tiltOpacityDyn))
+              : source.source === 'abr' && !before.dynamicsControlOpacity && brush.minOpacityRatio === before.minOpacityRatio
+                ? (source._abrOpacityFloor === undefined ? 0 : source._abrOpacityFloor) : brush.minOpacityRatio)),
+        abrMinFlowRatio: outMinFlowRatio,
         // BRU f21 和 Procreate 在这里都是度；与反向刻度对齐，不推断实绘分布相同。
         angleJitterDeg: brush.source === 'procreate' || brush.source === 'bru'
           ? Math.max(0, Math.min(100, (brush.angleJitterDeg || 0) / 1.8)) : (brush.angleJitterDeg || 0),
@@ -573,11 +653,11 @@
         posePressure: brush.posePressure,
         wetnessDynamics: brush.wetnessDynamics,
         mixDynamics: brush.mixDynamics,
-        colorDynamicsOn: !!brush.colorDynamicsOn,
+        colorDynamicsOn: !!brush.colorDynamicsOn || pcPressSecColor > 0,
         colorJitterFgBg: brush.colorJitterFgBg,
         /* 第262轮：颜色动态控制源/最小值透传（abr.js 写侧 clVr 的 bVTy/Mnm 回填用） */
-        dynamicsControlColor: brush.dynamicsControlColor,
-        colorMinRatio: brush.colorMinRatio,
+        dynamicsControlColor: brush.dynamicsControlColor !== undefined ? brush.dynamicsControlColor : (pcPressSecColor > 0 ? 2 : undefined),
+        colorMinRatio: brush.colorMinRatio !== undefined ? brush.colorMinRatio : (pcPressSecColor > 0 ? Math.max(0, Math.min(1, 1 - pcPressSecColor)) : undefined),
         colorPerTip: brush.colorPerTip,
         colorJitterHue: brush.colorJitterHue,
         colorJitterSat: brush.colorJitterSat,
@@ -586,28 +666,29 @@
         psTexture: usePsTexture,
         patternRef: patternRef,
         hasBakedPatternMask,
-        abrTextureCoverage: brush.source === 'abr' ? brush.abrTextureCoverage : undefined,
+        abrTextureCoverage: outTextureCoverage,
         nativeAbrTextureMode: brush.source === 'abr' && brush._abrNativeTextureMode === true,
         textureDepth: brush.textureDepth,
         grainDepthMinimum: brush.grainDepthMinimum,
         grainDepthJitter: brush.grainDepthJitter,
         dynamicsControlTextureDepth: brush.dynamicsControlTextureDepth,
-        textureScale: brush.textureScale,
+        textureScale: outTextureScale,
         textureBrightness: brush.source === 'bru'
-          ? ((brush.textureBrightness === undefined || brush.textureBrightness === 51) ? 0 : Math.round((brush.textureBrightness - 51) * 2))
+          ? ((brush.textureBrightness === undefined || brush.textureBrightness === 51) ? 0 : Math.round(brush.textureBrightness))
           : brush.textureBrightness,
         textureContrast: brush.source === 'bru'
-          ? ((brush.textureContrast === undefined || brush.textureContrast === 100) ? 0 : Math.round(brush.textureContrast))
+          ? ((brush._bruContrastAbsent || brush.textureContrast === undefined || brush.textureContrast === 100) ? 0 : Math.round(brush.textureContrast))
           : brush.textureContrast,
         textureBlendMode: (function () {
           if (brush.textureBlendMode) return brush.textureBlendMode;
+          if (brush.source === 'bru') return 'Mltp';
           if (typeof brush.grainBlendMode === 'number' && isFinite(brush.grainBlendMode)) {
-            const pcToPs = { 0: 'Nrml', 1: 'Mltp', 2: 'Drkn', 3: 'CBrn', 4: 'LBrn', 5: 'Lghn', 6: 'ScrN', 7: 'HrdM', 8: 'Ovrl', 9: 'SftL', 10: 'HrdL', 11: 'Dfrn', 12: 'Excl', 13: 'H   ', 14: 'Strt', 15: 'Colr', 16: 'Lmns', 19: 'LnrL', 20: 'VlLt', 21: 'PnLt' };
+            const pcToPs = { 0: 'Nrml', 1: 'Mltp', 2: 'ScrN', 4: 'Drkn', 5: 'Excl', 6: 'Dfrn', 7: 'HrdM', 8: 'LBrn', 9: 'CBrn', 10: 'CBrn', 11: 'Ovrl', 12: 'HrdL', 13: 'Colr', 14: 'Lmns', 15: 'H   ', 16: 'Strt', 17: 'SftL', 18: 'Drkn', 19: 'LBrn', 20: 'CBrn', 25: 'HrdM', 26: 'Mltp', 27: 'Mltp', 28: 'Mltp' };
             return pcToPs[Math.round(brush.grainBlendMode)];
           }
           return undefined;
         })(),
-        textureEnabled: !!brush.hasTexture,
+        textureEnabled: effectiveHasTexture,
         // PatternRef 里的 .pat 已经烘入了“是否需要反转”（inversionBaked），所以只要引用了它，
         // InvT 就必须是 false；否则 PS 会把已反转的图案再反转一次，纹理回到未反转原貌。
         // 以前多了 !willUseRaw 前置，只修了非 raw 重建路径，漏了 raw 源「改了参数→走重建」的兄弟路径（#260）。

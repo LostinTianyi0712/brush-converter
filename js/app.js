@@ -807,6 +807,7 @@
     const bruTexAsset = $('#optBruTex') ? $('#optBruTex').value : 'off';
     /* 【第412轮（作者：Lead）】第405轮的笔尖边缘 gamma 旋钮接进界面；1 = 不改 */
     const tipEdgeGamma = $('#optTipEdge') ? Number($('#optTipEdge').value) : 1;
+    const bruMoving = $('#optBruMoving')?.value || 'auto';
     const bruDensity = $('#optBruDensity') ? $('#optBruDensity').value : 'off';
     const scatterScale = $('#optScatterScale') && $('#optScatterScale').value !== 'auto' ? Number($('#optScatterScale').value) / 100 : undefined;
     const autoBatch = $('#optAutoBatch') ? $('#optAutoBatch').value !== '0' : true;
@@ -818,7 +819,7 @@
     const compareReport = $('#optCompareReport') ? $('#optCompareReport').value === '1' : false;
     const burntOutline = $('#optBurntOutline') && $('#optBurntOutline').value === 'off' ? 'off' : 'outline';
     const gimpPreset = $('#optGimpPreset')?.value === '1';
-    return { ipPack:$('#optIpPack')?.value === 'native', gimpPreset, sai2Native, tipSize, sizeScale, spacingOverride, pressureMode, prefix, groupBySource, mode, nativeFolders, library, goGroups, target, packOut, goScatter, tipEdgeGamma, grainBake, fidelity, textureMode, bruTexAsset, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, bruSingleEntry, compareReport, burntOutline };
+    return { ipPack:$('#optIpPack')?.value === 'native', gimpPreset, sai2Native, tipSize, sizeScale, spacingOverride, pressureMode, prefix, groupBySource, mode, nativeFolders, library, goGroups, target, packOut, goScatter, tipEdgeGamma, grainBake, fidelity, textureMode, bruTexAsset, bruMoving, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, bruSingleEntry, compareReport, burntOutline };
   }
 
   /* 提示条（toast） */
@@ -1271,6 +1272,7 @@
         textureMode: photoshop ? opts.textureMode : undefined,
         bruTexAsset: opts.bruTexAsset && opts.bruTexAsset !== 'off' ? opts.bruTexAsset : undefined,
         /* 第293轮（作者：Claude）R292-01：以前选「实验浓度归一」传的是 undefined，内核按 off 处理，选了等于没选 */
+        bruMoving: opts.bruMoving,
         bruDensity: opts.bruDensity === 'auto' ? 'auto' : 'off',
         /* 【第412轮】只对 Procreate → BRU 有效；1 视为未传，内核整段不执行 */
         tipEdgeGamma: (opts.tipEdgeGamma && opts.tipEdgeGamma !== 1) ? opts.tipEdgeGamma : undefined,
@@ -2645,7 +2647,7 @@
   if (previewListMod) previewListMod.initPreviewToolbar();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.188';
+const APP_VERSION = '2.8.189';
 /* 检查更新总开关：已开启（顶部横幅 + 公告式下载弹窗 + 底栏手动检查）；
    放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = true;
@@ -2801,8 +2803,6 @@ const UPDATE_ENABLED = true;
      表现成「检查更新永远不会自动触发」）。挂到 load 事件上就绕开了。 */
   if (UPDATE_ENABLED) window.addEventListener('load', function () {
     (async function checkVersion() {
-      // 安卓 App 跑在 file:///android_asset 下，fetch 本地文件会报 “URL scheme file is not supported”，直接跳过
-      if (window.BrushNative) return;
       try {
         await checkForUpdate({ silent: true });
       } catch (e) { /* 离线/本地文件忽略 */ }
@@ -2827,13 +2827,14 @@ const UPDATE_ENABLED = true;
           : '请刷新网页更新至 v' + info.version + '，再下载图库。已有图库仍可使用。';
       },
       installHsjBytes: (bytes, signal, runToken) => hsjLibMod ? hsjLibMod.installHsjBytes(bytes, signal, runToken) : false,
+      installHsjTexBytes: (bytes, signal, runToken) => hsjLibMod ? hsjLibMod.installHsjTexBytes(bytes, signal, runToken) : false,
       backfillHsjShapesInFiles: () => backfillHsjShapesInFiles()
     });
   }
   if (window.BCApp && window.BCApp.hsjLib) {
     const sl = shapeLibMod || (window.BCApp && window.BCApp.shapeLib) || {};
     hsjLibMod = window.BCApp.hsjLib.createHsjLib({
-      BC, state, window, document, toast, pushLog, render,
+      BC, state, window, document, toast, pushLog, render, isBusy,
       ShapeLibStore: shapeLibMod && shapeLibMod.ShapeLibStore,
       parallelRangeBlob: shapeLibMod && shapeLibMod.parallelRangeBlob,
       SITE_BASE: sl.SITE_BASE, SITE_RAW_BASE: sl.SITE_RAW_BASE,
@@ -2975,6 +2976,7 @@ const UPDATE_ENABLED = true;
   if (hsjLibMod) {
     hsjLibMod.initHsjLibUi();
     hsjLibMod.initHsjTextures();
+    if (typeof hsjLibMod.initHsjImportUi === 'function') hsjLibMod.initHsjImportUi();
   }
 
   // 输出模式与设置分组面板
