@@ -1670,12 +1670,24 @@
       pos = endOff > pos ? endOff : Math.min(bytes.length, pngStart + img1Len + img2Len);
     }
     if (!brushes.length) throw new Error('.bru 中没有找到可用笔刷');
-    // Resolve links after every standalone brush is available. f121 embeds the
-    // secondary settings; field2 is a package ID, not a secondary brush UUID.
+    if (!(parseOpts && parseOpts.skipLinkResolve)) {
+      resolveDualLinks(brushes, warnings, function (tpl) {
+        pushBrush(0, 0, -1, -1, tpl);
+        return brushes.pop();
+      });
+    }
+    const result = { version, totalSize, count: count || brushes.length, brushes, warnings };
+    if (!(parseOpts && parseOpts.skipGroups)) {
+      const groups = readGroups(bytes, brushes, warnings);
+      if (groups) result.bruGroups = groups;
+    }
+    return result;
+  }
+
+  function resolveDualLinks(brushes, warnings, decodeTemplate) {
     brushes.slice().forEach(function (primary) {
       if (!primary.bruLinkTemplate) return;
-      pushBrush(0, 0, -1, -1, primary.bruLinkTemplate);
-      const embedded = brushes.pop();
+      const embedded = decodeTemplate(primary.bruLinkTemplate);
       const candidates = brushes.filter(function (b) { return b !== primary; });
       const samePackage = candidates.filter(function (b) { return b.pkgId === primary.bruDualRefUuid; });
       const pool = samePackage.length ? samePackage : candidates;
@@ -1685,8 +1697,6 @@
       const subTipEntry = (primary.embeddedTips && primary.embeddedTips.find(function (t) { return !t.isSubGrain; })) || null;
       const embeddedTip = subTipEntry || primary.dualTip || null;
       const sub = Object.assign({}, linked || {}, embedded, {
-        // Record-local embedded pixels are authoritative; a same-named brush
-        // elsewhere in the pack must not replace them.
         tip: embeddedTip || (linked ? linked.tip : null), dualOn: false, dualTip: undefined,
         bruDualRefUuid: null, bruLinkTemplate: null, _rawMeta: undefined
       });
@@ -1705,13 +1715,169 @@
       });
       if (primary.dualOn && !sub.tip && !sub.bruProceduralTip) warnings.push(primary.name + ': 双笔刷副笔参数已读取，但包内缺少对应笔尖图像');
     });
+  }
+
+  /* Streaming Blob/File parser for large (>1GB) .bru brush packs. */
+  async function parseBlobAsync(blob, opts) {
+    opts = opts || {};
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
+    const shouldCancel = opts.shouldCancel;
+    const onBrushReady = typeof opts.onBrushReady === 'function' ? opts.onBrushReady : null;
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    const fileSize = blob && typeof blob.size === 'number' ? blob.size : 0;
+    if (fileSize < BODY_START) throw new Error('不是画世界Pro .bru 文件');
+    const head = await util.readBlobSlice(blob, 0, BODY_START);
+    if (!isBru(head)) throw new Error('不是画世界Pro .bru 文件');
+    const version = util.u32(head, 6);
+    const totalSize = util.u32(head, 10);
+    const count = util.u32(head, 14);
+    const rec = CONTAINER_HEAD;
+    const firstMetaLen = util.u32(head, rec + 0x56);
+    const firstImgLen = util.u32(head, rec + 0x5e);
+    const firstTextureLen = util.u32(head, rec + 0x62);
+    const firstEnd = util.u32(head, rec + 0x66);
+    const firstTipSize = firstImgLen === 0xffffffff ? 0 : firstImgLen;
+    const firstTexSize = firstTextureLen === 0xffffffff ? 0 : firstTextureLen;
+    const brushes = [];
+    const warnings = [];
+    const recordSpans = [];
+
+    function makeSingleHead(baseHead, idx50, payloadLen, builtinMain) {
+      const h = new Uint8Array(BODY_START);
+      h.set(baseHead.subarray(0, 22), 0);
+      if (idx50) h.set(idx50, 100);
+      else h.set(baseHead.subarray(100, BODY_START), 100);
+      const dv = new DataView(h.buffer);
+      dv.setUint32(10, BODY_START + payloadLen, false);
+      dv.setUint32(14, 1, false);
+      dv.setUint32(rec + 0x52, builtinMain ? 1 : 0, false);
+      dv.setUint32(rec + 0x66, BODY_START + payloadLen, false);
+      return h;
+    }
+
+    function decodeSingleRecord(singleHead, payload) {
+      const buf = new Uint8Array(BODY_START + payload.length);
+      buf.set(singleHead, 0);
+      buf.set(payload, BODY_START);
+      const r = parseBru(buf, { skipLinkResolve: true, skipGroups: true });
+      if (r.warnings && r.warnings.length) warnings.push(...r.warnings);
+      return r.brushes[0] || null;
+    }
+
+    let pos = BODY_START + firstMetaLen + firstTipSize + firstTexSize;
+    let deadline = 0;
+    if (firstMetaLen > 0 && BODY_START + firstMetaLen <= fileSize) {
+      const recEnd = (firstEnd && firstEnd >= pos && firstEnd <= fileSize) ? firstEnd : Math.min(fileSize, pos);
+      const payload = await util.readBlobSlice(blob, BODY_START, recEnd);
+      const builtinMain = firstTipSize === 0 && firstEnd >= pos && firstEnd <= fileSize && util.u32(head, rec + 0x52) === 1;
+      const singleHead = makeSingleHead(head, null, payload.length, builtinMain);
+      const b = decodeSingleRecord(singleHead, payload);
+      if (b) {
+        if (onBrushReady) onBrushReady(b, warnings);
+        brushes.push(b);
+        recordSpans.push({ pos: 100, end: recEnd, idx50: head.subarray(100, 150) });
+        if (opts.onBrush) opts.onBrush(b, brushes.length, count);
+      }
+      if (firstEnd && firstEnd > pos && firstEnd <= fileSize) pos = firstEnd;
+      onProgress(count ? Math.min(0.95, brushes.length / count) : Math.min(0.95, pos / fileSize), '解析画世界笔刷 ' + brushes.length);
+    }
+
+    let guard = 0;
+    while (guard++ < 5000) {
+      if (shouldCancel && shouldCancel()) throw new Error('已停止本次导入');
+      if (count > 0 && brushes.length >= count) break;
+      if (pos + 50 >= fileSize) break;
+      const idx50 = await util.readBlobSlice(blob, pos, pos + 50);
+      const metaLen = util.u32(idx50, 0x08);
+      const img1Len = util.u32(idx50, 0x10);
+      const img2Len = util.u32(idx50, 0x14);
+      let endOff = util.u32(idx50, 0x18);
+      const metaStart = pos + 50;
+      const tipSize = img1Len === 0xffffffff ? 0 : img1Len;
+      const texSize = img2Len === 0xffffffff ? 0 : img2Len;
+      const expectEnd = metaStart + metaLen + tipSize + texSize;
+      if (!(metaLen > 0 && metaLen < 0x10000) || expectEnd > fileSize) {
+        warnings.push('笔刷记录长度超出文件或格式变体，停止流式读取');
+        break;
+      }
+      const validEnd = endOff >= expectEnd && endOff <= fileSize;
+      if (!validEnd) endOff = expectEnd;
+      const payload = await util.readBlobSlice(blob, metaStart, endOff);
+      const builtinMain = validEnd && tipSize === 0 && util.u32(idx50, 0) === 1;
+      const singleHead = makeSingleHead(head, idx50, payload.length, builtinMain);
+      const b = decodeSingleRecord(singleHead, payload);
+      if (b) {
+        if (onBrushReady) onBrushReady(b, warnings);
+        brushes.push(b);
+        recordSpans.push({ pos, end: endOff, idx50 });
+        if (opts.onBrush) opts.onBrush(b, brushes.length, count);
+      }
+      pos = endOff > pos ? endOff : Math.min(fileSize, expectEnd);
+      if (Date.now() >= deadline) {
+        onProgress(count ? Math.min(0.95, brushes.length / count) : Math.min(0.95, pos / fileSize), '解析画世界笔刷 ' + brushes.length);
+        await tick();
+        deadline = Date.now() + 12;
+      }
+    }
+    if (!brushes.length) throw new Error('.bru 中没有找到可用笔刷');
+
+    resolveDualLinks(brushes, warnings, function (tpl) {
+      const h = makeSingleHead(head, null, tpl.length, false);
+      const dv = new DataView(h.buffer);
+      dv.setUint32(rec + 0x56, tpl.length, false);
+      dv.setUint32(rec + 0x5e, 0, false);
+      dv.setUint32(rec + 0x62, 0, false);
+      h[rec + 0x6a] = 0;
+      return decodeSingleRecord(h, tpl);
+    });
+
     const result = { version, totalSize, count: count || brushes.length, brushes, warnings };
-    const groups = readGroups(bytes, brushes, warnings);
-    if (groups) result.bruGroups = groups;
+    if (fileSize >= 38 && util.ascii(head, 22, 8) === GROUP_MARK) {
+      const gStart = util.u32(head, 30), gLen = util.u32(head, 34);
+      const validHeader = version === 8 && util.u32(head, 18) === 1 && totalSize === fileSize &&
+        count === brushes.length && count > 0 && gLen <= GROUP_LIMIT && gStart + gLen === fileSize;
+      if (validHeader && recordSpans.length === count && recordSpans[count - 1].end === fileSize) {
+        try {
+          const gBytes = await util.readBlobSlice(blob, gStart, fileSize);
+          const text = util.utf8Decode(gBytes);
+          const encoded = util.utf8Encode(text);
+          const meta = (encoded.length === gLen && !encoded.some((v, i) => gBytes[i] !== v)) ? JSON.parse(text) : null;
+          const groups = meta && meta.version === 1 && meta.format === GROUP_FORMAT && checkedGroups(meta.groups, count);
+          if (groups) {
+            const snapshot = { groups, count }, ordered = [];
+            for (const parent of groups) {
+              for (const section of parent.sections) {
+                section.brushes = section.brushes.map(i => {
+                  const b = brushes[i];
+                  b.groupPath = section.name === null ? [parent.name] : [parent.name, section.name];
+                  b.group = b.groupPath[b.groupPath.length - 1];
+                  b._bruLayout = snapshot;
+                  b._bruPhysicalIndex = i;
+                  b._bruLayoutIndex = ordered.length;
+                  b._bruOriginalGroup = b.group;
+                  ordered.push(b);
+                  return b._bruLayoutIndex;
+                });
+              }
+            }
+            ordered.forEach((b, i) => { brushes[i] = b; });
+            snapshot.signature = JSON.stringify(groups);
+            result.bruGroups = groups;
+          } else {
+            warnings.push('画世界分组信息不完整或版本不受支持，已按原顺序读取笔刷，未套用分组。');
+          }
+        } catch (_) {
+          warnings.push('画世界分组信息不完整或版本不受支持，已按原顺序读取笔刷，未套用分组。');
+        }
+      } else {
+        warnings.push('画世界分组信息不完整或版本不受支持，已按原顺序读取笔刷，未套用分组。');
+      }
+    }
+    onProgress(1, '解析完成');
     return result;
   }
 
-  const api = { isBru, checkedGroups, writeBrush, writePack, parseBru, parseBruSteps, buildMetadata, MAGIC, dualBlendValue, dualBlendUnmappedName };
+  const api = { isBru, checkedGroups, writeBrush, writePack, parseBru, parseBruSteps, parseBlobAsync, buildMetadata, MAGIC, dualBlendValue, dualBlendUnmappedName };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { bru: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

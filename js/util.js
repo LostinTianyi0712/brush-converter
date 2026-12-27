@@ -504,6 +504,68 @@
     return tip.data;
   };
 
+  /**
+   * Bilinear/box-free fast 8-bit grayscale resize for streaming tip downsampling.
+   */
+  u.resizeGray8 = function (src, sw, sh, dw, dh) {
+    const out = new Uint8Array(dw * dh);
+    if (!sw || !sh || !dw || !dh) return out;
+    const sxRatio = sw / dw, syRatio = sh / dh;
+    for (let y = 0; y < dh; y++) {
+      const y0 = Math.floor(y * syRatio);
+      const y1 = Math.max(y0 + 1, Math.min(sh, Math.ceil((y + 1) * syRatio)));
+      for (let x = 0; x < dw; x++) {
+        const x0 = Math.floor(x * sxRatio);
+        const x1 = Math.max(x0 + 1, Math.min(sw, Math.ceil((x + 1) * sxRatio)));
+        let sum = 0, cnt = 0;
+        for (let sy = y0; sy < y1; sy++) {
+          const row = sy * sw;
+          for (let sx = x0; sx < x1; sx++) {
+            sum += src[row + sx];
+            cnt++;
+          }
+        }
+        out[y * dw + x] = cnt ? Math.round(sum / cnt) : 0;
+      }
+    }
+    return out;
+  };
+
+  /**
+   * Read [start, end) from a Blob/File or blob-like object ({ size, slice }) into Uint8Array.
+   * Never reads the whole file when only a slice is requested.
+   */
+  u.readBlobSlice = function (blob, start, end) {
+    const size = blob && typeof blob.size === 'number' ? blob.size : 0;
+    const from = Math.max(0, Math.min(size, Number(start) || 0));
+    const to = Math.max(from, Math.min(size, end === undefined ? size : Number(end) || 0));
+    const expected = to - from;
+    if (!expected) return Promise.resolve(new Uint8Array(0));
+    if (!blob || typeof blob.slice !== 'function') {
+      return Promise.reject(new Error('不支持分片读取该文件对象'));
+    }
+    const part = blob.slice(from, to);
+    const verify = function (buf) {
+      const out = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      if (out.byteLength !== expected) throw new Error('读取文件分片不完整');
+      return out;
+    };
+    if (part && typeof part.arrayBuffer === 'function') {
+      return Promise.resolve(part.arrayBuffer()).then(verify);
+    }
+    if (typeof FileReader !== 'undefined') {
+      return new Promise(function (resolve, reject) {
+        const fr = new FileReader();
+        fr.onload = function () {
+          try { resolve(verify(fr.result)); } catch (e) { reject(e); }
+        };
+        fr.onerror = function () { reject(new Error('读取文件分片失败')); };
+        fr.readAsArrayBuffer(part);
+      });
+    }
+    return Promise.reject(new Error('当前环境不支持读取文件分片'));
+  };
+
   if (isNode()) module.exports = u;
   else root.BC = Object.assign(root.BC || {}, { util: u });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

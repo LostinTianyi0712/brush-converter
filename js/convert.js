@@ -2941,8 +2941,8 @@
   /* ---------- 笔刷格式检测、解析、补图与压缩包展开 ---------- */
   const parsePipelineMod = isNode ? require('./parse-pipeline.js') : root.BC.parsePipeline;
   const {
-    detect, extLabel, parseMtd, builtinTipKey, restoreHsjTips, restoreProcreateBundled, parseFile,
-    parseFileAsync, matchCompanionPatterns, mergeLooseSplitFiles, expandArchive
+    detect, detectZipBlob, extLabel, parseMtd, builtinTipKey, restoreHsjTips, restoreProcreateBundled, parseFile,
+    parseFileAsync, parseBlobAsync, matchCompanionPatterns, mergeLooseSplitFiles, expandArchive
   } = parsePipelineMod.create({
     root, isNode, util, png, zip, abr, tpl, procreate, bru, gimp, mypaint, krita, genericBrush, csp,
     medibang, medibangIni, sai2read, sai2dat, sai2settings, painterlib, gobrush, infpainter,
@@ -3089,7 +3089,7 @@
     return brushes.map((b, i) => nextName(sanitizeName(b.name, i)));
   }
 
-  const api = { bruGroupPrefixesSupported:true, bruMultiParentSupported:true, planBruGrouping, groupBrushBuckets, detect, parseFile, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, matchCompanionPatterns, mergeLooseSplitFiles, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync, makeGbr, makeMyb, makeIbisPaintIpv, makeIbisPaintPack, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, packPrbrFiles:infpainter.writePack, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
+  const api = { bruGroupPrefixesSupported:true, bruMultiParentSupported:true, planBruGrouping, groupBrushBuckets, detect, detectZipBlob, parseFile, parseBlobAsync, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, matchCompanionPatterns, mergeLooseSplitFiles, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync, makeGbr, makeMyb, makeIbisPaintIpv, makeIbisPaintPack, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, packPrbrFiles:infpainter.writePack, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
   api.abrGroupPrefixesSupported = true;
   api.abrMaxGroupDepth = abrMaxGroupDepth;
   /* 写出口统一过一遍数值卫生（见 sanitizeBrushNumbers）。包装不改变函数签名：

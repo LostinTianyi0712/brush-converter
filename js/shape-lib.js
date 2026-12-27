@@ -570,7 +570,7 @@
           const refreshAll = relibForce;
           relibForce = false;
           const targets = state.files.filter(function (rec) {
-            return rec.bytes && rec.brushes && rec.brushes.some(function (b) {
+            return (rec.bytes || rec.sourceFile) && rec.brushes && rec.brushes.some(function (b) {
               return libraryResourceCount(b, refreshAll) > 0;
             });
           });
@@ -588,7 +588,7 @@
                   if (b._brushsetFolder && !libraryResourceCount(b, true)) reuseFolders.set(b._brushsetFolder, b);
                 }
               }
-              await parseRecord(staged, rec.parseName || rec.name, rec.bytes, { reuseFolders });
+              await parseRecord(staged, rec.parseName || rec.name, rec.bytes, { reuseFolders }, rec.sourceFile);
               // 旧图库的异步结果不得覆盖新图库；最后一次刷新必须执行。
               if (state.shapeLib !== library) { relibAgain = true; relibForce = true; break; }
               if (staged.error || !staged.brushes || staged.brushes.length !== rec.brushes.length ||
@@ -600,7 +600,7 @@
               staged.warnings = Array.from(new Set((rec.warnings || []).filter(function (w) {
                 return String(w).indexOf('内置笔尖原图') < 0;
               }).concat(staged.warnings || [])));
-              ['sizeBytes','baseName','kind','kindLabel','warnings','brushes','origBrushes','parseName','bytes','error','tipLimit'].forEach(function (key) {
+              ['sizeBytes','baseName','kind','kindLabel','warnings','brushes','origBrushes','parseName','bytes','sourceFile','error','tipLimit'].forEach(function (key) {
                 if (Object.prototype.hasOwnProperty.call(staged, key)) rec[key] = staged[key];
               });
             } catch (e) {

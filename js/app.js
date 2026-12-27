@@ -46,44 +46,68 @@
   function fmtSize(n) {
     if (n < 1024) return n + ' B';
     if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-    return (n / 1048576).toFixed(2) + ' MB';
+    if (n < 1073741824) return (n / 1048576).toFixed(2) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
   }
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
   function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-  function readFileBytes(file) {
-    // 大文件分块读取：避免一次性分配两份内存，并显示进度
+  function readFileBytes(file, opts) {
+    const shouldCancel = opts && typeof opts.shouldCancel === 'function' ? opts.shouldCancel : null;
+    // 大文件分块读取：避免一次性分配两份内存，支持中途取消并显示进度
     if (!file || file.size <= 32 * 1024 * 1024 || typeof file.slice !== 'function') {
       return new Promise((resolve, reject) => {
+        if (shouldCancel && shouldCancel()) return reject(new Error('已停止本次导入'));
         const fr = new FileReader();
         fr.onload = () => resolve(new Uint8Array(fr.result));
         fr.onerror = () => reject(new Error('读取文件失败'));
         fr.readAsArrayBuffer(file);
       });
     }
-    const CHUNK = 8 * 1024 * 1024;
+    const CHUNK = file.size > 256 * 1024 * 1024 ? 16 * 1024 * 1024 : 8 * 1024 * 1024;
     return new Promise(function (resolve, reject) {
-      const out = new Uint8Array(file.size);
+      let out;
+      try {
+        out = new Uint8Array(file.size);
+      } catch (e) {
+        reject(new Error('Array buffer allocation failed: ' + ((e && e.message) || e)));
+        return;
+      }
       let offset = 0;
       function next() {
+        if (shouldCancel && shouldCancel()) {
+          setProgress(null);
+          reject(new Error('已停止本次导入'));
+          return;
+        }
         if (offset >= file.size) {
           setProgress(null);
           resolve(out);
           return;
         }
         const blob = file.slice(offset, Math.min(file.size, offset + CHUNK));
-        const fr = new FileReader();
-        fr.onload = function () {
-          if (!blob.size || fr.result.byteLength !== blob.size) {
+        const accept = function (buf) {
+          if (shouldCancel && shouldCancel()) {
+            setProgress(null);
+            reject(new Error('已停止本次导入'));
+            return;
+          }
+          if (!blob.size || buf.byteLength !== blob.size) {
             setProgress(null); reject(new Error('读取文件不完整')); return;
           }
-          out.set(new Uint8Array(fr.result), offset);
+          out.set(new Uint8Array(buf), offset);
           offset += blob.size;
-          setProgress(Math.min(0.99, offset / file.size), '读取中：' + file.name);
+          setProgress(Math.min(0.99, offset / file.size), '读取中：' + file.name + '（' + fmtSize(offset) + ' / ' + fmtSize(file.size) + '）');
           next();
         };
+        if (typeof blob.arrayBuffer === 'function') {
+          blob.arrayBuffer().then(accept, function () { setProgress(null); reject(new Error('读取文件失败')); });
+          return;
+        }
+        const fr = new FileReader();
+        fr.onload = function () { accept(fr.result); };
         fr.onerror = function () { setProgress(null); reject(new Error('读取文件失败')); };
         fr.readAsArrayBuffer(blob);
       }
@@ -305,14 +329,14 @@
     return run();
   }
 
-  async function adoptParsed(rec, bytes, parsed, displayName) {
+  async function adoptParsed(rec, bytes, parsed, displayName, sourceFile) {
     const token = state.importToken;
     try {
       const limit = downsampleParsedTips(parsed);
       rec.tipLimit = typeof limit === 'number' ? limit : await limit;
     } catch (e) { pushLog('笔尖压缩失败（继续用原图）：' + ((e && e.message) || e)); }
     if (token !== state.importToken) return;
-    rec.sizeBytes = bytes && bytes.length || rec.sizeBytes || 0;
+    rec.sizeBytes = (bytes && bytes.length) || (sourceFile && sourceFile.size) || rec.sizeBytes || 0;
     rec.pkgId = BC.util.uid();
     rec.baseName = (displayName || rec.name).replace(/\.[^.]+$/, '').split('/').pop();
     rec.kind = parsed.kind;
@@ -334,9 +358,16 @@
     rec.hasGoGroups = rec.brushes.some(b => b.groupPath?.length > 1 ||
       (b.groupPath?.[0] || b.group || '') !== firstGroup);
     // 原始字节只在解析时需要：释放它，几百支的批量解析能省下大量内存。
-    // 内置资源引用需保留原始输入，后加载/换图库才能补回主副笔尖和纹理。
+    // 内置资源引用需保留原始输入，后加载/换图库才能补回主副笔尖和纹理；
+    // 大文件若保留了原始 Blob/File 引用，则不把几百 MB 字节常驻内存。
     const waitingShape = parsed.kind === 'procreate' && parsed.brushes.some(function (b) { return libraryResourceCount(b, true) > 0; });
-    rec.bytes = (waitingShape || parsed.kind === 'pat') && bytes ? bytes : null;
+    if (waitingShape && sourceFile && typeof sourceFile.slice === 'function' && (!bytes || bytes.length > 16 * 1024 * 1024)) {
+      rec.sourceFile = sourceFile;
+      rec.bytes = null;
+    } else {
+      rec.bytes = (waitingShape || parsed.kind === 'pat') && bytes ? bytes : null;
+      if (!waitingShape) rec.sourceFile = null;
+    }
   }
 
   /* 大文件用 Worker 解析（不卡界面）；失败自动回退到主线程分块解析 */
@@ -368,7 +399,11 @@
       } catch (e) { workerBroken = true; return reject(e); }
       const w = worker;
       const id = ++workerSeq;
-      const timer = setTimeout(function () { killWorker('worker timeout'); }, 180000);
+      let timer = setTimeout(function () { killWorker('worker timeout'); }, 180000);
+      function resetTimer() {
+        clearTimeout(timer);
+        timer = setTimeout(function () { killWorker('worker timeout'); }, 180000);
+      }
       function cleanup() {
         clearTimeout(timer);
         workerJobs.delete(id);
@@ -379,10 +414,12 @@
         const m = ev.data || {};
         if (m.id !== id) return;
         if (m.preview) {
+          resetTimer();
           if (onPreview) onPreview(m.preview, m.index, m.count);
           return;
         }
         if (typeof m.progress === 'number') {
+          resetTimer();
           if (onProgress) onProgress(m.progress, m.stage);
           return;
         }
@@ -432,6 +469,23 @@
       if (!shouldCancel()) addLivePreview(rec, brush, index, count);
     } : undefined;
     try {
+      // 大文件图库重解析：无内存 bytes 时直接走流式 Blob 解析（不把整包读回内存）
+      if (!bytes && sourceFile && typeof sourceFile.slice === 'function' && BC.convert && typeof BC.convert.parseBlobAsync === 'function') {
+        if (state.shapeLib && (!opts || opts.shapeResources !== state.shapeLib)) {
+          opts = Object.assign({}, opts || {}, { shapeResources: state.shapeLib });
+        }
+        const parsed = await BC.convert.parseBlobAsync(displayName, sourceFile, rec.kind || 'procreate', Object.assign({}, opts, {
+          onPreview: onPreview,
+          onProgress: function (p, text) { if (!shouldCancel()) setProgress(p * 0.95, text + '：' + displayName); },
+          shouldCancel: shouldCancel
+        }));
+        if (shouldCancel()) return;
+        setProgress(null);
+        await restoreHsjResources(parsed);
+        if (shouldCancel()) return;
+        await adoptParsed(rec, null, parsed, displayName, sourceFile);
+        return;
+      }
       // Photoshop 采样不需要图库。其余格式保留主线程图库引用，避免复制整库。
       const abrInput = /\.abr$/i.test(displayName) && BC.convert.detect(displayName, bytes) === 'abr';
       if (abrInput) {
@@ -439,10 +493,14 @@
       } else if (state.shapeLib && (!opts || opts.shapeResources !== state.shapeLib)) {
         opts = Object.assign({}, opts || {}, { shapeResources: state.shapeLib });
       }
+      const standaloneBuf = bytes && bytes.byteLength === bytes.buffer.byteLength;
+      if (abrInput && standaloneBuf) {
+        opts = Object.assign({}, opts || {}, { ownsAbrInput: true });
+      }
       const big = bytes && bytes.length > 8 * 1024 * 1024;
-      // 独立 ABR 可移交输入所有权；失败才重读 File，ZIP 内的共享视图不能移交。
-      const transferInput = abrInput && sourceFile instanceof Blob && bytes.byteLength === bytes.buffer.byteLength;
-      const useWorker = !(opts && opts.shapeResources) && big && (transferInput || bytes.length <= 100 * 1024 * 1024) &&
+      // 独立文件可移交输入所有权给 Worker 零拷贝解析；失败才重读 File，ZIP 内的共享视图不能移交。
+      const transferInput = sourceFile instanceof Blob && standaloneBuf;
+      const useWorker = !(opts && opts.shapeResources) && big && (transferInput || bytes.length <= 256 * 1024 * 1024) &&
         window.Worker && !workerBroken && /^https?:/.test(location.protocol);
       if (useWorker) {
         try {
@@ -455,13 +513,13 @@
           setProgress(null);
           await restoreHsjResources(parsed);
           if (shouldCancel()) return;
-          await adoptParsed(rec, bytes, parsed, displayName);
+          await adoptParsed(rec, bytes, parsed, displayName, sourceFile);
           return;
         } catch (e) {
           if (shouldCancel()) return;
           clearLivePreview(rec);
           if (transferInput && !bytes.byteLength) {
-            bytes = await readFileBytes(sourceFile);
+            bytes = await readFileBytes(sourceFile, { shouldCancel: shouldCancel });
             if (shouldCancel()) return;
           }
           // #266：以前这里静默回退，用户盯着「后台解析」几分钟后界面又冻结却不知道发生了什么。
@@ -485,12 +543,12 @@
         setProgress(null);
         await restoreHsjResources(parsed);
         if (shouldCancel()) return;
-        await adoptParsed(rec, bytes, parsed, displayName);
+        await adoptParsed(rec, bytes, parsed, displayName, sourceFile);
       } else {
         const parsed = BC.convert.parseFile(displayName, bytes, opts);
         await restoreHsjResources(parsed);
         if (shouldCancel()) return;
-        await adoptParsed(rec, bytes, parsed, displayName);
+        await adoptParsed(rec, bytes, parsed, displayName, sourceFile);
       }
     } catch (e) {
       if (shouldCancel()) return;
@@ -650,12 +708,20 @@
       return /(?:^|\/)(?:brush\.archive|toolnrm)|\.(?:ini|bmp|kpp|gtp)$/i.test((it.relDir ? it.relDir + '/' : '') + it.name);
     });
     if (hasSplitCandidates && BC.convert && typeof BC.convert.mergeLooseSplitFiles === 'function') {
-      const totalLooseSize = workList.reduce(function (s, it) { return s + (it.file && it.file.size ? it.file.size : 0); }, 0);
-      if (totalLooseSize <= 80 * 1024 * 1024) {
+      const splitMatcher = /(?:^|\/)(?:brush\.archive|toolnrm|(?:shape|grain|thumbnail)\.(?:png|jpe?g))|\.(?:ini|bmp|kpp|gtp|pat|gbr|gih|png)$/i;
+      const candidateItems = workList.filter(function (it) {
+        return splitMatcher.test((it.relDir ? it.relDir + '/' : '') + it.name);
+      });
+      const totalLooseSize = candidateItems.reduce(function (s, it) { return s + (it.file && it.file.size ? it.file.size : 0); }, 0);
+      if (candidateItems.length >= 2 && totalLooseSize <= 256 * 1024 * 1024) {
         const loaded = [];
         for (const it of workList) {
           if (token !== state.importToken) break;
-          const b = await readFileBytes(it.file).catch(function () { return null; });
+          if (!splitMatcher.test((it.relDir ? it.relDir + '/' : '') + it.name)) {
+            loaded.push({ file: it.file, name: it.name, relDir: it.relDir, bytes: null });
+            continue;
+          }
+          const b = await readFileBytes(it.file, { shouldCancel: () => token !== state.importToken }).catch(function () { return null; });
           loaded.push({ file: it.file, name: it.name, relDir: it.relDir, bytes: b });
         }
         if (token === state.importToken) {
@@ -665,13 +731,103 @@
         }
       }
     }
+    const shouldCancelImport = function () { return token !== state.importToken; };
     for (const item of workList) {
       const f = item.file || { name: item.name, path: null };
       // #262 用户点了「清空」/单卡✕：token 变了就停手，不再往新列表里 push
       if (token !== state.importToken) break;
       let rec = null;
       try {
-        const bytes = item.bytes || await readFileBytes(f).catch(function (e) { return null; });
+        // 大文件（>64MB，含 >1GB 超大包）：优先用 Blob.slice() 流式按需读取，不一次性把整文件塞进 Uint8Array
+        if (!item.bytes && f && typeof f.size === 'number' && f.size > STREAM_BLOB_THRESHOLD &&
+            typeof f.slice === 'function' && BC.util && typeof BC.util.readBlobSlice === 'function') {
+          const sizeText = typeof fmtSize === 'function' ? fmtSize(f.size) : (Math.round(f.size / 1048576) + ' MB');
+          if (f.size > 150 * 1024 * 1024) {
+            window.__brushLogs = window.__brushLogs || [];
+            window.__brushLogs.push(new Date().toISOString() + ' 流式导入大文件 ' + f.name + ' ' + sizeText);
+            toast('正在流式读取大文件（' + sizeText + '），请稍候…', 5000);
+          }
+          const probe = await probeBlobKind(f);
+          if (token !== state.importToken) break;
+          if (probe.isZip && BC.zip && typeof BC.zip.readBlob === 'function') {
+            setProgress(null, '读取压缩包目录：' + f.name + '（' + sizeText + '）');
+            await sleep(0);
+            if (token !== state.importToken) break;
+            let entries = null;
+            try {
+              entries = await BC.zip.readBlob(f);
+            } catch (e) {
+              if (token !== state.importToken) break;
+              rec = makeRecord(f.name, null, item.relDir);
+              rec.sizeBytes = f.size;
+              rec.kindLabel = '压缩包';
+              rec.error = friendlyError(e && e.message ? e.message : e) || '压缩包解析失败';
+              render(rec);
+              setProgress(null);
+              continue;
+            }
+            if (token !== state.importToken) break;
+            const zipKind = BC.convert && typeof BC.convert.detectZipBlob === 'function'
+              ? await BC.convert.detectZipBlob(f.name, entries) : null;
+            if (token !== state.importToken) break;
+            if (!zipKind) {
+              try {
+                await addZipBlob(f.name, f, entries, 0, token, item.relDir);
+                setProgress(null);
+              } catch (e) {
+                if (token !== state.importToken) break;
+                rec = makeRecord(f.name, null, item.relDir);
+                rec.sizeBytes = f.size;
+                rec.kindLabel = '压缩包';
+                rec.error = friendlyError(e && e.message ? e.message : e) || '压缩包解析失败';
+                render(rec);
+                setProgress(null);
+              }
+              continue;
+            }
+            if (zipKind === 'procreate' && BC.convert && typeof BC.convert.parseBlobAsync === 'function') {
+              rec = makeRecord(f.name, null, item.relDir);
+              rec.sizeBytes = f.size;
+              rec.parsing = true;
+              render(rec);
+              await sleep(0);
+              if (token !== state.importToken) break;
+              const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+              setProgress(0, '流式解析：' + f.name + '（' + sizeText + '）');
+              await parseBlobRecord(rec, f.name, f, 'procreate', null, entries);
+              if (token !== state.importToken) break;
+              rec.parsing = false;
+              rec.parseMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+              setProgress(null);
+              render(rec);
+              await sleep(0);
+              continue;
+            }
+          } else if ((probe.kind === 'abr' || probe.kind === 'bru') &&
+              BC.convert && typeof BC.convert.parseBlobAsync === 'function') {
+            rec = makeRecord(f.name, null, item.relDir);
+            rec.sizeBytes = f.size;
+            rec.parsing = true;
+            render(rec);
+            await sleep(0);
+            if (token !== state.importToken) break;
+            const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+            setProgress(0, '流式解析：' + f.name + '（' + sizeText + '）');
+            await parseBlobRecord(rec, f.name, f, probe.kind, null, null);
+            if (token !== state.importToken) break;
+            rec.parsing = false;
+            rec.parseMs = Math.max(1, Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0));
+            setProgress(null);
+            render(rec);
+            await sleep(0);
+            continue;
+          }
+        }
+        const bytes = item.bytes || await readFileBytes(f, { shouldCancel: shouldCancelImport }).catch(function (e) {
+          if (e && /已停止本次导入/.test(e.message)) return null;
+          if (e && /out of memory|allocation failed|Array buffer allocation/i.test(e.message)) throw e;
+          return null;
+        });
         /* R202-04：读盘是外层第一个异步边界。清空可能就发生在这次等待里，
            那时 importToken 已经变了，后面再建卡/再展开 ZIP 都会把旧文件塞进新列表。 */
         if (token !== state.importToken) break;
@@ -682,7 +838,7 @@
           continue;
         }
         const mb = Math.round(bytes.length / 1048576);
-        if (bytes.length > 400 * 1024 * 1024) toast('文件超过 400MB，网页版可能内存不足；若失败请用桌面版', 8000);
+        if (bytes.length > 1024 * 1024 * 1024) toast('该单文件超过 1GB，网页版可能内存紧张；若失败可改用桌面版或调低笔尖最大边长', 8000);
         if (bytes.length > 150 * 1024 * 1024) {
           window.__brushLogs = window.__brushLogs || [];
           window.__brushLogs.push(new Date().toISOString() + ' 大文件 ' + f.name + ' ' + mb + 'MB');
@@ -734,7 +890,7 @@
         setProgress(null, '解析中：' + f.name + (mb > 100 ? '（大文件，请稍候…）' : ''));
         await sleep(0);
         if (token !== state.importToken) break;
-        if (kind === 'abr') await parseRecord(rec, f.name, bytes, opts, f);
+        if (kind === 'abr' || kind === 'procreate' || kind === 'bru') await parseRecord(rec, f.name, bytes, opts, f);
         else await parseRecord(rec, f.name, bytes, opts);
         if (token !== state.importToken) break;
         rec.parsing = false;
@@ -762,6 +918,351 @@
       setProgress(null);
       updateConvertButton();
     }
+  }
+
+  /* ---------------- 大文件流式导入（>64MB，支持 >1GB 文件不整包读入内存） ---------------- */
+  const STREAM_BLOB_THRESHOLD = 64 * 1024 * 1024;
+  const STREAM_SKIP_NON_BRUSH_EXT = /\.(?:mp4|mov|avi|mkv|wmv|flv|webm|m4v|mp3|wav|flac|aac|ogg|m4a|pdf|docx?|xlsx?|pptx?|txt|md|rtf|url|lnk|html?|css|js|exe|dmg|pkg|apk|ipa|psd|psb|clip|procreate|sai2?|afdesign|afphoto|ai|eps|svg|jpe?g|webp|gif|tiff?|heic|avif|ico|ttf|otf|woff2?)$/i;
+
+  async function probeBlobKind(blob) {
+    const head = await BC.util.readBlobSlice(blob, 0, Math.min(16, blob.size));
+    if (BC.zip && BC.zip.isZip(head)) return { isZip: true, kind: null };
+    if (BC.bru && typeof BC.bru.isBru === 'function' && BC.bru.isBru(head)) return { isZip: false, kind: 'bru' };
+    if (BC.abr && typeof BC.abr.isAbr === 'function' && BC.abr.isAbr(head)) return { isZip: false, kind: 'abr' };
+    const lower = String(blob.name || '').toLowerCase();
+    if (lower.endsWith('.abr') && head.length >= 4) return { isZip: false, kind: 'abr' };
+    if (lower.endsWith('.bru') && head.length >= 6) return { isZip: false, kind: 'bru' };
+    return { isZip: false, kind: null };
+  }
+
+  function createStreamingTipLimiter(fileSize) {
+    const baseCap = typeof parsedTipLimit === 'function' ? parsedTipLimit() : 2048;
+    const isDesktop = !!(typeof window !== 'undefined' && window.BrushDesktop);
+    const pixelBudgetBytes = fileSize > 512 * 1024 * 1024
+      ? (isDesktop ? 1800 * 1024 * 1024 : 768 * 1024 * 1024)
+      : Infinity;
+    let decodedBytes = 0;
+    let autoCapped = false;
+    const resized = new WeakMap();
+
+    function currentCap() {
+      if (decodedBytes >= pixelBudgetBytes && baseCap > 512) {
+        autoCapped = true;
+        return 512;
+      }
+      return baseCap;
+    }
+
+    function shrinkRgbaTip(t) {
+      if (!t || !t.rgba || !t.w || !t.h) return t;
+      const cap = currentCap();
+      const side = Math.max(t.w, t.h);
+      if (side <= cap) {
+        decodedBytes += t.rgba.byteLength || (t.w * t.h * 4);
+        return t;
+      }
+      if (resized.has(t)) return resized.get(t);
+      const k = cap / side;
+      const nw = Math.max(1, Math.round(t.w * k)), nh = Math.max(1, Math.round(t.h * k));
+      try {
+        const rgba = BC.png.resize(t.rgba, t.w, t.h, nw, nh);
+        const small = { w: nw, h: nh, rgba: rgba };
+        resized.set(t, small);
+        decodedBytes += rgba.byteLength;
+        return small;
+      } catch (e) {
+        decodedBytes += t.rgba.byteLength || (t.w * t.h * 4);
+        return t;
+      }
+    }
+
+    function onSampleReady(t) {
+      if (!t || !t.data || !t.w || !t.h) return t;
+      const cap = currentCap();
+      const side = Math.max(t.w, t.h);
+      if (side <= cap) {
+        decodedBytes += t.data.byteLength || (t.w * t.h);
+        return t;
+      }
+      const k = cap / side;
+      const nw = Math.max(1, Math.round(t.w * k)), nh = Math.max(1, Math.round(t.h * k));
+      try {
+        const gray8 = BC.util.tipGray8(t);
+        if (gray8 && typeof BC.util.resizeGray8 === 'function') {
+          const data = BC.util.resizeGray8(gray8, t.w, t.h, nw, nh);
+          decodedBytes += data.byteLength;
+          return { w: nw, h: nh, bpp: 1, data: data, _importTipLimit: cap };
+        }
+      } catch (e) { /* keep original */ }
+      decodedBytes += t.data.byteLength || (t.w * t.h);
+      return t;
+    }
+
+    function onBrushReady(b, warnings) {
+      if (!b) return;
+      const capBefore = currentCap();
+      const srcTip = b.tip, srcDual = b.dualTip;
+      b.tip = shrinkRgbaTip(srcTip);
+      b.dualTip = shrinkRgbaTip(srcDual);
+      if (b.tip !== srcTip || (b.dualOn && b.dualTip !== srcDual)) {
+        b._importTipLimit = Math.min(capBefore, b._importTipLimit || capBefore);
+      }
+      if (b._grainRgba && b._grainRgba.rgba && b._grainRgba.w && b._grainRgba.h) {
+        b._grainRgba = shrinkRgbaTip(b._grainRgba);
+      }
+      if (b.embeddedTips && b.embeddedTips.length) {
+        b.embeddedTips = b.embeddedTips.map(function (t) {
+          const small = shrinkRgbaTip(t);
+          if (small !== t && t.raw) small.raw = t.raw;
+          if (small !== t && t.isSubGrain) small.isSubGrain = true;
+          return small;
+        });
+      }
+      if (autoCapped && Array.isArray(warnings)) {
+        const note = '文件体积较大，为防止内存溢出，部分后续高分辨率笔尖已按 512px 自动整理；如需原图请分批或调小单次导入体积。';
+        if (warnings.indexOf(note) < 0) warnings.push(note);
+      }
+    }
+
+    return { onBrushReady, onSampleReady };
+  }
+
+  async function parseBlobRecord(rec, displayName, blob, kind, opts, entries) {
+    const importToken = state.importToken;
+    const shouldCancel = function () { return importToken !== state.importToken; };
+    const onPreview = rec.parsing ? function (brush, index, count) {
+      if (!shouldCancel() && typeof addLivePreview === 'function') addLivePreview(rec, brush, index, count);
+    } : undefined;
+    try {
+      if (kind !== 'abr' && state.shapeLib && (!opts || opts.shapeResources !== state.shapeLib)) {
+        opts = Object.assign({}, opts || {}, { shapeResources: state.shapeLib });
+      }
+      const limiter = createStreamingTipLimiter(blob.size);
+      const parsed = await BC.convert.parseBlobAsync(displayName, blob, kind, Object.assign({}, opts, {
+        entries: entries || undefined,
+        onPreview: onPreview,
+        onBrushReady: limiter.onBrushReady,
+        onSampleReady: limiter.onSampleReady,
+        onProgress: function (p, text) { if (!shouldCancel()) setProgress(p * 0.95, (text || '流式解析') + '：' + displayName); },
+        shouldCancel: shouldCancel
+      }));
+      if (shouldCancel()) return;
+      setProgress(null);
+      if (typeof restoreHsjResources === 'function') await restoreHsjResources(parsed);
+      if (shouldCancel()) return;
+      await adoptParsed(rec, null, parsed, displayName, blob);
+    } catch (e) {
+      if (shouldCancel()) return;
+      setProgress(null);
+      rec.error = friendlyError(e && e.message ? e.message : String(e));
+    } finally {
+      if (typeof clearLivePreview === 'function') clearLivePreview(rec);
+    }
+  }
+
+  async function addZipBlob(name, blob, entries, depth, batchToken, outerDir) {
+    depth = depth || 0;
+    const token = batchToken === undefined ? state.importToken : batchToken;
+    if (depth > 3) {
+      const rec = makeRecord(name, null, outerDir);
+      rec.kindLabel = '压缩包';
+      rec.error = '压缩包嵌套过深，已停止: ' + name;
+      render(rec);
+      return 0;
+    }
+    if (entries.length > 20000) {
+      const rec = makeRecord(name, null, outerDir);
+      rec.kindLabel = '压缩包';
+      rec.error = '压缩包条目过多';
+      render(rec);
+      return 0;
+    }
+    const archiveScope = {};
+    const failed = [];
+    const skipped = [];
+    const warnings = [];
+    let added = 0;
+
+    const gimpToolsByDir = new Map();
+    for (const entry of entries) {
+      if (token !== state.importToken) return added;
+      if (entry.dir) continue;
+      const lower = entry.name.toLowerCase();
+      const parts = lower.split(/[\\/]/);
+      const base = parts.pop();
+      if (parts.includes('__macosx') || lower.endsWith('.ds_store') || !base || base.startsWith('.')) continue;
+      if (lower.endsWith('.gtp') && entry.size <= 2 * 1024 * 1024) {
+        try {
+          const dir = parts.join('/');
+          const stem = base.slice(0, -4);
+          const key = dir + '\0' + stem;
+          const bytes = await entry.readData();
+          gimpToolsByDir.set(key, gimpToolsByDir.has(key) ? null : bytes);
+        } catch (e) { failed.push({ name: entry.name, error: e.message || String(e) }); }
+      }
+    }
+
+    const totalEntries = entries.length;
+    for (let idx = 0; idx < totalEntries; idx++) {
+      if (token !== state.importToken) break;
+      const entry = entries[idx];
+      if (entry.dir) continue;
+      const normName = entry.name.replace(/\\/g, '/');
+      const lower = normName.toLowerCase();
+      const parts = lower.split('/');
+      const base = parts.pop();
+      if (parts.includes('__macosx') || lower.endsWith('.ds_store') || !base || base.startsWith('.')) continue;
+      if (lower.endsWith('.gtp')) continue;
+      if (STREAM_SKIP_NON_BRUSH_EXT.test(base)) {
+        skipped.push(entry.name);
+        continue;
+      }
+
+      setProgress(idx / Math.max(1, totalEntries), '流式展开 ' + (idx + 1) + '/' + totalEntries + '：' + base);
+      await sleep(0);
+      if (token !== state.importToken) break;
+
+      const origParts = normName.split('/');
+      const leaf = origParts.pop();
+      const relDir = [outerDir].concat(origParts).filter(Boolean).join('/');
+
+      if (entry.size > STREAM_BLOB_THRESHOLD && entry.method === 0 && typeof entry.sliceBlob === 'function') {
+        try {
+          const subBlob = await entry.sliceBlob();
+          if (token !== state.importToken) break;
+          if (subBlob) {
+            subBlob.name = leaf;
+            const probe = await probeBlobKind(subBlob);
+            if (token !== state.importToken) break;
+            if (probe.isZip) {
+              const subEntries = await BC.zip.readBlob(subBlob);
+              const subKind = await BC.convert.detectZipBlob(leaf, subEntries);
+              if (token !== state.importToken) break;
+              if (!subKind) {
+                added += await addZipBlob(name + ' / ' + entry.name, subBlob, subEntries, depth + 1, token, relDir);
+                continue;
+              }
+              if (subKind === 'procreate') {
+                const rec = makeRecord(name + ' / ' + entry.name, null, relDir);
+                rec.sizeBytes = entry.size;
+                rec.archiveScope = archiveScope;
+                if (origParts.some(Boolean)) rec.hasSourceSubfolders = true;
+                rec.parsing = true;
+                render(rec);
+                await parseBlobRecord(rec, leaf, subBlob, 'procreate', null, subEntries);
+                if (token !== state.importToken) break;
+                rec.parsing = false;
+                rec.fromZip = name;
+                added++;
+                render(rec);
+                await sleep(0);
+                continue;
+              }
+            } else if (probe.kind === 'abr' || probe.kind === 'bru') {
+              const rec = makeRecord(name + ' / ' + entry.name, null, relDir);
+              rec.sizeBytes = entry.size;
+              rec.archiveScope = archiveScope;
+              if (origParts.some(Boolean)) rec.hasSourceSubfolders = true;
+              rec.parsing = true;
+              render(rec);
+              await parseBlobRecord(rec, leaf, subBlob, probe.kind, null, null);
+              if (token !== state.importToken) break;
+              rec.parsing = false;
+              rec.fromZip = name;
+              added++;
+              render(rec);
+              await sleep(0);
+              continue;
+            }
+          }
+        } catch (e) {
+          failed.push({ name: entry.name, error: e && e.message ? e.message : String(e) });
+          continue;
+        }
+      }
+
+      let data;
+      try {
+        data = await entry.readData();
+      } catch (e) {
+        failed.push({ name: entry.name, error: e && e.message ? e.message : String(e) });
+        continue;
+      }
+      if (token !== state.importToken) break;
+
+      let kind = null;
+      try { kind = BC.convert.detect(entry.name, data); } catch (e) { kind = null; }
+      if (!kind && BC.zip.isZip(data)) {
+        if (depth >= 3) {
+          failed.push({ name: entry.name, error: '压缩包嵌套过深，未展开这个成员' });
+          continue;
+        }
+        try {
+          if (data.length > STREAM_BLOB_THRESHOLD && typeof Blob !== 'undefined') {
+            const subBlob = new Blob([data]);
+            data = null;
+            const subEntries = await BC.zip.readBlob(subBlob);
+            added += await addZipBlob(name + ' / ' + entry.name, subBlob, subEntries, depth + 1, token, relDir);
+          } else {
+            added += await addZip(name + ' / ' + entry.name, data, depth + 1, token, relDir);
+          }
+        } catch (e) {
+          failed.push({ name: entry.name, error: e && e.message ? e.message : String(e) });
+        }
+        continue;
+      }
+      if (!kind) {
+        skipped.push(entry.name);
+        continue;
+      }
+
+      const rec = makeRecord(name + ' / ' + entry.name, null, relDir);
+      rec.sizeBytes = data.length;
+      rec.archiveScope = archiveScope;
+      if (origParts.some(Boolean)) rec.hasSourceSubfolders = true;
+      const gtpKey = (kind === 'gbr' || kind === 'gih')
+        ? parts.join('/') + '\0' + base.replace(/\.(?:gbr|gih)$/i, '') : '';
+      const gimpTool = gtpKey ? gimpToolsByDir.get(gtpKey) : null;
+      const innerOpts = gimpTool ? { gimpTool } : null;
+      rec.parsing = true;
+      render(rec);
+      await parseRecord(rec, leaf, data, innerOpts);
+      data = null;
+      if (token !== state.importToken) break;
+      rec.parsing = false;
+      rec.fromZip = name;
+      added++;
+      render(rec);
+      await sleep(0);
+    }
+
+    for (const item of failed.slice(0, 24)) {
+      if (token !== state.importToken) break;
+      const rec = makeRecord(name + ' / ' + item.name, null);
+      rec.kindLabel = '压缩包成员';
+      rec.error = friendlyError(item.error) || '无法读取此成员';
+      render(rec);
+    }
+    if (token === state.importToken && failed.length > 24) {
+      const rec = makeRecord(name, null);
+      rec.kindLabel = '压缩包';
+      rec.error = '另有 ' + (failed.length - 24) + ' 个成员无法读取，建议分包后重试。';
+      render(rec);
+    }
+    if (token === state.importToken && failed.length && typeof toast === 'function') {
+      toast(failed.length + ' 个压缩包成员未读取，已列在文件列表', 6000);
+    }
+    if (token === state.importToken && skipped.length && added && typeof toast === 'function') {
+      warnings.push('压缩包内 ' + skipped.length + ' 个不相关文件已忽略');
+    }
+    if (!added && !failed.length && token === state.importToken) {
+      const rec = makeRecord(name, null, outerDir);
+      rec.sizeBytes = blob.size;
+      rec.kindLabel = '压缩包';
+      rec.error = warnings[0] || '压缩包里没有可识别的笔刷文件';
+      render(rec);
+    }
+    return added;
   }
 
   /* ---------------- convert ---------------- */
@@ -2604,7 +3105,8 @@
     if (!n && n !== 0) return '';
     if (n < 1024) return n + ' B';
     if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-    return (n / 1048576).toFixed(1) + ' MB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
   }
   function renderWarnings(hasOutput = true) {
     if (typeof compareStatusMod !== 'undefined' && compareStatusMod) return compareStatusMod.renderWarnings(hasOutput);
@@ -2647,7 +3149,7 @@
   if (previewListMod) previewListMod.initPreviewToolbar();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.189';
+const APP_VERSION = '2.8.190';
 /* 检查更新总开关：已开启（顶部横幅 + 公告式下载弹窗 + 底栏手动检查）；
    放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = true;

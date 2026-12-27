@@ -1329,7 +1329,7 @@
     for (const item of files) {
       budget.inflated += item.size;
       const id = item.name.normalize('NFC').toLowerCase();
-      if (budget.inflated > 128 * 1024 * 1024 || paths.has(id) || /[\\:\x00-\x1f\x7f]|(^|\/)\.{1,2}(\/|$)|^\/|\/\//.test(id)) return null;
+      if (budget.inflated > 2 * 1024 * 1024 * 1024 || paths.has(id) || /[\\:\x00-\x1f\x7f]|(^|\/)\.{1,2}(\/|$)|^\/|\/\//.test(id)) return null;
       paths.add(id);
       if (item.dir) continue;
       if (/\.(brush|brushset|brushlibrary|brushcategory|nib)$/i.test(id)) return null;
@@ -1337,13 +1337,13 @@
         const bytes = item.data(), header = readPngHeader(bytes);
         if (!header || !header.width || !header.height || util.ascii(bytes, bytes.length - 8, 4) !== 'IEND') return null;
         budget.pixels += header.width * header.height;
-        if (budget.pixels > 32 * 1024 * 1024) return null;
+        if (budget.pixels > 512 * 1024 * 1024) return null;
         item.data = () => bytes;
       }
     }
     const member = name => files.find(e => !e.dir && e.name === name);
     const archive = member('Brush.archive');
-    if (!archive || archive.size > 1024 * 1024) return null;
+    if (!archive || archive.size > 4 * 1024 * 1024) return null;
     const params = archive.data();
     const preset = validatedNativeParams(params);
     if (preset?.__class !== 'SilicaBrush') return null;
@@ -1498,6 +1498,168 @@
     // Keep the terminal notification after parsing, including for single brushes.
     if (report) report(1, '解析 Procreate 笔刷');
     return step.value;
+  }
+
+  /* Streaming Blob/File parser for large (>1GB) .brushset / .brushlibrary / .brush archives.
+     Reads one brush folder at a time via Blob.slice(), never loading the whole archive into memory. */
+  async function parseBlobAsync(blob, fileName, opts) {
+    opts = opts || {};
+    const report = opts.onProgress;
+    const shouldCancel = opts.shouldCancel;
+    const onBrushReady = typeof opts.onBrushReady === 'function' ? opts.onBrushReady : null;
+    const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+    const entries = opts.entries || await zip.readBlob(blob);
+    if (shouldCancel && shouldCancel()) throw new Error('已停止本次导入');
+    if (report) report(0, '解析 Procreate 笔刷');
+
+    const brushes = [];
+    const warnings = [];
+    const baseName = (fileName || 'brush').replace(/\.(brush|brushset)$/i, '');
+    const entryByName = new Map();
+    for (const e of entries) {
+      if (!entryByName.has(e.name)) entryByName.set(e.name, e);
+    }
+
+    const trimRawEntriesForLarge = blob && blob.size > 256 * 1024 * 1024;
+    function trimRawEntries(brush) {
+      if (!trimRawEntriesForLarge || !brush) return;
+      if (Array.isArray(brush._rawEntries)) {
+        brush._rawEntries = brush._rawEntries.filter(e => !/^QuickLook\//i.test(e.name));
+      }
+      if (brush.dualSubBrush && Array.isArray(brush.dualSubBrush._rawEntries)) {
+        brush.dualSubBrush._rawEntries = brush.dualSubBrush._rawEntries.filter(e => !/^QuickLook\//i.test(e.name));
+      }
+    }
+
+    async function materializeEntries(list) {
+      const out = [];
+      const map = new Map();
+      for (const e of list) {
+        if (e.dir) {
+          out.push(e);
+          continue;
+        }
+        if (trimRawEntriesForLarge && /(?:^|\/)QuickLook\//i.test(e.name)) continue;
+        const data = await e.readData();
+        const wrapped = { name: e.name, size: e.size, dir: false, data: () => data };
+        out.push(wrapped);
+        if (!map.has(e.name)) map.set(e.name, wrapped);
+      }
+      return { list: out, map };
+    }
+
+    if (/\.brushlibrary$/i.test(fileName) && entries.some(e => !e.dir && /\.brush$/i.test(e.name))) {
+      const members = folderLibraryMembers(entries);
+      if (!members) throw new Error('没有识别到完整的 Procreate 笔刷组，请按组分享 .brushset 后导入。');
+      const budget = { inflated: 0, pixels: 0 };
+      let deadline = Date.now();
+      for (let idx = 0; idx < members.length; idx++) {
+        if (shouldCancel && shouldCancel()) throw new Error('已停止本次导入');
+        const { group, stem, entry } = members[idx];
+        const name = entry.name;
+        const raw = await entry.readData();
+        const files = readFolderLibraryMember({ name, data: () => raw }, budget);
+        if (!files) throw new Error('笔刷文件不完整或不符合已支持的库结构：' + name + '。请按组分享 .brushset 后导入。');
+        const b = readBrushFolder(files, '', opts.shapeResources, null, files, undefined, group);
+        if (!b || (!b.tip && (b._rawShape || !NATIVE_BUILTIN_SHAPE_REFS.has(b.bundledShapePath)))) {
+          throw new Error('无法完整读取这支笔刷的形状：' + name);
+        }
+        if (!b.tip) warnings.push(missingShapeWarning(b, true, opts.shapeResources));
+        if (!b.name) b.name = stem;
+        b._brushsetFolder = name;
+        b._brushsetName = group;
+        trimRawEntries(b);
+        if (onBrushReady) onBrushReady(b, warnings);
+        brushes.push(b);
+        if (opts.onBrush) opts.onBrush(b, brushes.length, members.length);
+        if (report) report(brushes.length / members.length, '解析 Procreate 笔刷');
+        if (Date.now() >= deadline) { await tick(); deadline = Date.now() + 12; }
+      }
+      warnings.push('已按文件夹读取笔刷组，按文件顺序排列；未验证 iPad 内的显示顺序。');
+      if (report) report(1, '解析 Procreate 笔刷');
+      return { brushes, warnings, kind: 'brushlibrary', name: fileName.split(/[\\/]/).pop().replace(/\.brushlibrary$/i, '') };
+    }
+
+    if (entryByName.has('Brush.archive')) {
+      const mat = await materializeEntries(entries);
+      const b = readBrushFolder(mat.list, '', opts.shapeResources, mat.map, mat.list);
+      if (b) {
+        if (!b.name) b.name = baseName;
+        if (!b.tip) warnings.push(missingShapeWarning(b, false, opts && opts.shapeResources));
+        trimRawEntries(b);
+        if (onBrushReady) onBrushReady(b, warnings);
+        brushes.push(b);
+      }
+      if (report) report(1, '解析 Procreate 笔刷');
+      return { brushes, warnings, kind: 'brush' };
+    }
+
+    const discoveredFolders = new Set();
+    const entriesByFolder = new Map();
+    for (const e of entries) {
+      const m = /^([^/]+)\//.exec(e.name);
+      if (m && !m[1].startsWith('.')) {
+        discoveredFolders.add(m[1]);
+        if (!entriesByFolder.has(m[1])) entriesByFolder.set(m[1], []);
+        entriesByFolder.get(m[1]).push(e);
+      }
+    }
+    const plistEntry = entryByName.get('brushset.plist');
+    const plistInfo = plistEntry ? parseBrushsetPlist(await plistEntry.readData()) : null;
+    const orderedFolders = [];
+    const seenFolders = new Set();
+    if (plistInfo && Array.isArray(plistInfo.brushes)) {
+      for (const id of plistInfo.brushes) {
+        if (discoveredFolders.has(id) && !seenFolders.has(id)) {
+          orderedFolders.push(id);
+          seenFolders.add(id);
+        }
+      }
+    }
+    for (const f of discoveredFolders) {
+      if (!seenFolders.has(f)) {
+        orderedFolders.push(f);
+        seenFolders.add(f);
+      }
+    }
+    const setName = (plistInfo && plistInfo.name) ? plistInfo.name : baseName.split(/[\\/]/).pop();
+    let autoIndex = 0;
+    let deadline = Date.now();
+    for (const folder of orderedFolders) {
+      if (shouldCancel && shouldCancel()) throw new Error('已停止本次导入');
+      autoIndex++;
+      const prefix = folder + '/';
+      const previous = brushes.length;
+      try {
+        const previousBrush = opts.reuseFolders && opts.reuseFolders.get(folder);
+        let b;
+        if (previousBrush) {
+          b = Object.assign({}, previousBrush);
+        } else {
+          const mat = await materializeEntries(entriesByFolder.get(folder) || []);
+          b = readBrushFolder(mat.list, prefix, opts.shapeResources, mat.map, mat.list, undefined, setName);
+        }
+        if (b) {
+          if (!b.name) b.name = /^[0-9A-Fa-f-]{20,}$/.test(folder) ? (setName + ' ' + autoIndex) : folder;
+          b._brushsetFolder = folder;
+          b._brushsetName = setName;
+          if (!b.tip) warnings.push(missingShapeWarning(b, true, opts && opts.shapeResources));
+          trimRawEntries(b);
+          if (onBrushReady) onBrushReady(b, warnings);
+          brushes.push(b);
+        }
+      } catch (e) {
+        warnings.push('解析失败 ' + folder + ': ' + e.message);
+      }
+      if (opts.onBrush && brushes.length > previous) opts.onBrush(brushes[previous], autoIndex, orderedFolders.length);
+      if (report) report(orderedFolders.length ? autoIndex / orderedFolders.length : 1, '解析 Procreate 笔刷 ' + autoIndex + '/' + orderedFolders.length);
+      if (Date.now() >= deadline) { await tick(); deadline = Date.now() + 12; }
+    }
+    if (!brushes.length) {
+      warnings.push('brushset 中没有可转换的笔刷（可能全部使用默认圆头，或只含参数设置）');
+    }
+    if (report) report(1, '解析 Procreate 笔刷');
+    return { brushes, warnings, kind: 'brushset', name: setName };
   }
 
   /* ================= Procreate writer ================= */
@@ -3288,7 +3450,7 @@
     return s;
   }
 
-  const api = { isProcreate, folderLibraryMembers, writeFolderLibraryAsync, parse, parseAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
+  const api = { isProcreate, folderLibraryMembers, writeFolderLibraryAsync, parse, parseAsync, parseBlobAsync, writeBrush, writeBrushset, writeBrushsetAsync, buildArchive, shapePng, thumbPng,
     nativePairCandidates, myPaintNonRandomBrightnessKind, bruPencilSizeGain, plotSpacingForBrush, nativePlotJitter, plotJitterForBrush, abrPressureGeometry,
     unchanged, isValidNativeArchive, validatedNativeParams, keepsLegacyTextureScale, nativeGlazedFlowBase, patchArchive, secondaryBrush, attachBundledAssets, previewTip, nativeSizeRange, nativeSizeDiameter, nativePixelValue, dualBlendCodes,
     orientationDegrees, parseCurvePoint, curveAverage, tipFromDecodedImage, decodeShape, grainArchiveScalars, sparseStampBruSpacing, tipAlongSpanRatio, isShadedRgbaBruTip, bruCoverage, bruMaskTip, opaqueLightShape, PROCREATE_CALIB };

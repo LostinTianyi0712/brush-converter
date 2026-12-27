@@ -427,7 +427,7 @@
            f7 与图长都是空），笔尖由 App 内部资源提供。这种文件重新生成一遍必然
            变样 —— 单支且参数没被改过时直接抄回原字节，图案与导入前逐字节相同。
            多支合计成一个文件时不能拿整包字节顶单支，所以只给单支挂。 */
-        if (result.brushes.length === 1) result.brushes[0]._rawBru = new Uint8Array(bytes);
+        if (result.brushes.length === 1 && bytes) result.brushes[0]._rawBru = new Uint8Array(bytes);
         result.brushes.forEach(function (b) { b._rawBrushState = util.brushFingerprint(b); });
       } else if (kind === 'csp-decrypted') {
         if (!(opts && opts.decrypted && opts.decrypted.json)) {
@@ -588,7 +588,7 @@
         result = decoded || abr.parse(bytes);
         if (kind === 'abr') restoreAbrCompanionGrain(result, opts && opts.abrCompanionPatterns);
         /* 【第266轮】整包透传：记下原始字节与序号，makeAbrPack 在「原封不动」时直接回吐 */
-        if (result && result.brushes && result.brushes.length) {
+        if (bytes && result && result.brushes && result.brushes.length) {
           const pack = { bytes: opts && opts.ownsAbrInput ? bytes : new Uint8Array(bytes), count: result.brushes.length };
           if (result._abrGroupRuns) {
             pack.groupRuns = result._abrGroupRuns;
@@ -673,6 +673,54 @@
       }
       return parseDetected(name, bytes, opts, kind, decoded);
     }
+
+    async function detectZipBlob(name, zentries) {
+      const lower = (name || '').toLowerCase();
+      if (!Array.isArray(zentries) || !zentries.length) return null;
+      const safe = fn => { try { return !!fn(); } catch (e) { return false; } };
+      if (zentries.some(e => /^brush2\.ini$/i.test(e.name.replace(/^.*\//, '')))) return 'mbini_set';
+      if (zentries.some(e => /(?:^|\/)(?:custool|settings2\.ssd)$/i.test(e.name))) return 'sai2settings';
+      if (zentries.some(e => /(?:^|\/)(?:init\/brushf\/|brushtex\/|blotmap\/|brushform\/|elemap\/|scatter\/)/i.test(e.name))) return 'sai2pack';
+      if (zentries.some(e => /^paintoppresets\/[^/]+\.kpp$/i.test(e.name))) return 'kbundle';
+      const bundleMime = zentries.find(e => !e.dir && e.name === 'mimetype' && e.size <= 128);
+      if (bundleMime && typeof bundleMime.readData === 'function') {
+        try {
+          if (util.utf8Decode(await bundleMime.readData()).trim() === 'application/x-krita-resourcebundle') return 'kbundle';
+        } catch (e) { /* ignore */ }
+      }
+      if (lower.endsWith('.mtd')) return 'mtd';
+      if (lower.endsWith('.brushlibrary') && zentries.some(e => !e.dir && /\.brush$/i.test(e.name))) {
+        return safe(() => procreate.folderLibraryMembers(zentries)) ? 'procreate' : null;
+      }
+      if (zentries.some(e => /Brush\.archive$/i.test(e.name))) return 'procreate';
+      if (zentries.some(e => !e.dir && /\.(brush|brushset)$/i.test(e.name))) return null;
+      if (lower.endsWith('.gobrush') || lower.endsWith('.gobrushes')) return 'gobrush';
+      if (lower.endsWith('.prbr')) return 'prbr';
+      if (lower.endsWith('.mdp')) return 'mdpzip';
+      if (lower.endsWith('.brushlibrary') && safe(() => painterLibraryEntries(zentries))) return 'painter';
+      return null;
+    }
+
+    async function parseBlobAsync(name, blob, kind, opts) {
+      opts = opts || {};
+      let shown = 0;
+      const onBrush = opts.onPreview ? function (brush, index, count) {
+        if (count === 1 || shown >= 60) return;
+        shown++;
+        opts.onPreview(previewBrush(brush), index, count);
+      } : undefined;
+      let decoded;
+      if (kind === 'procreate') {
+        decoded = await procreate.parseBlobAsync(blob, name, Object.assign({}, opts, { onBrush }));
+      } else if (kind === 'abr') {
+        decoded = await abr.parseBlobAsync(blob, Object.assign({}, opts, { onBrush }));
+      } else if (kind === 'bru') {
+        decoded = await bru.parseBlobAsync(blob, Object.assign({}, opts, { onBrush }));
+      } else {
+        throw new Error('该格式暂不支持流式 Blob 解析: ' + kind);
+      }
+      return parseDetected(name, null, opts, kind, decoded);
+    }
     function bytesToB64(bytes) {
       if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
       let bin = '';
@@ -742,8 +790,8 @@
         if (!directories.has(dir)) directories.set(dir, {abr:[], pat:[]});
         directories.get(dir)[kind].push(member);
       }
-      const budget = {pixels:8 * 1024 * 1024, limited:false};
-      let bytesLeft = 16 * 1024 * 1024;
+      const budget = {pixels:64 * 1024 * 1024, limited:false};
+      let bytesLeft = 128 * 1024 * 1024;
       for (const dir of directories.values()) {
         if (!dir.abr.length || !dir.pat.length) continue;
         const bytes = dir.pat.reduce((total, f) => total + f.bytes.length, 0);
@@ -1023,7 +1071,7 @@
       } catch (e) {
         throw new Error('无法解压：' + e.message);
       }
-      if (entries.length > 4000) throw new Error('压缩包条目过多');
+      if (entries.length > 20000) throw new Error('压缩包条目过多');
 
       // ---- pre-scan CSP decrypted dumps ----
       const groups = new Map(), invalidSidecars = new Set();
@@ -1219,8 +1267,8 @@
     }
 
     return {
-      detect, extLabel, parseMtd, builtinTipKey, restoreHsjTips, restoreProcreateBundled, parseFile,
-      parseFileAsync, matchCompanionPatterns, mergeLooseSplitFiles, expandArchive
+      detect, detectZipBlob, extLabel, parseMtd, builtinTipKey, restoreHsjTips, restoreProcreateBundled, parseFile,
+      parseFileAsync, parseBlobAsync, matchCompanionPatterns, mergeLooseSplitFiles, expandArchive
     };
   }
 

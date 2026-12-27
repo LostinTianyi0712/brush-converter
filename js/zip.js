@@ -6,7 +6,48 @@
   const zlib = isNode ? require('./zlib.js') : root.BC.zlib;
 
   function isZip(bytes) {
-    return bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 3 || bytes[2] === 5 || bytes[2] === 7);
+    return bytes && bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 3 || bytes[2] === 5 || bytes[2] === 7);
+  }
+
+  function u64le(dv, off) {
+    const lo = dv.getUint32(off, true);
+    const hi = dv.getUint32(off + 4, true);
+    const val = lo + hi * 4294967296;
+    if (!Number.isSafeInteger(val)) throw new Error('ZIP64 偏移或长度超出安全范围');
+    return val;
+  }
+
+  // PKWARE APPNOTE §4.5.3: ZIP64 Extended Information Extra Field (0x0001)
+  function applyZip64Extra(dv, extraStart, extraLen, fields) {
+    const needSize = fields.size === 0xffffffff;
+    const needComp = fields.compSize === 0xffffffff;
+    const needLocal = fields.localOff === 0xffffffff;
+    if (!needSize && !needComp && !needLocal) return fields;
+    const end = extraStart + extraLen;
+    for (let p = extraStart; p + 4 <= end;) {
+      const id = dv.getUint16(p, true), len = dv.getUint16(p + 2, true);
+      p += 4;
+      if (p + len > end) break;
+      if (id === 0x0001) {
+        let q = p;
+        const fieldEnd = p + len;
+        if (needSize) {
+          if (q + 8 > fieldEnd) throw new Error('ZIP64 条目长度字段不完整');
+          fields.size = u64le(dv, q); q += 8;
+        }
+        if (needComp) {
+          if (q + 8 > fieldEnd) throw new Error('ZIP64 条目压缩长度字段不完整');
+          fields.compSize = u64le(dv, q); q += 8;
+        }
+        if (needLocal) {
+          if (q + 8 > fieldEnd) throw new Error('ZIP64 条目偏移字段不完整');
+          fields.localOff = u64le(dv, q); q += 8;
+        }
+        return fields;
+      }
+      p += len;
+    }
+    throw new Error('ZIP64 条目缺少扩展长度信息');
   }
 
   // PKWARE APPNOTE §4.6.9: when a legacy header name also has a valid
@@ -43,22 +84,89 @@
     return candidate === undefined ? headerName() : candidate;
   }
 
+  function parseCentralDirectory(cdBytes, count, maxEntry, maxTotal) {
+    const dv = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
+    const le16 = o => dv.getUint16(o, true);
+    const le32 = o => dv.getUint32(o, true);
+    const entries = [];
+    const cdEnd = cdBytes.length;
+    let p = 0;
+    for (let i = 0; i < count; i++) {
+      if (p + 46 > cdEnd || le32(p) !== 0x02014b50) throw new Error('ZIP 中央目录损坏或条目不完整');
+      const flags = le16(p + 8);
+      const method = le16(p + 10);
+      const crc = le32(p + 16);
+      const compSizeRaw = le32(p + 20);
+      const sizeRaw = le32(p + 24);
+      const nameLen = le16(p + 28);
+      const extraLen = le16(p + 30);
+      const commentLen = le16(p + 32);
+      const localOffRaw = le32(p + 42);
+      if (p + 46 + nameLen + extraLen + commentLen > cdEnd) throw new Error('ZIP 中央目录条目长度异常');
+      const fields = applyZip64Extra(dv, p + 46 + nameLen, extraLen, {
+        size: sizeRaw, compSize: compSizeRaw, localOff: localOffRaw
+      });
+      const name = entryName(cdBytes, dv, p + 46, nameLen, extraLen, flags);
+      entries.push({
+        name, flags, method, compSize: fields.compSize, size: fields.size,
+        localOff: fields.localOff, crc, dir: name.endsWith('/')
+      });
+      p += 46 + nameLen + extraLen + commentLen;
+    }
+    const MAX_RATIO = 1000;
+    let totalSize = 0;
+    for (const e of entries) {
+      if (!(e.size >= 0) || !(e.compSize >= 0)) throw new Error('ZIP 条目长度非法: ' + e.name);
+      if (e.size > maxEntry) throw new Error('ZIP 条目解压后过大（' + e.size + 'B）: ' + e.name);
+      totalSize += e.size;
+      if (totalSize > maxTotal) throw new Error('ZIP 解压总量超限（>' + Math.round(maxTotal / 1073741824) + 'GB）: ' + e.name);
+      if (e.size > 0 && e.compSize > 0 && e.size / e.compSize > MAX_RATIO) {
+        throw new Error('ZIP 压缩比异常（' + Math.round(e.size / e.compSize) + ':1）: ' + e.name);
+      }
+    }
+    return entries;
+  }
+
   /* List entries: [{name, data(), size, dir}] */
-  function read(bytes) {
+  function read(bytes, opts) {
+    opts = opts || {};
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const le16 = o => dv.getUint16(o, true);
     const le32 = o => dv.getUint32(o, true);
-    // locate End of Central Directory
-    // 从尾部往前找「自洽」的 EOCD：注释长度不能越过文件末尾，中央目录必须落在它前面。
-    // 这样既能容忍 EOCD 之后被追加的垃圾字节（网盘/店铺水印、传输尾巴），
-    // 又不会被注释里恰好出现的 0x06054b50 骗到。
-    let eocd = -1, looseEocd = -1;
+    // locate End of Central Directory (supports ZIP64 + trailing bytes)
+    let eocd = -1, looseEocd = -1, zip64Info = null;
     for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
       if (le32(i) !== 0x06054b50) continue;
       const tailEnd = i + 22 + le16(i + 20);
       if (tailEnd > bytes.length) continue;
       const cdS = le32(i + 12), cdO = le32(i + 16), n = le16(i + 10);
-      if (cdO === 0xffffffff || cdS === 0xffffffff || n === 0xffff) { looseEocd = i; continue; }
+      const needsZip64 = cdO === 0xffffffff || cdS === 0xffffffff || n === 0xffff || le16(i + 8) === 0xffff;
+      if (i >= 20 && le32(i - 20) === 0x07064b50) {
+        const locDisk = le32(i - 16);
+        const totalDisks = le32(i - 4);
+        let z64Off = -1;
+        try { z64Off = u64le(dv, i - 12); } catch (e) { z64Off = -1; }
+        if (locDisk === 0 && totalDisks <= 1 && z64Off >= 0 && z64Off + 56 <= i - 20 && le32(z64Off) === 0x06064b50) {
+          const zDisk = le32(z64Off + 16), zCdDisk = le32(z64Off + 20);
+          let zDiskN, zCount, zCdSize, zCdOff;
+          try {
+            zDiskN = u64le(dv, z64Off + 24);
+            zCount = u64le(dv, z64Off + 32);
+            zCdSize = u64le(dv, z64Off + 40);
+            zCdOff = u64le(dv, z64Off + 48);
+          } catch (e) { looseEocd = i; continue; }
+          if (zDisk !== 0 || zCdDisk !== 0 || zDiskN !== zCount) throw new Error('暂不支持 ZIP 分卷压缩包');
+          if (zCdOff + zCdSize <= z64Off && (!zCount || (zCdSize >= 46 && le32(zCdOff) === 0x02014b50))) {
+            zip64Info = { count: zCount, cdOff: zCdOff, cdSize: zCdSize, limit: z64Off };
+            eocd = i;
+            break;
+          }
+          looseEocd = i;
+          continue;
+        }
+        if (needsZip64) { looseEocd = i; continue; }
+      }
+      if (needsZip64) { looseEocd = i; continue; }
       // 空包后面还挂着字节：不像真的 EOCD（数据里常出现这种全零伪记录）
       if (!n) { if (tailEnd === bytes.length) { eocd = i; break; } continue; }
       if (cdS < 46 || cdO + cdS > i) { looseEocd = i; continue; }
@@ -73,47 +181,26 @@
       const looksZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
       throw new Error(looksZip ? '不是有效的 ZIP 文件（像是没下载完整）' : '不是有效的 ZIP 文件');
     }
-    const count = le16(eocd + 10);
-    const cdOff = le32(eocd + 16);
-    const cdSize = le32(eocd + 12), cdEnd = cdOff + cdSize;
-    if (count === 0xffff || cdOff === 0xffffffff || cdSize === 0xffffffff) throw new Error('暂不支持 ZIP64 压缩包');
-    if (le16(eocd + 4) || le16(eocd + 6) || le16(eocd + 8) !== count) throw new Error('暂不支持 ZIP 分卷压缩包');
-    if (cdEnd > eocd || (count && cdSize < 46)) throw new Error('ZIP 中央目录长度异常');
-    const entries = [];
-    let p = cdOff;
-    for (let i = 0; i < count; i++) {
-      if (p + 46 > cdEnd || le32(p) !== 0x02014b50) throw new Error('ZIP 中央目录损坏或条目不完整');
-      const flags = le16(p + 8);
-      const method = le16(p + 10);
-      const compSize = le32(p + 20);
-      const size = le32(p + 24);
-      const nameLen = le16(p + 28);
-      const extraLen = le16(p + 30);
-      const commentLen = le16(p + 32);
-      const localOff = le32(p + 42);
-      if (p + 46 + nameLen + extraLen + commentLen > cdEnd) throw new Error('ZIP 中央目录条目长度异常');
-      if (compSize === 0xffffffff || size === 0xffffffff || localOff === 0xffffffff) throw new Error('暂不支持 ZIP64 条目');
-      const crc = le32(p + 16);
-      const name = entryName(bytes, dv, p + 46, nameLen, extraLen, flags);
-      entries.push({ name, flags, method, compSize, size, localOff, crc, dir: name.endsWith('/') });
-      p += 46 + nameLen + extraLen + commentLen;
+    let count, cdOff, cdSize, cdLimit;
+    if (zip64Info) {
+      count = zip64Info.count;
+      cdOff = zip64Info.cdOff;
+      cdSize = zip64Info.cdSize;
+      cdLimit = zip64Info.limit;
+    } else {
+      count = le16(eocd + 10);
+      cdOff = le32(eocd + 16);
+      cdSize = le32(eocd + 12);
+      cdLimit = eocd;
+      if (le16(eocd + 4) || le16(eocd + 6) || le16(eocd + 8) !== count) throw new Error('暂不支持 ZIP 分卷压缩包');
     }
-    /* 【第196轮】解压前的前置闸门（第189轮审查 P1-#4：100KB 的 zip 能展开成 1.36GB 常驻）。
-       pako 不支持 maxOutputLength，所以只能在 inflate 之前用 ZIP 头声明的 size 拦：
-       单条目 ≤512MB、全包合计 ≤1GB、单条目压缩比 ≤1000:1（笔刷纹理远低于此）。
-       头里的 size 是攻击者可控的——正因如此不能照单分配，超限直接拒绝。 */
-    const MAX_ENTRY = 512 * 1024 * 1024, MAX_TOTAL = 1024 * 1024 * 1024, MAX_RATIO = 1000;
+    const cdEnd = cdOff + cdSize;
+    if (cdEnd > cdLimit || (count && cdSize < 46)) throw new Error('ZIP 中央目录长度异常');
+    /* 防压缩炸弹守卫保留 1000:1 压缩比与区间重叠检查，放宽单条至 2GB、全包至 4GB 以支持大型笔刷包。 */
+    const MAX_ENTRY = opts.maxEntry || (2 * 1024 * 1024 * 1024);
+    const MAX_TOTAL = opts.maxTotal || (4 * 1024 * 1024 * 1024);
+    const entries = parseCentralDirectory(bytes.subarray(cdOff, cdEnd), count, MAX_ENTRY, MAX_TOTAL);
     const spans = [];
-    let totalSize = 0;
-    for (const e of entries) {
-      if (!(e.size >= 0) || !(e.compSize >= 0)) throw new Error('ZIP 条目长度非法: ' + e.name);
-      if (e.size > MAX_ENTRY) throw new Error('ZIP 条目解压后过大（' + e.size + 'B）: ' + e.name);
-      totalSize += e.size;
-      if (totalSize > MAX_TOTAL) throw new Error('ZIP 解压总量超限（>1GB）: ' + e.name);
-      if (e.size > 0 && e.compSize > 0 && e.size / e.compSize > MAX_RATIO) {
-        throw new Error('ZIP 压缩比异常（' + Math.round(e.size / e.compSize) + ':1）: ' + e.name);
-      }
-    }
     for (const e of entries) {
       if (e.dir) continue;
       const lp = e.localOff;
@@ -144,6 +231,172 @@
     for (let i = 1; i < spans.length; i++) {
       if (spans[i][0] < spans[i - 1][1]) throw new Error('ZIP 条目数据重叠: ' + spans[i - 1][2] + ' 与 ' + spans[i][2]);
     }
+    return entries;
+  }
+
+  /* Async on-demand ZIP/ZIP64 reader backed by Blob/File.slice().
+     Only reads the tail EOCD + Central Directory up front, so multi-GB archives
+     open in milliseconds without allocating a whole-file Uint8Array. */
+  async function readBlob(blob, opts) {
+    opts = opts || {};
+    if (!blob || typeof blob.size !== 'number' || typeof blob.slice !== 'function') {
+      throw new Error('不是可分片读取的 ZIP 文件');
+    }
+    const fileSize = blob.size;
+    if (fileSize < 22) throw new Error('不是有效的 ZIP 文件');
+    const tailLen = Math.min(fileSize, 65557 + 20);
+    const tailBase = fileSize - tailLen;
+    const tail = await util.readBlobSlice(blob, tailBase, fileSize);
+    const dv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+    const le16 = o => dv.getUint16(o, true);
+    const le32 = o => dv.getUint32(o, true);
+
+    let eocdGlobal = -1, looseEocd = -1;
+    let count = 0, cdOff = 0, cdSize = 0, cdLimit = 0;
+
+    async function checkCdSig(offset) {
+      if (offset < 0 || offset + 4 > fileSize) return false;
+      const sig = await util.readBlobSlice(blob, offset, offset + 4);
+      return sig[0] === 0x50 && sig[1] === 0x4b && sig[2] === 1 && sig[3] === 2;
+    }
+
+    for (let i = tail.length - 22; i >= 0; i--) {
+      if (le32(i) !== 0x06054b50) continue;
+      const absEocd = tailBase + i;
+      const tailEnd = absEocd + 22 + le16(i + 20);
+      if (tailEnd > fileSize) continue;
+      const cdS = le32(i + 12), cdO = le32(i + 16), n = le16(i + 10);
+      const needsZip64 = cdO === 0xffffffff || cdS === 0xffffffff || n === 0xffff || le16(i + 8) === 0xffff;
+
+      // Check ZIP64 EOCD Locator immediately before EOCD
+      if (absEocd >= 20) {
+        let locBytes = null;
+        if (i >= 20) locBytes = tail.subarray(i - 20, i);
+        else locBytes = await util.readBlobSlice(blob, absEocd - 20, absEocd);
+        const ldv = new DataView(locBytes.buffer, locBytes.byteOffset, locBytes.byteLength);
+        if (ldv.getUint32(0, true) === 0x07064b50) {
+          const locDisk = ldv.getUint32(4, true);
+          const totalDisks = ldv.getUint32(16, true);
+          let z64Off = -1;
+          try { z64Off = u64le(ldv, 8); } catch (e) { z64Off = -1; }
+          if (locDisk === 0 && totalDisks <= 1 && z64Off >= 0 && z64Off + 56 <= absEocd - 20) {
+            const z64 = await util.readBlobSlice(blob, z64Off, z64Off + 56);
+            const zdv = new DataView(z64.buffer, z64.byteOffset, z64.byteLength);
+            if (zdv.getUint32(0, true) === 0x06064b50) {
+              const zDisk = zdv.getUint32(16, true), zCdDisk = zdv.getUint32(20, true);
+              let zDiskN, zCount, zCdSize, zCdOff;
+              try {
+                zDiskN = u64le(zdv, 24);
+                zCount = u64le(zdv, 32);
+                zCdSize = u64le(zdv, 40);
+                zCdOff = u64le(zdv, 48);
+              } catch (e) { looseEocd = absEocd; continue; }
+              if (zDisk !== 0 || zCdDisk !== 0 || zDiskN !== zCount) throw new Error('暂不支持 ZIP 分卷压缩包');
+              if (zCdOff + zCdSize <= z64Off && (!zCount || (zCdSize >= 46 && await checkCdSig(zCdOff)))) {
+                eocdGlobal = absEocd;
+                count = zCount;
+                cdOff = zCdOff;
+                cdSize = zCdSize;
+                cdLimit = z64Off;
+                break;
+              }
+              looseEocd = absEocd;
+              continue;
+            }
+          }
+          if (needsZip64) { looseEocd = absEocd; continue; }
+        }
+      }
+      if (needsZip64) { looseEocd = absEocd; continue; }
+      if (!n) {
+        if (tailEnd === fileSize) {
+          if (le16(i + 4) || le16(i + 6) || le16(i + 8) !== 0) throw new Error('暂不支持 ZIP 分卷压缩包');
+          eocdGlobal = absEocd;
+          count = 0; cdOff = cdO; cdSize = cdS; cdLimit = absEocd;
+          break;
+        }
+        continue;
+      }
+      if (cdS < 46 || cdO + cdS > absEocd) { looseEocd = absEocd; continue; }
+      if (!(await checkCdSig(cdO))) { looseEocd = absEocd; continue; }
+      if (le16(i + 4) || le16(i + 6) || le16(i + 8) !== n) throw new Error('暂不支持 ZIP 分卷压缩包');
+      eocdGlobal = absEocd;
+      count = n; cdOff = cdO; cdSize = cdS; cdLimit = absEocd;
+      break;
+    }
+
+    if (eocdGlobal < 0) {
+      if (looseEocd >= 0) throw new Error('ZIP 中央目录损坏或条目不完整');
+      const head = await util.readBlobSlice(blob, 0, Math.min(4, fileSize));
+      const looksZip = head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b;
+      throw new Error(looksZip ? '不是有效的 ZIP 文件（像是没下载完整）' : '不是有效的 ZIP 文件');
+    }
+    const cdEnd = cdOff + cdSize;
+    if (cdEnd > cdLimit || (count && cdSize < 46)) throw new Error('ZIP 中央目录长度异常');
+    const MAX_CD_BYTES = opts.maxCdBytes || (128 * 1024 * 1024);
+    if (cdSize > MAX_CD_BYTES) throw new Error('ZIP 中央目录过大');
+
+    const cdBytes = cdSize ? await util.readBlobSlice(blob, cdOff, cdEnd) : new Uint8Array(0);
+    const MAX_ENTRY = opts.maxEntry || (2 * 1024 * 1024 * 1024);
+    const MAX_TOTAL = opts.maxTotal || (16 * 1024 * 1024 * 1024);
+    const entries = parseCentralDirectory(cdBytes, count, MAX_ENTRY, MAX_TOTAL);
+
+    // Pre-check entry local header offset bounds and non-overlapping spans (防多条目复用同一压缩流炸弹)
+    const spans = [];
+    for (const e of entries) {
+      if (e.dir) continue;
+      if (e.flags & 1) throw new Error('暂不支持 ZIP 加密条目: ' + e.name);
+      if (e.localOff < 0 || e.localOff + 30 + e.compSize > cdOff) {
+        throw new Error('ZIP 局部头或数据区间越界: ' + e.name);
+      }
+      spans.push([e.localOff, e.localOff + 30 + e.compSize, e.name]);
+    }
+    spans.sort(function (a, b) { return a[0] - b[0]; });
+    for (let i = 1; i < spans.length; i++) {
+      if (spans[i][0] < spans[i - 1][1]) throw new Error('ZIP 条目数据重叠: ' + spans[i - 1][2] + ' 与 ' + spans[i][2]);
+    }
+
+    async function resolveDataRange(entry) {
+      if (entry._dataStart !== undefined) return entry._dataStart;
+      const lp = entry.localOff;
+      const lh = await util.readBlobSlice(blob, lp, lp + 30);
+      const ldv = new DataView(lh.buffer, lh.byteOffset, lh.byteLength);
+      if (ldv.getUint32(0, true) !== 0x04034b50) throw new Error('ZIP 局部头损坏: ' + entry.name);
+      if (entry.flags & 1) throw new Error('暂不支持 ZIP 加密条目: ' + entry.name);
+      if (ldv.getUint16(8, true) !== entry.method || (ldv.getUint16(6, true) & 1)) {
+        throw new Error('ZIP 局部头编码不一致: ' + entry.name);
+      }
+      const lnl = ldv.getUint16(26, true), lel = ldv.getUint16(28, true);
+      const start = lp + 30 + lnl + lel;
+      if (start + entry.compSize > cdOff) throw new Error('ZIP 数据截断或长度异常: ' + entry.name);
+      entry._dataStart = start;
+      return start;
+    }
+
+    for (const e of entries) {
+      if (e.dir) continue;
+      e.readData = async function () {
+        const start = await resolveDataRange(this);
+        const raw = this.compSize ? await util.readBlobSlice(blob, start, start + this.compSize) : new Uint8Array(0);
+        let data;
+        if (this.method === 0) data = raw;
+        else if (this.method === 8) {
+          try { data = zlib.inflateRaw(raw); }
+          catch (err) { throw new Error('ZIP 解压失败: ' + this.name + ' (' + (err && err.message ? err.message : String(err)) + ')'); }
+        } else {
+          throw new Error('不支持的 ZIP 压缩方式 ' + this.method + ' (' + this.name + ')');
+        }
+        if (!data || data.length !== this.size) throw new Error('ZIP 解压后长度异常: ' + this.name);
+        if (util.crc32(data) !== this.crc) throw new Error('ZIP 数据校验失败，文件可能已损坏: ' + this.name);
+        return data;
+      };
+      e.sliceBlob = async function () {
+        if (this.method !== 0 || (this.flags & 1)) return null;
+        const start = await resolveDataRange(this);
+        return blob.slice(start, start + this.compSize);
+      };
+    }
+
     return entries;
   }
 
@@ -349,7 +602,7 @@
     return util.concat(chunks);
   }
 
-  const api = { isZip, read, write, writeAsync, writeGopaint };
+  const api = { isZip, read, readBlob, write, writeAsync, writeGopaint };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { zip: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

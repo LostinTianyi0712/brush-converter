@@ -194,6 +194,145 @@
     return result;
   }
 
+  /* Streaming Blob/File parser for large (>1GB) Photoshop .abr files.
+     Scans 8BIM headers and streams samp entries one by one via Blob.slice(),
+     releasing raw sample bytes immediately after decoding each tip. */
+  async function parseBlobAsync(blob, opts) {
+    opts = opts || {};
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
+    const shouldCancel = opts.shouldCancel;
+    const onSampleReady = typeof opts.onSampleReady === 'function' ? opts.onSampleReady : null;
+    const sleep = function () { return new Promise(function (r) { setTimeout(r, 0); }); };
+    const fileSize = blob && typeof blob.size === 'number' ? blob.size : 0;
+    if (fileSize < 4) throw new Error('不是有效的 ABR 文件');
+    const head = await util.readBlobSlice(blob, 0, Math.min(8, fileSize));
+    let start, version, subversion;
+    if (head.length >= 8 && util.ascii(head, 0, 4) === '8BPS') {
+      version = util.u16(head, 4); subversion = util.u16(head, 6); start = 8;
+    } else {
+      version = util.u16(head, 0); subversion = util.u16(head, 2); start = 4;
+    }
+    if (!(version >= 1)) throw new Error('不是有效的 ABR 文件');
+    if (version === 1 || version === 2) {
+      const count = subversion;
+      const brushes = [];
+      let p = start;
+      let deadline = 0;
+      for (let i = 0; i < count; i++) {
+        if (shouldCancel && shouldCancel()) throw new Error('已停止本次导入');
+        if (p + 6 > fileSize) break;
+        const h6 = await util.readBlobSlice(blob, p, p + 6);
+        const brushType = util.u16(h6, 0);
+        const entryLen = util.u32(h6, 2);
+        const entryEnd = Math.min(fileSize, p + 6 + entryLen);
+        if (brushType !== 2 || entryLen === 0) { p = entryEnd; continue; }
+        if (entryLen <= 64 * 1024 * 1024) {
+          const rec = await util.readBlobSlice(blob, p, entryEnd);
+          const steps = legacySteps(rec, 1, 0, version);
+          let st = steps.next();
+          while (!st.done) st = steps.next();
+          if (st.value && st.value.length) {
+            const b = st.value[0];
+            if (onSampleReady && b.tip) b.tip = onSampleReady(b.tip) || b.tip;
+            brushes.push(b);
+            if (opts.onBrush) opts.onBrush(b, i + 1, count);
+          }
+        }
+        p = entryEnd;
+        if (Date.now() >= deadline) {
+          onProgress(count ? (i + 1) / count : 1, '解析笔刷 ' + (i + 1) + '/' + count);
+          await sleep();
+          deadline = Date.now() + 12;
+        }
+      }
+      onProgress(1, '解析完成');
+      return { version, brushes, warnings: [] };
+    }
+
+    const blockMetas = [];
+    let p = start;
+    while (p + 12 <= fileSize) {
+      if (shouldCancel && shouldCancel()) throw new Error('已停止本次导入');
+      const hdr = await util.readBlobSlice(blob, p, p + 12);
+      if (util.ascii(hdr, 0, 4) !== '8BIM') break;
+      const type = util.ascii(hdr, 4, 4);
+      const len = util.u32(hdr, 8);
+      const dataStart = p + 12;
+      const dataEnd = Math.min(fileSize, dataStart + len);
+      blockMetas.push({ type, dataStart, dataEnd, len: dataEnd - dataStart });
+      if (dataStart + len > fileSize) break;
+      p = dataStart + len + (len & 1);
+      if (type === 'desc' && (p & 3) === 2 && p + 14 <= fileSize) {
+        const probe = await util.readBlobSlice(blob, p - (len & 1 ? 1 : 0), p + 14);
+        const off = (len & 1) ? 1 : 0;
+        const padOk = !(len & 1) || probe[0] === 0;
+        if (padOk && probe[off] === 0 && probe[off + 1] === 0 &&
+            util.ascii(probe, off + 2, 8) === '8BIMphry' &&
+            util.u32(probe, off + 10) <= fileSize - p - 14) {
+          p += 2;
+        }
+      }
+    }
+
+    const nonSampBlocks = [];
+    const sampRanges = [];
+    let totalSampBytes = 0;
+    for (const meta of blockMetas) {
+      if (meta.type === 'samp') {
+        sampRanges.push(meta);
+        totalSampBytes += meta.len;
+      } else if (meta.type === 'desc' || meta.type === 'phry' || meta.type === 'patt') {
+        const data = meta.len ? await util.readBlobSlice(blob, meta.dataStart, meta.dataEnd) : new Uint8Array(0);
+        nonSampBlocks.push({ type: meta.type, data });
+      }
+    }
+
+    const documented = sampDocumentedOffset(version, subversion);
+    const sampEntries = [];
+    let sampDoneBytes = 0;
+    let i = 0;
+    let deadline = 0;
+    for (const range of sampRanges) {
+      let at = range.dataStart;
+      while (at + 4 <= range.dataEnd) {
+        if (shouldCancel && shouldCancel()) throw new Error('已停止本次导入');
+        const lenBuf = await util.readBlobSlice(blob, at, at + 4);
+        const len = util.u32(lenBuf, 0);
+        if (len === 0 || at + 4 + len > range.dataEnd) break;
+        const body = await util.readBlobSlice(blob, at + 4, at + 4 + len);
+        const entry = parseSampEntryBody(body, documented);
+        entry.body = null;
+        if (entry.tip && onSampleReady) entry.tip = onSampleReady(entry.tip) || entry.tip;
+        sampEntries.push(entry);
+        const stepBytes = ((4 + len + 3) & ~3);
+        at += stepBytes;
+        sampDoneBytes += stepBytes;
+        i++;
+        if (entry.tip && opts.onBrush) opts.onBrush({ tip: entry.tip, name: '采样 ' + i }, i, 0);
+        if (Date.now() >= deadline) {
+          onProgress(totalSampBytes ? 0.7 * Math.min(1, sampDoneBytes / totalSampBytes) : 0.7, '解析采样 ' + i);
+          await sleep();
+          deadline = Date.now() + 12;
+        }
+      }
+    }
+
+    const steps = parseSteps(null, { version, subversion, blocks: nonSampBlocks, sampEntries });
+    let step = steps.next();
+    while (!step.done) {
+      if (Date.now() >= deadline) {
+        onProgress(step.value.progress, step.value.stage);
+        await sleep();
+        deadline = Date.now() + 12;
+      }
+      if (shouldCancel && shouldCancel()) throw new Error('已停止本次导入');
+      step = steps.next();
+    }
+    const result = step.value;
+    onProgress(1, '解析完成');
+    return result;
+  }
+
   function* legacySteps(bytes, count, startPos, legacyVersion) {
     const r = new util.Reader(bytes, startPos);
     const brushes = [];
@@ -297,23 +436,29 @@
   }
 
   function* parseSteps(bytes, preOpts) {
-    if (!isAbr(bytes)) throw new Error('不是有效的 ABR 文件');
     const warnings = [];
-    let start, version, subversion;
-    if (util.ascii(bytes, 0, 4) === '8BPS') {
-      version = util.u16(bytes, 4); subversion = util.u16(bytes, 6); start = 8;
+    let start, version, subversion, blocks;
+    if (!bytes && preOpts && Array.isArray(preOpts.blocks)) {
+      version = preOpts.version;
+      subversion = preOpts.subversion;
+      blocks = preOpts.blocks;
     } else {
-      version = util.u16(bytes, 0); subversion = util.u16(bytes, 2); start = 4;
+      if (!isAbr(bytes)) throw new Error('不是有效的 ABR 文件');
+      if (util.ascii(bytes, 0, 4) === '8BPS') {
+        version = util.u16(bytes, 4); subversion = util.u16(bytes, 6); start = 8;
+      } else {
+        version = util.u16(bytes, 0); subversion = util.u16(bytes, 2); start = 4;
+      }
+      if (version === 1 || version === 2) {
+        const steps = legacySteps(bytes, subversion, start, version);
+        let step = steps.next();
+        while (!step.done) step = steps.next();
+        const brushes = step.value;
+        return { version, brushes, warnings };
+      }
+      blocks = readBlocks(bytes, start);
     }
-    if (version === 1 || version === 2) {
-      const steps = legacySteps(bytes, subversion, start, version);
-      let step = steps.next();
-      while (!step.done) step = steps.next();
-      const brushes = step.value;
-      return { version, brushes, warnings };
-    }
-    const blocks = readBlocks(bytes, start);
-    let sampEntries = [];
+    let sampEntries = (!bytes && preOpts && preOpts.sampEntries) ? preOpts.sampEntries : [];
     let descBlockData = null;
     let pattBlockData = null;
     const patternRecords = [];
@@ -2249,7 +2394,7 @@
     return new Uint8Array(rec);
   }
 
-  const api = { isAbr, parse, parseAsync, wrapGroupPrefix, parseSampBlock, rleEncode, writeAbr, writeAbrV6, writeAbrV6Async, buildPatternFile, splitPatternBlock, maskFromRGBA };
+  const api = { isAbr, parse, parseAsync, parseBlobAsync, wrapGroupPrefix, parseSampBlock, rleEncode, writeAbr, writeAbrV6, writeAbrV6Async, buildPatternFile, splitPatternBlock, maskFromRGBA };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { abr: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
