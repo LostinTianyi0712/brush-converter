@@ -4,9 +4,20 @@
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
   const util = isNode ? require('./util.js') : root.BC.util;
 
+  const NULL_SENTINEL = Symbol('bplist.$null');
+  const LEGACY_NULL_KEYS = new Set([
+    'bundledShapePath', 'bundledGrainPath', 'bundledRoughnessPath',
+    'bundledHeightPath', 'bundledMetallicPath', 'authorName'
+  ]);
+
+  function finiteOrZero(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+
   function Uid(value) { this.value = value; }
-  function Float32(value) { this.value = Number(value) || 0; }
-  function Float64(value) { this.value = Number(value) || 0; }
+  function Float32(value) { this.value = finiteOrZero(value); }
+  function Float64(value) { this.value = finiteOrZero(value); }
 
   const INTEGER_ARCHIVE_KEYS = new Set([
     'blendMode', 'burntEdgesBlendMode', 'burntEdgesBlendModeExtended',
@@ -22,11 +33,12 @@
   ]);
 
   function wrapKeyedNumber(key, value, objClass) {
-    if (key === 'NS.time') return new Float64(value);
-    if (INTEGER_ARCHIVE_KEYS.has(key)) return Math.round(value);
-    if (objClass && objClass !== 'SilicaBrush' && objClass !== 'ValkyrieBrush' && objClass !== 'ValkyrieBrushRollParameters') return value;
-    if (Number.isInteger(value) && (value < -10 || value > 1000)) return value;
-    return new Float32(value);
+    const v = finiteOrZero(value);
+    if (key === 'NS.time') return new Float64(v);
+    if (INTEGER_ARCHIVE_KEYS.has(key)) return Math.round(v);
+    if (objClass && objClass !== 'SilicaBrush' && objClass !== 'ValkyrieBrush' && objClass !== 'ValkyrieBrushRollParameters') return v;
+    if (Number.isInteger(v) && (v < -10 || v > 1000)) return v;
+    return new Float32(v);
   }
 
   function encodeInt(n) {
@@ -59,6 +71,7 @@
   }
 
   function encodeValue(v) {
+    if (v === NULL_SENTINEL) return encodeValue('$null');
     if (v === null || v === undefined) return new Uint8Array([0x00]);
     if (v instanceof Uid) {
       const n = Math.max(1, Math.ceil((Math.floor(Math.log2(Math.max(1, v.value))) + 1) / 8));
@@ -72,20 +85,21 @@
     if (v instanceof Float32) {
       const out = new Uint8Array(5);
       out[0] = 0x22;
-      new DataView(out.buffer).setFloat32(1, v.value, false);
+      new DataView(out.buffer).setFloat32(1, Number.isFinite(v.value) ? v.value : 0, false);
       return out;
     }
     if (v instanceof Float64) {
       const out = new Uint8Array(9);
       out[0] = 0x23;
-      new DataView(out.buffer).setFloat64(1, v.value, false);
+      new DataView(out.buffer).setFloat64(1, Number.isFinite(v.value) ? v.value : 0, false);
       return out;
     }
     if (typeof v === 'number') {
-      if (Number.isInteger(v)) return encodeInt(v);
+      const num = Number.isFinite(v) ? v : 0;
+      if (Number.isSafeInteger(num)) return encodeInt(num);
       const out = new Uint8Array(9);
       out[0] = 0x23;
-      new DataView(out.buffer).setFloat64(1, v, false);
+      new DataView(out.buffer).setFloat64(1, num, false);
       return out;
     }
     if (typeof v === 'string') {
@@ -172,6 +186,7 @@
     const objects = [];
     const archived = [];
     const classes = new Map();
+    const visiting = new Set();
     function add(obj) { objects.push(obj); return objects.length - 1; }
     function pushArchived(obj) {
       const i = add(obj);
@@ -202,42 +217,48 @@
       if (v && typeof v === 'object' && v.__data !== undefined) return pushArchived(dataBytes(v.__data));
       if (v instanceof Uint8Array) return pushArchived(v);
       if (v instanceof Uid) return pushArchived(v);
-      if (v === null || v === undefined || v === '$null') return archived[0];
+      if (v === null || v === undefined || v === NULL_SENTINEL || (v === '$null' && LEGACY_NULL_KEYS.has(key))) return archived[0];
       if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string') return pushArchived(v);
       if (Array.isArray(v) || typeof v === 'object') {
-        const entries = [];
-        const slotIdx = pushArchived({ __dict: entries });
-        let name, chain;
-        if (Array.isArray(v) || Object.prototype.hasOwnProperty.call(v, 'NS.objects')) {
-          name = key === 'points' ? 'NSMutableArray' : 'NSArray';
-          chain = name === 'NSMutableArray' ? [name, 'NSArray', 'NSObject'] : [name, 'NSObject'];
-          const values = Array.isArray(v) ? v : v['NS.objects'];
-          entries.push([add('NS.objects'), add({__array: values.map(x => refSlot(allocValue(x)))})]);
-        } else {
-          if (key === '$root') { name = className; chain = classChain; }
-          else if (Object.prototype.hasOwnProperty.call(v, 'NS.time')) name = 'NSDate';
-          else if (Object.prototype.hasOwnProperty.call(v, 'points')) name = 'ValkyrieMagnitudinalCurve';
-          else if (key && /Roll.*Parameters$/.test(key)) name = 'ValkyrieBrushRollParameters';
-          else name = 'NSDictionary';
-          chain = chain || [name, 'NSObject'];
-          if (name === 'NSDictionary') {
-            const keys = Object.keys(v).filter(k => k !== '__class');
-            entries.push([add('NS.keys'), add({__array: keys.map(k => refSlot(allocValue(k)))})]);
-            entries.push([add('NS.objects'), add({__array: keys.map(k => refSlot(allocValue(v[k], k)))})]);
-          } else for (const k of Object.keys(v)) {
-            if (k === '__class') continue;
-            const value = v[k];
-            const primitive = typeof value === 'number' || typeof value === 'boolean';
-            const encodedVal = typeof value === 'number' ? wrapKeyedNumber(k, value, name) : value;
-            entries.push([add(k), primitive ? add(encodedVal) : refSlot(allocValue(value, k))]);
+        if (visiting.has(v)) throw new Error('bplist 存在循环引用');
+        visiting.add(v);
+        try {
+          const entries = [];
+          const slotIdx = pushArchived({ __dict: entries });
+          let name, chain;
+          if (Array.isArray(v) || Object.prototype.hasOwnProperty.call(v, 'NS.objects')) {
+            name = key === 'points' ? 'NSMutableArray' : 'NSArray';
+            chain = name === 'NSMutableArray' ? [name, 'NSArray', 'NSObject'] : [name, 'NSObject'];
+            const values = Array.isArray(v) ? v : v['NS.objects'];
+            entries.push([add('NS.objects'), add({__array: values.map(x => refSlot(allocValue(x)))})]);
+          } else {
+            if (key === '$root') { name = className; chain = classChain; }
+            else if (Object.prototype.hasOwnProperty.call(v, 'NS.time')) name = 'NSDate';
+            else if (Object.prototype.hasOwnProperty.call(v, 'points')) name = 'ValkyrieMagnitudinalCurve';
+            else if (key && /Roll.*Parameters$/.test(key)) name = 'ValkyrieBrushRollParameters';
+            else name = 'NSDictionary';
+            chain = chain || [name, 'NSObject'];
+            if (name === 'NSDictionary') {
+              const keys = Object.keys(v).filter(k => k !== '__class');
+              entries.push([add('NS.keys'), add({__array: keys.map(k => refSlot(allocValue(k)))})]);
+              entries.push([add('NS.objects'), add({__array: keys.map(k => refSlot(allocValue(v[k], k)))})]);
+            } else for (const k of Object.keys(v)) {
+              if (k === '__class') continue;
+              const value = v[k];
+              const primitive = typeof value === 'number' || typeof value === 'boolean';
+              const encodedVal = typeof value === 'number' ? wrapKeyedNumber(k, value, name) : value;
+              entries.push([add(k), primitive ? add(encodedVal) : refSlot(allocValue(value, k))]);
+            }
           }
+          entries.push([add('$class'), classRef(name, chain)]);
+          return slotIdx;
+        } finally {
+          visiting.delete(v);
         }
-        entries.push([add('$class'), classRef(name, chain)]);
-        return slotIdx;
       }
       throw new Error('bplist 不支持的值类型: ' + typeof v);
     }
-    pushArchived('$null'); // index 0：NSKeyedArchiver 的 nil 占位
+    pushArchived(NULL_SENTINEL); // index 0：NSKeyedArchiver 的 nil 占位
     const rootIdx = allocValue(rootDict, '$root');
     // 顶层 NSKeyedArchiver 结构（这些是普通 plist 对象，不是归档对象）
     const rootKey = objects.push('root') - 1;
@@ -265,24 +286,70 @@
     const t=bytes.length-32, os=bytes[t+6], rs=bytes[t+7];
     function uint(at,n){let v=0;for(let i=0;i<n;i++)v=v*256+bytes[at+i];return v;}
     const count=uint(t+8,8),top=uint(t+16,8),table=uint(t+24,8);
-    if(!os||os>8||!rs||rs>8||count>5000000||table+count*os>t)throw Error('archive对象表异常');
+    if(!os||os>8||!rs||rs>8||count<1||count>5000000||top>=count||table<8||table>t||table+count*os>t)throw Error('archive对象表异常');
     const offsets=Array.from({length:count},(_,i)=>uint(table+i*os,os));
     const sorted=Array.from(new Set(offsets.concat(table))).sort((a,b)=>a-b),ends=new Map();
     for(let i=0;i<sorted.length-1;i++)ends.set(sorted[i],sorted[i+1]);
-    function length(at){const info=bytes[at]&15;if(info<15)return {n:info,p:at+1};const size=1<<(bytes[at+1]&15);return {n:uint(at+2,size),p:at+2+size};}
+    function length(at){
+      const info=bytes[at]&15;
+      if(info<15)return {n:info,p:at+1};
+      if(at+1>=table||(bytes[at+1]>>4)!==1)throw Error('archive长度标记异常');
+      const size=1<<(bytes[at+1]&15);
+      if(size>8||at+2+size>table)throw Error('archive长度字段越界');
+      const n=uint(at+2,size);
+      if(!Number.isSafeInteger(n)||n<0)throw Error('archive长度超限');
+      return {n,p:at+2+size};
+    }
     const objects=offsets.map(at=>{
       if(at<8||at>=table)throw Error('archive对象越界');
       const type=bytes[at]>>4;
-      if(type===13){const q=length(at);return {__dict:Array.from({length:q.n},(_,i)=>[uint(q.p+i*rs,rs),uint(q.p+(q.n+i)*rs,rs)])};}
-      if(type>=10&&type<=12){const q=length(at);return {__array:Array.from({length:q.n},(_,i)=>uint(q.p+i*rs,rs)),__arrayType:type<<4};}
-      return {__raw:new Uint8Array(bytes.subarray(at,ends.get(at)))};
+      if(type===13){
+        const q=length(at);
+        if(q.n*2*rs>table-q.p)throw Error('archive字典越界');
+        return {__dict:Array.from({length:q.n},(_,i)=>{
+          const k=uint(q.p+i*rs,rs),v=uint(q.p+(q.n+i)*rs,rs);
+          if(k>=count||v>=count)throw Error('archive字典引用越界');
+          return [k,v];
+        })};
+      }
+      if(type>=10&&type<=12){
+        const q=length(at);
+        if(q.n*rs>table-q.p)throw Error('archive数组越界');
+        return {__array:Array.from({length:q.n},(_,i)=>{
+          const v=uint(q.p+i*rs,rs);
+          if(v>=count)throw Error('archive数组引用越界');
+          return v;
+        }),__arrayType:type<<4};
+      }
+      const end=ends.get(at);
+      if(end===undefined||end<=at||end>table)throw Error('archive对象越界');
+      return {__raw:new Uint8Array(bytes.subarray(at,end))};
     });
-    function textAt(i){if(typeof objects[i]==='string')return objects[i];const at=offsets[i];if(at===undefined)return null;const type=bytes[at]>>4,q=length(at);if(type===5)return util.ascii(bytes,q.p,q.n);if(type===6){let s='';for(let j=0;j<q.n;j++)s+=String.fromCharCode(uint(q.p+j*2,2));return s;}return null;}
+    function textAt(i){
+      if(typeof objects[i]==='string')return objects[i];
+      const at=offsets[i];
+      if(at===undefined)return null;
+      const type=bytes[at]>>4;
+      if(type!==5&&type!==6)return null;
+      const q=length(at);
+      if(type===5){
+        if(q.n>table-q.p)throw Error('archive字符串越界');
+        return util.ascii(bytes,q.p,q.n);
+      }
+      if(q.n*2>table-q.p)throw Error('archive字符串越界');
+      let s='';
+      for(let j=0;j<q.n;j++)s+=String.fromCharCode(uint(q.p+j*2,2));
+      return s;
+    }
     function get(dict,key){const item=dict&&dict.__dict&&dict.__dict.find(e=>textAt(e[0])===key);return item&&item[1];}
     const archived=objects[get(objects[top],'$objects')],wrapper=objects[get(objects[top],'$top')];
     const rootRef=get(wrapper,'root'),uidAt=offsets[rootRef];
     if(!archived||!archived.__array||uidAt===undefined||(bytes[uidAt]>>4)!==8)throw Error('archive根引用异常');
-    const root=objects[archived.__array[uint(uidAt+1,(bytes[uidAt]&15)+1)]];
+    const uidLen=(bytes[uidAt]&15)+1;
+    if(uidLen>8||uidAt+1+uidLen>table)throw Error('archive根引用越界');
+    const rootUid=uint(uidAt+1,uidLen);
+    if(rootUid>=archived.__array.length)throw Error('archive根引用越界');
+    const root=objects[archived.__array[rootUid]];
     if(!root||!root.__dict)throw Error('archive根字典异常');
     function add(value){objects.push(value);return objects.length-1;}
     for(const key of Object.keys(changes)){

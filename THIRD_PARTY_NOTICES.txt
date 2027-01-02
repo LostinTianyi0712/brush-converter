@@ -1,13 +1,13 @@
 BrushConv 第三方声明与素材说明
 
 范围
-本项目的原创程序代码采用 MIT 协议，见 LICENSE / app/LICENSE.txt。
-MIT 不替代第三方库原有许可，不授予第三方笔刷、图片、商标或商业软件的权利。
+本项目的原创程序代码采用 MITNC-1.1（MIT + No Capture）协议，见 LICENSE / app/LICENSE.txt。
+MITNC-1.1 不替代第三方库原有许可，不授予第三方笔刷、图片、商标或商业软件的权利。
 
 原图和模板
 Procreate、画世界Pro、Photoshop、CLIP STUDIO PAINT / 优动漫、天生会画、Krita 等名称属于各自权利人。
-图库 ZIP、core/hsj-shapes.js 内嵌原图，以及 core/*Template.js 中的外部软件样本/二进制模板和 test/fixtures、research 下的外来样本，不在本项目原创代码 MIT 授权范围内。
-其中原创的解析、读写与模板处理代码仍按 MIT 授权。素材、样本和模板的来源及再分发权限应单独核对；本文件不声称已取得所有素材的再许可。
+图库 ZIP、core/hsj-shapes.js 内嵌原图，以及 core/*Template.js 中的外部软件样本/二进制模板和 test/fixtures、research 下的外来样本，不在本项目原创代码 MITNC-1.1 授权范围内。
+其中原创的解析、读写与模板处理代码仍按 MITNC-1.1 授权。素材、样本和模板的来源及再分发权限应单独核对；本文件不声称已取得所有素材的再许可。
 用户导入/转换的笔刷及纹理权利不因使用本工具而改变。项目协议不授权传播他人的笔刷。
 
 pako 2.1.0 — MIT AND Zlib

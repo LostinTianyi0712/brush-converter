@@ -4,7 +4,7 @@
 
   function create(deps) {
     const {
-      util, png, hsjModel, bru, rawBrushUnchanged, sanitizeName,
+      util, png, hsjModel, procreate, bru, rawBrushUnchanged, sanitizeName,
       packDisplayName, genUuid, grainLayerWillApply, grainStaysInTip, rawVarintField,
       pressureKeys, nativePressureEdit,
       nativeBruSubInkSource, bruAbsentFields, CSP_PAINT_MIX_WARNING, PC_PAINT_MIX_WARNING,
@@ -19,6 +19,7 @@
        自己的原生双笔结构（主笔 f119=1 + f121 指向副笔），不会重影，且副笔参数可单独调。
        所以：BRU 原生双笔 → 仍走内嵌（真原生）；非 BRU 双笔 → 默认走 pair。 */
     function dualNeedsPair(brush, opts) {
+      brush = procreate.resolveSecondaryEdits(brush);
       if (!brush || !brush.dualOn || !brush.dualTip) return false;
       if (brush.source === 'bru' || brush._nativeDualFromBru) return false;
       const d = brush.dualTip;
@@ -47,6 +48,370 @@
       return false;
     }
 
+    function abrMaskPairUnchanged(b, d, tip) {
+      return typeof tip.data.some === 'function' && typeof b.tip.data.some === 'function' &&
+        tip.data.some(Boolean) && b.tip.data.some(Boolean) &&
+        b._rawDualState === util.brushFingerprint({dualBrush:d, dualOn:b.dualOn, dualBlendMode:b.dualBlendMode}) &&
+        b._rawTipState === util.brushFingerprint({tip:b.tip}) &&
+        b._rawDualTipState === util.brushFingerprint({tip:b.dualTip});
+    }
+
+    // 居中的硬圆可以包住主笔尖的整张图。逐印相乘不会裁掉任何像素，
+    // 但散布到圆外的主笔仍应被遮住。保持副笔独立，沿用已标定的数量与散布。
+    function abrScatteredInsideDisk(b, d, tip) {
+      const disk = b._abrComputedDual, raw = b._rawNormalized;
+      if (!raw || !disk?.interpolate || disk.hardness !== 1 || d.hardness !== 1 ||
+          b.hasTexture || b._abrComputedMain || b._nativeDualFromBru || b.dualBlendMode !== 'Mltp' || d.blend !== 'Mltp' ||
+          d.flip || d.flipX || d.flipY || !d.useScatter || d.count !== 1 || d.countJitterPct || d.scatterPct ||
+          d._abrScatterControl || !(d.spacing > 0 && d.spacing <= 100) ||
+          !b.scatterOn || b.dynamicsControlScatter || !b.scatterBothAxes || b.countJitterPct ||
+          !(Number.isInteger(b.scatterCount) && b.scatterCount > 1 && b.scatterCount <= 16) ||
+          !(b.sizePx > 0 && d.diameter >= Math.SQRT2 * b.sizePx &&
+            b.scatterPct * b.sizePx > 100 * d.diameter && b.scatterPct <= 1000) ||
+          b.tip?.bpp !== 1 || !b.tip.data?.length || b.tip.data.length !== b.tip.w * b.tip.h) return false;
+      return ['sizePx','spacingPct','dualSizeRatio','scatterOn','scatterPct','scatterBothAxes','scatterCount',
+        'dynamicsControlScatter','dynamicsControlCount','countJitterPct','hasTexture'].every(k => raw[k] === b[k]) &&
+        abrMaskPairUnchanged(b, d, tip);
+    }
+
+    // 单枚颜色加深遮罩也沿自己的轨迹落印。静态叠成一张会丢失点距和散布。
+    // 仅自动处理原生双采样、固定半径以及能按实图近似的两种 PAT。保留手改和显式策略。
+    function abrScatteredBurn(b, opts) {
+      opts = opts || {};
+      if (b.source !== 'abr' || !b._rawPreset || b.dualBlendMode !== 'CBrn' || !b.hasTexture || !b.dualOn ||
+          b.dualSubBrush || b._nativeDualFromBru || b.bruDualRefUuid || b.bruDualEnabled === false || opts.fidelity === false ||
+          opts.dualPair === false || opts.bruStaticForeignDual || opts.bakeDualBlendLegacy) return false;
+      const d = b.dualBrush, tip = b.dualTip, pat = b._patternPixels, raw = b._rawNormalized;
+      if (!d?.enabled || !d._abrNativeSampledDiameter || d.blend !== 'CBrn' || !raw || !b._abrNativeTextureMode ||
+          !tip || tip.bpp !== 1 || !tip.data?.length || tip.data.length !== tip.w * tip.h || d.angle || d.roundness !== 100 ||
+          (d.scatterSpacing !== undefined && d.scatterSpacing !== d.spacing) ||
+          opts.noTextureBake || opts.grainBake === false || opts.grainMode !== undefined ||
+          opts.textureDepth !== undefined || opts.texAssetId || b.texAssetId ||
+          (opts.bruTexAsset && opts.bruTexAsset !== 'off') || b.bruTextureBlendMode !== undefined ||
+          !d.useScatter || d.count !== 1 || d.countJitterPct || d._abrScatterControl ||
+          !(d.scatterPct > 0 && d.scatterPct <= 1000 && d.diameter >= 1 && d.diameter < b.sizePx && d.spacing > 0) ||
+          d.flip || d.flipX || d.flipY || b.scatterOn || b.grainDepthJitter || b.textureRotation || b.grainRotationFollow ||
+          b.tip?.bpp !== 1 || !b.tip.data?.length || b.tip.data.length !== b.tip.w * b.tip.h ||
+          pat?.mode !== 1 || b._patternDepth !== 8 ||
+          !pat.data?.length || pat.data.length !== pat.w * pat.h || pat.data !== b._patternRecord?.planes?.gray ||
+          !(b.textureScale >= 0.01 && b.textureScale <= 10 && b.textureDepth > 0 && b.textureDepth <= 1)) return false;
+      const overlay = b.textureBlendMode === 'Ovrl' && b.abrTextureCoverage === false &&
+        !b.textureBrightness && !b.textureContrast && (!b.dynamicsControlTextureDepth || b.dynamicsControlTextureDepth === 2);
+      const subtract = b.textureBlendMode === 'Sbtr' && b.abrTextureCoverage === true &&
+        !b.dynamicsControlTextureDepth && Math.abs(b.textureBrightness ?? 0) <= 100 &&
+        Math.abs(b.textureContrast ?? 0) <= 100;
+      if (!overlay && !subtract) return false;
+      if (['sizePx','dualSizeRatio','flowPct','spacingPct','minSizeRatio','pressureSize','hasTexture','textureScale',
+           'textureBlendMode','textureDepth','textureInverted','textureBrightness','textureContrast',
+           'abrTextureCoverage','dynamicsControlTextureDepth','grainDepthMinimum','grainDepthJitter',
+           'textureId'].some(k => raw[k] !== b[k])) return false;
+      return abrMaskPairUnchanged(b, d, tip);
+    }
+
+    // HSJ 3.5.0 applies an independent mask over a primary which already
+    // contains the paper. In these dense sampled pairs this cuts coverage
+    // twice. Keep single-tip bakes, edited dynamics and other PATs separate.
+    function abrPairedPaper(b, opts = {}) {
+      const d = b.dualBrush;
+      if (b.source !== 'abr' || b.sourceFormat === 'tpl' || !b._rawNormalized ||
+          !b._abrNativeTextureMode || !b.hasTexture || b._patternDepth !== 8 ||
+          !b._patternPixels?.data?.length || b._patternPixels.data !== b._patternRecord?.planes?.gray ||
+          !b.dualOn || !d?.enabled || !d._abrNativeSampledDiameter || b.dualSubBrush ||
+          b.scatterOn || b.wetEdgesOn || !(b.spacingPct > 0 && b.spacingPct <= 10) ||
+          !(b.textureDepth >= .75 && b.textureDepth <= 1) ||
+          opts.fidelity === false || opts.textureDepth !== undefined ||
+          opts.noTextureBake || opts.grainBake === false || opts.bakeDualBlendLegacy ||
+          opts.bruStaticForeignDual || opts.referenceFrame === 'legacy' ||
+          (opts.scatterScale !== undefined && opts.scatterScale !== 1)) return false;
+      const fixed = b.abrTextureCoverage === false && b.dynamicsControlFlow === 2 &&
+        b.dynamicsControlOpacity === 2 && (
+          (b.textureBlendMode === 'hardMix' && d.blend === 'Ovrl' && b.pressureSize && b.grainDepthMinimum === 1) ||
+          (b.textureBlendMode === 'linearBurn' && d.blend === 'CBrn' && b.buildUp && d.count > 1));
+      const perTip = b.abrTextureCoverage === true && (
+        (b.textureBlendMode === 'CBrn' && d.blend === 'Mltp' && b.textureInverted && b.grainDepthJitter > 0) ||
+        (b.textureBlendMode === 'Sbtr' && d.blend === 'CBrn' && b.buildUp && b.flowPct > 0 && b.flowPct < 1));
+      return (fixed || perTip) && rawBrushUnchanged({...b,name:b._rawNormalized.name}, opts);
+    }
+
+    // The paired calibrations tested at reduced diameters allow the
+    // common export scale, while still rejecting all other overrides.
+    function abrPairUnchanged(b, opts, allowReduction) {
+      const k = opts.sizeScale;
+      const reduced = allowReduction && Number.isFinite(k) && k > 0 && k < 1;
+      return rawBrushUnchanged({...b,name:b._rawNormalized.name}, reduced ? {...opts,sizeScale:1} : opts);
+    }
+
+    // Linked masks in HSJ 3.5.0 accumulate separately from the primary.
+    // R889 compares both ink and width against PS 27.2 at the original
+    // diameter. Do not carry the calibration over to edited or baked pairs.
+    function abrLinkedInk(b, main, mask, opts = {}) {
+      const d = b.dualBrush;
+      if (b.sourceFormat === 'tpl' || !b._rawNormalized || !b._rawPreset ||
+          !b._abrSampledMainInterpolate || !b._abrNativeTextureMode || !b.hasTexture ||
+          !b.dualOn || !d?.enabled || b.dualBlendMode !== d.blend || !d.useScatter ||
+          d.countJitterPct || b.dualSubBrush || b.bruDualEnabled === false ||
+          b.bruDualRefUuid || b._nativeDualFromBru || !b.pressureSize ||
+          !b.tip?.data?.length || b.tip.bpp !== 1 || b.tip.data.length !== b.tip.w * b.tip.h ||
+          !b.dualTip?.data?.length || b.dualTip.bpp !== (b.wetEdgesOn ? 2 : 1) || b._patternPixels?.mode !== 1 ||
+          !b._patternPixels.data?.length || b._patternPixels.data !== b._patternRecord?.planes?.gray ||
+          opts.dualPair === false || opts.noTextureBake || opts.grainBake === false || opts.bakeDualBlendLegacy ||
+          opts.bruStaticForeignDual || opts.referenceFrame === 'legacy' || opts.bruDensity === 'auto' ||
+          opts.pressureMode === 'off' || opts.pressureMode === 'on' ||
+          opts.texAssetId || (opts.bruTexAsset && opts.bruTexAsset !== 'off') ||
+          (opts.scatterScale !== undefined && opts.scatterScale !== 1)) return;
+
+      if (b.wetEdgesOn) {
+        // R890: a small, repeated Color Burn mask bounds the PS watercolor
+        // stroke. HSJ still paints the full scattered primary outside it.
+        // Constrain that primary while keeping each independently editable
+        // helper, both nominal sizes, the tilt response and both pitches.
+        const ratio = d.diameter / b.sizePx;
+        if (b._patternDepth !== 16 || !b._abrSampledDualInterpolate ||
+            d.blend !== 'CBrn' || !d._abrNativeSampledDiameter || d.roundness !== 100 ||
+            !(d.count > 1 && d.count === mask.scatterCount && d.bothAxes && !d.scatterPct) ||
+            !(d.spacing >= 20 && d.spacing <= 30 && ratio >= .3 && ratio <= .4) ||
+            !b.buildUp || b.textureBlendMode !== 'Mltp' || b.abrTextureCoverage || b.textureInverted ||
+            !(b.textureDepth > 0 && b.textureDepth <= .5 && b.spacingPct > 0 && b.spacingPct <= 1) ||
+            !b.scatterOn || b.scatterBothAxes || b.scatterCount !== 1 || !(b.scatterPct > 0 && b.scatterPct <= 25) ||
+            b.dynamicsControlAngle !== 3 || b.dynamicsControlRoundness || b.roundnessJitterPct !== 100 ||
+            !(b.roundness >= 100 * ratio && b.roundness <= 50 && b.flowJitterPct > 0 && b.flowJitterPct <= 100) ||
+            (b.opacity !== undefined && b.opacity !== 1) ||
+            !rawBrushUnchanged({...b,name:b._rawNormalized.name}, opts)) return;
+        main.roundness = 50 * ratio;
+        main.scatterPct = b.scatterPct * ratio;
+        // With closely spaced impressions flow saturates. Use the mean
+        // of the tool's flow jitter as the stroke opacity ceiling.
+        main.opacity = 1 - b.flowJitterPct / 200;
+        return;
+      }
+
+      // A scattered pair can magnify the dodge response twice. Keep both
+      // counts and both scatter controls, limit only the helper's ink.
+      const scatteredDodge = d.blend === 'CDdg' && d._abrNativeSampledDiameter &&
+        b.scatterOn && b.scatterCount === 2 && d.count === 2 && b.scatterPct >= 100 &&
+        d.scatterPct >= 100 && d.spacing >= 50 && b.sizeJitterPct === 100 &&
+        b.textureBlendMode === 'linearHeight' && b.abrTextureCoverage && b.textureDepth <= .25;
+      if (d.count !== 1 && !scatteredDodge) return;
+      const follows = b.dynamicsControlAngle === 6 && !b.scatterOn;
+      const dodge = follows && d.blend === 'CDdg' && d._abrNativeSampledDiameter &&
+        b.textureBlendMode === 'linearBurn' && !b.abrTextureCoverage && b.textureInverted &&
+        b.spacingPct <= 5 && d.spacing > 0 && d.spacing <= 1 && !d.scatterPct &&
+        d.diameter < b.sizePx / 4 && d.roundness <= 50 && b.roundness <= 50 &&
+        b.flowJitterPct > 0 && b.opacityJitterPct > 0 && !b.tip.data.some(a => a >= 128);
+      const softBurn = follows && d.blend === 'CBrn' && b._abrComputedDual?.interpolate &&
+        b._abrComputedDual.hardness === 0 && d.roundness === 100 && d.diameter <= b.sizePx &&
+        d.diameter >= .75 * b.sizePx && d.spacing >= 25 && d.spacing <= 50 && d.scatterPct > 0 &&
+        b.textureBlendMode === 'Ovrl' && b.abrTextureCoverage && b.textureInverted &&
+        b.textureDepth === 1 && b.tip.w < b.tip.h && b.spacingPct <= 10;
+      const spray = main._abrBurnSubUuid && main._abrPaperSubUuid && b.textureBlendMode === 'Sbtr' &&
+        b.buildUp && b.abrTextureCoverage && b.flowPct > 0 && b.flowPct < 1 &&
+        mask.flowPct === b.flowPct && d.spacing >= 5 && d.spacing <= 15;
+      const paper = follows && main._abrPaperSubUuid && d.blend === 'Ovrl' &&
+        b.textureBlendMode === 'hardMix' && d.diameter < b.sizePx / 2 && !d.scatterPct;
+      const wide = b.scatterOn && b.scatterCount === 1 && b.scatterPct <= 10 && !b.dynamicsControlAngle &&
+        d._abrNativeSampledDiameter && d.blend === 'Ovrl' && b.textureBlendMode === 'Ovrl' &&
+        !b.abrTextureCoverage && b.textureInverted && b.spacingPct >= 75 && b.tip.w > 3 * b.tip.h &&
+        b.tip.w === b.dualTip.w && b.tip.h === b.dualTip.h && d.diameter > b.sizePx &&
+        (b.tip.data === b.dualTip.data || util.md5(b.tip.data) === util.md5(b.dualTip.data));
+      const thinDodge = dodge && b.dynamicsControlRoundness === 2 && b.roundnessJitterPct === 100 &&
+        b.minRoundnessRatio === b.roundness / 100;
+      if (!(scatteredDodge || dodge || softBurn || spray || paper || wide) ||
+          !abrPairUnchanged(b, opts, thinDodge)) return;
+
+      if (dodge || scatteredDodge) {
+        // A dense Color Dodge mask saturates even a faint primary.
+        mask.flowPct = scatteredDodge ? .25 : .05;
+        if (thinDodge) {
+          // R890: reducing flow alone leaves a 32 px halo around a 12 px
+          // line. Suppress the faint tail before baking the paper, then
+          // restore the centre with the independent mask flow.
+          const src = b.tip.data;
+          let peak = 0;
+          for (let i = 0; i < src.length; i++) if (src[i] > peak) peak = src[i];
+          const floor = Math.round(peak / 5);
+          if (floor > 0) {
+            const data = new Uint8Array(src.length);
+            for (let i = 0; i < data.length; i++) data[i] = Math.max(0, src[i] - floor);
+            main.tip = {...b.tip,data};
+            mask.flowPct = .15;
+          }
+        }
+      } else if (spray) {
+        // The toolbar flow already limits the whole spray. Applying it
+        // again to the mask opens holes in the centre of the stroke.
+        mask.flowPct = 1;
+        mask.spacingPct = 3;
+      } else {
+        // A soft round Color Burn mask removes most of each stamp. It
+        // needs a continuous track and more buildup than sampled overlays.
+        // Compose coverage before the paper bake, preserving empty pixels.
+        const deposits = softBurn ? 10 : 3;
+        const lut = new Uint8Array(256);
+        for (let i = 0; i < lut.length; i++)
+          lut[i] = Math.round(255 * (1 - (1 - i / 255) ** deposits));
+        const data = new Uint8Array(b.tip.data.length);
+        for (let i = 0; i < data.length; i++) data[i] = lut[b.tip.data[i]];
+        main.tip = {...b.tip,data};
+        if (softBurn) mask.spacingPct = 1;
+        // The same wide shape gates the baked paper a second time.
+        if (wide) main.textureDepth = b.textureDepth / 4;
+      }
+    }
+
+    // R891, PS 27.2 and HSJ 3.5. The effective scattered band can be set
+    // by the short edge of a wide stamp or by a smaller linked burn mask.
+    // Both relationships survive uniform scaling of the two diameters.
+    function abrLinkedScatter(b, main, mask, opts = {}) {
+      const d = b.dualBrush, t = b.tip, s = b.dualTip;
+      if (!b._rawNormalized || !b._rawPreset || b.sourceFormat === 'tpl' || b._bruExtra ||
+          !b._abrSampledMainInterpolate || !b._abrSampledDualInterpolate ||
+          !d?.enabled || !d._abrNativeSampledDiameter || !b.dualOn || b.dualSubBrush ||
+          b.bruDualEnabled === false || b.bruDualRefUuid || b.dualBlendMode !== d.blend ||
+          !d.useScatter || d.countJitterPct || b.dynamicsControlScatter ||
+          b.wetEdgesOn || d.roundness !== 100 ||
+          t?.bpp !== 1 || s?.bpp !== 1 || !(t.w > 0 && t.h > 0 && s.w > 0 && s.h > 0) ||
+          opts.dualPair === false || opts.bruStaticForeignDual || opts.bakeDualBlendLegacy ||
+          opts.referenceFrame === 'legacy' || opts.bruDensity === 'auto' ||
+          opts.pressureMode === 'on' || opts.pressureMode === 'off' ||
+          (opts.scatterScale !== undefined && opts.scatterScale !== 1)) return;
+      const ratio = d.diameter / b.sizePx;
+      // R892. With only the secondary scattering, the flattened rotating
+      // Burn pair spread well beyond its mask (90 vs 51 px). The opposite
+      // happened on the long Height primary (71 vs 87 px). Keep the two
+      // diameters proportional. Steady flat stamps use their own geometry.
+      if (!b.scatterOn && b.hasTexture && b._abrNativeTextureMode && b.pressureOpacity &&
+          d.count === 1 && b.scatterCount === 1 && d.scatterPct > 0 &&
+          !opts.noTextureBake && opts.grainBake !== false && !opts.texAssetId &&
+          (!opts.bruTexAsset || opts.bruTexAsset === 'off')) {
+        const flatBurn = d.blend === 'CBrn' && d.bothAxes && d.scatterPct < 50 &&
+          !b.pressureSize && b.dynamicsControlAngle === 6 && b.angleJitterDeg >= 30 &&
+          b.roundness >= 35 && b.roundness < 50 && t.w > t.h && s.h > s.w &&
+          b.textureBlendMode === 'Ovrl' && b.textureDepth > .75 && ratio > .2 && ratio < .35;
+        const height = d.blend === 'linearHeight' && !d.bothAxes && d.scatterPct >= 300 &&
+          b.pressureSize && b.dynamicsControlAngle === 5 && b.roundness === 100 &&
+          t.w >= 4*t.h && b.textureBlendMode === 'Hght' && b.textureDepth > 0 &&
+          b.textureDepth <= .15 && ratio > .3 && ratio < .5;
+        // The same tip on dark, strongly modulated paper already carries
+        // enough ink. Increasing its diameter overshot PS by 32%.
+        if (height) {
+          const paper = b._patternPixels;
+          if (paper?.mode !== 1 || !paper.data?.length || paper.data.length !== paper.w * paper.h) return;
+          let sum = 0;
+          for (const value of paper.data) sum += value;
+          if (sum < 102 * paper.data.length) return;
+        }
+        if ((flatBurn || height) && abrPairUnchanged(b, opts, true)) {
+          const scale = flatBurn ? .6 : 1.25;
+          if (Math.max(main.sizePx, mask.sizePx) * scale > 5000) return;
+          main.sizePx *= scale;
+          mask.sizePx *= scale;
+        }
+        return;
+      }
+      if (!b.pressureSize || b.roundness !== 100) return;
+      // The two scattered layers leave gaps between leaf clusters.
+      // Restore the band and shorten only the primary's projected pitch.
+      if (d.count !== 1 || b.scatterCount !== 1) {
+        if (d.count === 2 && b.scatterCount === 2 && d.blend === 'Mltp' &&
+            b.scatterOn && b.scatterBothAxes && !d.bothAxes && !b.hasTexture &&
+            b.dynamicsControlAngle === 6 && b.countJitterPct > 0 &&
+            b.scatterPct >= 200 && d.scatterPct > 0 && d.spacing <= 5 &&
+            t.w > 1.5*t.h && s.h >= s.w && ratio > .5 && ratio < 1 &&
+            Math.max(main.sizePx, mask.sizePx) * 1.125 <= 5000 && abrPairUnchanged(b,opts,true)) {
+          main.scatterPct *= t.h/t.w;
+          main.sizePx *= 1.125;
+          mask.sizePx *= 1.125;
+          main.spacingPct *= .75 * t.h/t.w;
+        }
+        return;
+      }
+      const primaryOnly = !b.hasTexture && b.scatterOn && !d.scatterPct && !d.bothAxes;
+      const wideMix = primaryOnly && d.blend === 'hardMix' && t.w > t.h && s.w > s.h && b.scatterBothAxes &&
+        b.dynamicsControlAngle === 6 && b.scatterPct >= 100 && !b.sizeJitterPct &&
+        ratio > 1 && ratio <= 1.5 && d.spacing >= 2 * b.spacingPct;
+      const narrowBurn = primaryOnly && d.blend === 'CBrn' && t.w < t.h && s.w < s.h && !b.scatterBothAxes &&
+        !b.dynamicsControlAngle && b.scatterPct > 0 && b.sizeJitterPct > 0 && b.angleJitterDeg > 0 &&
+        ratio >= .5 && ratio < 1 && d.spacing === b.spacingPct;
+      const charcoal = d.blend === 'Ovrl' && !b.hasTexture && !b.scatterOn && !d.bothAxes &&
+        d.scatterPct > 0 && d.spacing === b.spacingPct && ratio > .25 && ratio < .5 &&
+        b.dynamicsControlAngle === 6 && !b.angleJitterDeg && t.w > 2 * t.h && s.w > s.h;
+      const sharedMultiply = d.blend === 'Mltp' && b.hasTexture && b.textureBlendMode === 'CBrn' &&
+        b.textureDepth > 0 && b.textureDepth <= .25 && !opts.noTextureBake && opts.grainBake !== false &&
+        !opts.texAssetId && (!opts.bruTexAsset || opts.bruTexAsset === 'off') &&
+        b.scatterOn && b.scatterPct > 0 && !b.scatterBothAxes && d.bothAxes && !d.scatterPct &&
+        d.spacing === b.spacingPct && ratio > 1 && ratio <= 1.5 && !b.dynamicsControlAngle &&
+        t.w > t.h && t.w === s.w && t.h === s.h &&
+        (t.data === s.data || util.md5(t.data) === util.md5(s.data));
+      if (!(wideMix || narrowBurn || charcoal || sharedMultiply) || !abrPairUnchanged(b, opts, true)) return;
+      if (narrowBurn) {
+        // Halving scatter alone left W95 at 120 px (PS 91). Compress
+        // the paired footprint and fill the centre on the primary only.
+        main.scatterPct *= ratio;
+        main.sizePx *= .7;
+        mask.sizePx *= .7;
+        main.spacingPct *= .55;
+        return;
+      }
+      // Width and density diverge. Keep the mask ratio for both the small
+      // Overlay helper and the repeated Multiply shape. In the latter case
+      // increasing only the helper still painted less than half the band.
+      const scale = sharedMultiply ? 2 : charcoal ? 1.25 : 1;
+      if (Math.max(main.sizePx, mask.sizePx) * scale > 5000) return;
+      main.sizePx *= scale;
+      mask.sizePx *= scale;
+      if (!charcoal) main.scatterPct *= t.h / t.w;
+      // The large Hard Mix mask retains its own pitch. A tighter band
+      // on the primary reduced excess width without thinning the centre.
+      if (wideMix) main.scatterPct *= .75;
+      // Explicit pitch replaces the automatic short-edge projection.
+      main.spacingPct *= .5 * t.h / t.w;
+    }
+
+    // R891. A tall directional hatch under a larger scattered Multiply
+    // mask painted at ~2/3 of the PS width in HSJ. The tested main size
+    // recovers the band. Halve its nominal advance to fill the gaps in
+    // the mask, leaving the secondary's geometry and dynamics untouched.
+    function abrPortraitPair(b, main, opts = {}) {
+      const d = b.dualBrush;
+      if (b.sourceFormat === 'tpl' || !b._rawNormalized || !b._rawPreset ||
+          !b._abrSampledMainInterpolate || !b._abrSampledDualInterpolate ||
+          b._bruExtra || !b.dualOn || b.dualSubBrush || !d?.enabled ||
+          b.dualBlendMode !== 'Mltp' || d.blend !== 'Mltp' || !d._abrNativeSampledDiameter ||
+          !d.useScatter || d.bothAxes || !(d.scatterPct > 0 && d.count > 1) ||
+          !(d.diameter >= b.sizePx && d.diameter <= 1.5 * b.sizePx) ||
+          !b.scatterBothAxes || !b.scatterOn || !(b.scatterPct > 0 && b.scatterPct <= 10) ||
+          b.scatterCount !== 1 || b.sizeJitterPct || b.roundnessJitterPct ||
+          !(b.tip?.h >= 3 * b.tip?.w && b.tip.w > 0) || b.angle || b.roundness !== 100 ||
+          b.dynamicsControlAngle !== 6 || b.angleJitterDeg > 5 ||
+          b.hasTexture || b.wetEdgesOn || !(b.spacingPct >= 5 && b.spacingPct <= 10) ||
+          !(b.sizePx > 0 && b.sizePx <= 5000 / Math.SQRT2) ||
+          opts.referenceFrame === 'legacy' || opts.scatterScale != null ||
+          !rawBrushUnchanged({...b,name:b._rawNormalized.name},opts)) return;
+      main.sizePx = b.sizePx * Math.SQRT2;
+      main.spacingPct = b.spacingPct / (2 * Math.SQRT2);
+    }
+
+    // Preserve independent sampled masks in a single entry for callers
+    // requesting fidelity without specifying an application dual strategy.
+    // Explicit static, main-only and UI pair choices remain authoritative.
+    function autoAbrEmbedded(b, opts) {
+      if (b?.source !== 'abr' || opts?.fidelity !== true || !b._rawPreset || (!b.tip && (!b._abrComputedMain || b.hasTexture)) ||
+          !b.dualOn || b.dualSubBrush || b.bruDualRefUuid || b.bruDualEnabled === false ||
+          opts._compactPrimaries || opts.bruStaticForeignDual || opts.bakeDualBlendLegacy ||
+          ['dualPair','dualBake','noDualBake','embedSubTip','forceEmbedSubTip','bruSingleEntry','bruEmbed']
+            .some(k => opts[k] !== undefined)) return false;
+      const d = b.dualBrush, tip = b.dualTip;
+      if (!d?.enabled || !tip || tip.bpp !== 1 ||
+          !(tip.w > 0 && tip.h > 0) || tip.data?.length !== tip.w * tip.h ||
+          !(d.diameter > 0 && d.roundness === 100 && !d.angle) || !dualNeedsPair(b,opts)) return false;
+      if (!d._abrNativeSampledDiameter) return abrScatteredInsideDisk(b, d, tip);
+      // Do not replace a separate texture with a solid auxiliary stamp.
+      // A small, scattered multi-dab secondary requires its own trajectory.
+      return !b.hasTexture || abrScatteredBurn(b, opts) ||
+        (!!b._patternPixels?.data?.length && b.abrTextureCoverage === false &&
+        d.useScatter && d.bothAxes && d.scatterPct > 0 && d.count > 1 && d.diameter < b.sizePx);
+    }
+
     function bruCompactSourceType(brush) {
       if (!brush) return false;
       if (['procreate', 'abr', 'gopaint'].includes(brush.source)) return true;
@@ -64,6 +429,7 @@
     // 让文件写出、预检和对照页使用同一降级策略。
     // 失败的内嵌候选回到原始笔刷，而不是拿已改写的辅助条目重烘。
     function bruCompactFallback(brush, opts, rejected, predictBakeProtection) {
+      brush = procreate.resolveSecondaryEdits(brush);
       const tip = brush.dualTip;
       const sub = brush.dualSubBrush;
       // Procreate 导入在没有真实副尖时会补临时圆形，不能当成已找到素材。
@@ -74,9 +440,10 @@
       if (!rejected && dualNeedsPair(brush, opts)) return null;
       const result = {
         route: opts.dualBake === false || opts.noDualBake === true ? 'main' : 'bake',
+        secondaryGrainMode: sub?.grainBlendMode,
         reason: rejected ? '未通过副笔内嵌写出校验' : '内嵌副笔可能破坏原有颗粒'
       };
-      if (predictBakeProtection && result.route === 'bake' && bruPredictBakeProtection(brush, opts)) {
+      if (predictBakeProtection && result.route === 'bake' && bruPredictBakeProtection(brush, opts, result)) {
         return { ...result, route: 'main', guardApplied: true };
       }
       return result;
@@ -85,6 +452,14 @@
     function bruCompactFallbackStatus(info) {
       if (info.route === 'failed') return '转换失败（' + info.reason + '）';
       if (info.guardApplied) return '近似（静态合成会损失过多墨量，已保留主笔尖和可写入的纹理，未保留独立副笔）';
+      if (info.route === 'bake' && info.secondaryGrain)
+        return '近似（主颗粒保留在纹理层，副颗粒已烘入副笔尖再静态合成，未保留独立副笔）' +
+          ([20,27,28].includes(info.secondaryGrainMode)
+            ? '。副颗粒模式 ' + info.secondaryGrainMode + ' 仅近似纹理覆盖，未还原独立混合方式与运动。' : '') +
+          (info.staticTransfer === 'coincident' ? '。同形双笔密集叠印，按两层不透明度抖动后均值中的较低值限制墨量。' :
+            info.staticTransfer === 'rollingDetail' ? '。已按主笔尖等效宽度缩径并降低主纹深度。导出纹理副本增强了缩小时损失的细纹，仍可单独调节，原图库未改动。' :
+            info.staticTransfer === 'rolling' ? '。已按主笔尖旋转后的等效宽度缩小基准直径，降低主纹深度以近似多次叠印。' :
+            info.staticTransfer ? '。已按直径抖动峰值缩小基准直径，按两层不透明度的几何平均值限制墨量。' : '');
       return info.route === 'bake'
         ? '近似（' + info.reason + '；静态合成单一笔尖，未保留独立副笔）'
         : '未完整写入（' + info.reason + '；仅保留主笔）';
@@ -212,8 +587,58 @@
       return {w:a.w, h:a.h, rgba};
     }
 
+    // R908/913, HSJ 3.5. In dense Overlay pairs the measured
+    // ceiling is q² * min(1, 2q); a single brush tracks q. Invert
+    // this response only on an untouched native glaze. Other blends,
+    // existing ink corrections and user edits retain their own levels.
+    function overlayCeiling(b, main, sub) {
+      const p = b.opacity;
+      if (b.procreateDualBlendMode !== 11 || !(p > 0 && p < 1) ||
+          main.opacity !== p || main._pcPairInkAdjusted || b.flowPct !== 1 ||
+          sub.flowPct !== 1 || sub.opacity !== 1 ||
+          [b,sub].some(layer => layer.opacity !== layer._rawNormalized.opacity ||
+            layer.flowPct !== layer._rawNormalized.flowPct)) return;
+      main.opacity = p < .25 ? Math.cbrt(p / 2) : Math.sqrt(p);
+    }
+
+    // R895, HSJ 3.5. A glaze loading factor applied to main opacity,
+    // mask opacity and mask flow suppresses both inputs of Overlay and
+    // Color Burn before the nonlinear blend. Preserve the two transfers
+    // independently. Normal and secondary-color strokes failed controls.
+    function nativeGlazeTransfer(b, main, mask, opts = {}) {
+      const sub = b.dualSubBrush;
+      if (![10, 11].includes(b.procreateDualBlendMode) || b.dualBlendMode !== b.procreateDualBlendMode ||
+          !b.dualOn || b.bruDualEnabled === false || b.bruDualRefUuid || b._bruExtra || sub?._bruExtra ||
+          !b._rawNormalized || !b._rawArchive || !sub?._rawArchive || b.colorDynamicsOn ||
+          b._params.dynamicsPressureSecondaryColor > 0 || !b._params.renderingMaxTransfer ||
+          !sub._params.renderingMaxTransfer || !sub._params.renderingModulatedTransfer ||
+          sub.pressureOpacity || opts.bruDensity === 'auto' || opts.bruStaticForeignDual ||
+          opts.bakeDualBlendLegacy || opts.pressureMode === 'off' || opts.pressureMode === 'on' ||
+          opts.fidelity === false || opts.forceRebuild || !sub._rawNormalized) return;
+      // Ignore only valid ink edits when checking the original geometry.
+      // resolveSecondaryEdits has already reconciled the two child views.
+      const valid = v => Number.isFinite(v) && v >= 0 && v <= 1;
+      if (![b.opacity, b.flowPct, sub.opacity, sub.flowPct].every(valid)) return;
+      const restore = (layer, base) => ({...layer, opacity:base.opacity, flowPct:base.flowPct});
+      const check = {...restore(b, b._rawNormalized), name:b._rawNormalized.name,
+        dualBrush:restore(b.dualBrush, sub._rawNormalized),
+        dualSubBrush:restore(sub, sub._rawNormalized)};
+      if (!rawBrushUnchanged(check, opts)) return;
+      // R918/923/928: Procreate 双笔主笔位图已自带边缘渐变，避免反推硬度二次削边。
+      if (b.hardness === undefined && main.hardness === undefined && b._rawShape?.length &&
+          b.tip?.rgba && !b.bruProceduralTip) main.hardness = 1;
+      // Preserve the existing pressure response. The legacy "applied"
+      // marker also disables independent pressure on the main layer.
+      main._pcNativeGlazeTransfer = true;
+      overlayCeiling(b, main, sub);
+      mask.opacity = sub.opacity;
+      mask.flowPct = sub.flowPct;
+    }
+
     const abrBruGroupOwners = new WeakMap();
     function buildBruDualPairBrushes(brush, opts) {
+      brush = procreate.resolveSecondaryEdits(brush);
+      if (brush.source === 'procreate' && !brush.dualOn && brush.dualBrush?.enabled === false) return null;
       const d = brush.dualTip;
       if (!d || (!d.rgba && !d.data)) return null;
       let tip;
@@ -243,9 +668,15 @@
       }
       const clipSubScatter = pairAdj.clipSubScatter;
       // 仅一次同步配对共享像素摘要；写包与下次导出仍会重新验证原地改图。
+      const pcLinkedEffSize = (isNativeProDual && Number.isFinite(brush._params.paintSize) &&
+        Number.isFinite(sub._params.minSize) && Number.isFinite(sub._params.maxSize) &&
+        sub._params.maxSize >= sub._params.minSize)
+        ? 256 * (sub._params.minSize + (sub._params.maxSize - sub._params.minSize) * brush._params.paintSize)
+        : undefined;
       const sec = Object.assign({}, info, sub, {
         group: brush.group, groupPath: brushGroupPath(brush),
         _pcLinkedSecondary: true,
+        _pcLinkedEffSize: pcLinkedEffSize > 0 ? pcLinkedEffSize : undefined,
         // Linked pairs can meet both the main and secondary low-load glaze predicates.
         _pcGlazeOpacityApplied: pairAdj.matched.includes('low-load-glaze-pair'),
         _pcScatterFlowApplied: pairAdj.scatterFlowApplied === true,
@@ -253,7 +684,10 @@
         source: sub.source || brush.source,
         name: util.cutUtf16(sanitizeName(brush.name || 'brush', 0), 54) + '_副笔尖',
         tip: tip,
-        sizePx: pairAdj.subSize,
+        // Native BRU stores fractional diameters. Round only the foreign
+        // projection, otherwise the error is magnified by sizeScale.
+        sizePx: brush.source === 'bru' && Number.isFinite(info.diameter) && info.diameter > 0
+          ? info.diameter : pairAdj.subSize,
         _pcScalarSyncedSize: pairAdj.sizeSynced && !!sub._rawNormalized && sub.sizePx === sub._rawNormalized.sizePx &&
           (info.diameter === undefined || info.diameter === sub._rawNormalized.sizePx),
         spacingPct: info.spacing !== undefined ? info.spacing : (brush.spacingPct === undefined ? 10 : brush.spacingPct),
@@ -275,10 +709,39 @@
         bruDualRefUuid: null,
         pkgId: pkgUuid
       });
+      // 第927轮真机方章（A01–A07）实锤：画世界 Pro 忽略 sub.f8，按 (main.f8 / main.f12) * sub.f12 联动计算副笔直径。
+      // 跨软件双笔（如 ABR/GoPaint/Krita/CSP → BRU）若副笔没有自带 maxSizePx，必须按与主笔直径比写入 sub.maxSizePx，
+      // 否则 sub.f12 落回默认 500 会把副笔强行拉成与主笔 1:1 同径。
+      if (brush.source !== 'bru' && !Number.isFinite(sub.maxSizePx) &&
+          Number.isFinite(brush.sizePx) && brush.sizePx > 0 &&
+          Number.isFinite(sec.sizePx) && sec.sizePx > 0) {
+        const mainMax = Math.max(brush.sizePx, brush.maxSizePx || brush._rawMaxWidth || 500);
+        sec.maxSizePx = Math.max(1, Math.min(5000, mainMax * (sec.sizePx / brush.sizePx)));
+      }
+      // PS 的工具流量和大小压力属于整支笔。固定单枚散布按既有实测模型折算，
+      // 未知控制仍走保守默认值。显式散布倍率、压力开关由主副笔各自的写出器处理。
+      const pairedBurn = !clipSubScatter && abrScatteredBurn(brush, opts);
+      if (pairedBurn) {
+        sec.dynamicsControlScatter = 0;
+        sec.dynamicsControlCount = 0;
+        if (sec.flowPct === undefined && brush.flowPct > 0 && brush.flowPct <= 1) sec.flowPct = brush.flowPct;
+        if (brush.pressureSize && brush.minSizeRatio >= 0 && brush.minSizeRatio <= 1) {
+          sec.pressure = sec.pressureSize = true;
+          sec.minSizeRatio = brush.minSizeRatio;
+        }
+      }
       // f121 的副笔解析后没有独立 _rawMeta。只借原子消息核对 f14/f26，
       // 不把整份模板当作独立笔刷的元数据，否则会覆盖新分配的引用。
       const inkSource = nativeBruSubInkSource(brush);
-      if (inkSource) sec._bruInkSource = inkSource;
+      if (inkSource) {
+        sec._bruInkSource = inkSource;
+        // An invalid edit must not replace a valid native ink control.
+        for (const key of ['flowPct','minFlowRatio','bruSmallFlow']) {
+          const original = sub._rawState[key];
+          if (sec[key] !== undefined && !(Number.isFinite(sec[key]) && sec[key] >= 0 && sec[key] <= 1))
+            sec[key] = original;
+        }
+      }
       let cutTip;
       // 满流量的减法副笔叠印后会擦空笔芯。保留双笔关系，让每次落印仅扣除部分墨量。
       if (isNativeProDual && Number(brush.procreateDualBlendMode) === 7 && !brush._bruExtra &&
@@ -388,6 +851,14 @@
         dualOn: false,
         dualTip: undefined
       });
+      // 自动内嵌和 UI 主副条目走同一份换算。用户改关联后不再借用旧副笔判据。
+      if (pairedBurn) primary._abrBurnSubUuid = secUuid;
+      if (abrPairedPaper(brush, opts)) primary._abrPaperSubUuid = secUuid;
+      if (brush.source === 'abr') {
+        abrLinkedInk(brush, primary, sec, opts);
+        abrLinkedScatter(brush, primary, sec, opts);
+        abrPortraitPair(brush, primary, opts);
+      }
       if (cutTip) {
         primary.tip = cutTip;
         primary.spacingJitterPct = Math.max(primary.spacingJitterPct || 0, 38);
@@ -395,6 +866,26 @@
       if (keepWetEdge) primary._wetOverlayEdgeSub = secUuid;
       if (pairAdj.priFlow !== undefined) primary.flowPct = pairAdj.priFlow;
       if (pairAdj.priOpacity !== undefined) primary.opacity = pairAdj.priOpacity;
+      // Separate calibrated pair corrections from a user's slider edit.
+      // Only the former need to keep the old transfer calibration.
+      if (isNativeProDual) {
+        // R918/923/927/928 实测通用规律：Procreate 双笔主笔自带完整灰度渐变位图，
+        // 统一保持主硬度 1.0，避免被灰度反推的硬度二次削窄边缘（不再锁死在窄特判里）。
+        if (brush.hardness === undefined && primary.hardness === undefined && brush._rawShape?.length &&
+            brush.tip?.rgba && !brush.bruProceduralTip) primary.hardness = 1;
+        if (primary.opacity !== brush.opacity || primary.flowPct !== brush.flowPct) primary._pcPairInkAdjusted = true;
+        if (sec.opacity !== sub.opacity || sec.flowPct !== sub.flowPct) sec._pcPairInkAdjusted = true;
+        if (sec._pcGlazeOpacityApplied) {
+          if (!keepWetEdge && !primary._pcGlazeOpacityApplied && !pairAdj.scatterFlowApplied)
+            nativeGlazeTransfer(brush, primary, sec, opts);
+        }
+      }
+      if (brush.source === 'procreate') {
+        const mainOpacity = procreate.restoredBruPairOpacity(brush, opts, false);
+        const subOpacity = procreate.restoredBruPairOpacity(sub, opts, true);
+        if (mainOpacity !== undefined) primary.opacity = mainOpacity;
+        if (subOpacity !== undefined) sec.opacity = subOpacity;
+      }
       if (pairAdj.priSecondaryLimit !== undefined) primary._pcSecondaryLimit = pairAdj.priSecondaryLimit;
       // 这两种满焦边、满压力副色的原生组合，画世界的变暗混边能保住双色笔的深外缘。
       // 记录此次生成的副笔身份，换关联后仍尊重用户选的新笔。
@@ -428,8 +919,27 @@
       if (brush.source !== 'bru' && !(opts && opts.forceEmbedSubTip)) {
         return makeBru(brush, Object.assign({}, opts, { embedSubTip: false }));
       }
+      // A detached child cannot supply controls for an existing embedded
+      // image. Keep that record's own f121 and PNG together. A standalone
+      // reference without embedded artwork still needs the full writer.
+      if (brush.source === 'bru' && !opts?.forceEmbedSubTip && brush.bruLinkTemplate?.length &&
+          brush.bruDualRefUuid === brush._rawState?.bruDualRefUuid &&
+          brush.embeddedTips?.some(t => t === brush.dualTip && !t.isSubGrain && t.raw?.length) &&
+          brush.dualSubBrush && !nativeBruSubInkSource(brush)) {
+        return makeBru(brush, Object.assign({}, opts, {embedSubTip:false}));
+      }
       const pair = buildBruDualPairBrushes(brush, opts);
       if (!pair || !pair.secondary || !pair.secondary.tip) return makeBru(brush, Object.assign({}, opts, { embedSubTip: false }));
+      // 原生 BRU 自带内嵌副图且未修改、未超导出尺寸上限时，透传原 PNG 字节，既完整执行 f121 规范化又避免无谓重编码。
+      const maxTip = Math.max(16, Math.min(2048, (opts && opts.maxTipSize) || 2048));
+      const d = brush.dualTip;
+      if (brush.source === 'bru' && !(opts && opts.forceEmbedSubTip) &&
+          !pair.secondary._rawTipPng && d && d.raw && d.raw.length &&
+          Math.max(d.w || 0, d.h || 0) <= maxTip &&
+          (!brush._rawDualTipState || brush._rawDualTipState === util.brushFingerprint({ tip: d }))) {
+        pair.secondary._rawTipPng = d.raw;
+        pair.secondary._bruForceRawTipPng = true;
+      }
       // Use the same conversion path as a standalone secondary. This supplies
       // its image ID and applies scale/spacing/pressure/size limits exactly once.
       const sub = makeBru(pair.secondary, Object.assign({}, opts, { embedSubTip: false }));
@@ -475,7 +985,9 @@
       return !!(sub && brush._pcBurntBorderSubUuid && sub.bruUuid === brush._pcBurntBorderSubUuid &&
         brush.bruDualEnabled && brush.bruDualRefUuid === sub.pkgId && brush.burntEdgesAmount === 1 &&
         brush.burntEdgesBlendMode === undefined && brush.burntEdgesBlendModeExtended === undefined &&
-        brush.colorPressureSecondary === undefined && brush.borderOn === undefined && brush.borderBlend === undefined &&
+        (brush.colorPressureSecondary === undefined ||
+          (brush.source === 'procreate' && brush.colorPressureSecondary === brush._rawNormalized?.colorPressureSecondary)) &&
+        brush.borderOn === undefined && brush.borderBlend === undefined &&
         brush.borderStrength === undefined && brush.borderBrightness === undefined &&
         opts.fidelity !== false && opts.pressure !== false && opts.burntOutline !== 'off');
     }
@@ -495,6 +1007,18 @@
         const r = new Uint8Array(darkTip.rgba);
         for (let i = 0; i < r.length; i += 4) { r[i] = BURNT_OUTLINE_RGB[0]; r[i + 1] = BURNT_OUTLINE_RGB[1]; r[i + 2] = BURNT_OUTLINE_RGB[2]; }
         darkTip = { w: darkTip.w, h: darkTip.h, rgba: r };
+      } else if (darkTip && darkTip.data && darkTip.w > 0 && darkTip.h > 0) {
+        const gray = util.tipGray8(darkTip);
+        if (gray && gray.length === darkTip.w * darkTip.h) {
+          const r = new Uint8Array(darkTip.w * darkTip.h * 4);
+          for (let i = 0; i < gray.length; i++) {
+            r[i * 4] = BURNT_OUTLINE_RGB[0];
+            r[i * 4 + 1] = BURNT_OUTLINE_RGB[1];
+            r[i * 4 + 2] = BURNT_OUTLINE_RGB[2];
+            r[i * 4 + 3] = gray[i];
+          }
+          darkTip = { w: darkTip.w, h: darkTip.h, rgba: r };
+        }
       }
       const subSrc = Object.assign({}, brush, {
         name: BURNT_OUTLINE_SUB_NAME, tip: darkTip,
@@ -522,10 +1046,22 @@
        让 async 版本可以在**每支之间**让出线程。目的不是好看：
        整包导出是一段同步重活，用户点「取消」的事件要等它算完才排得上队（第273轮遗留）。
        拆开之后，app 用 makeBruPackAsync 逐支 await，取消按钮才真的点得动。 */
+    function uniqueOwner(byId, id) {
+      const owners = id && byId.get(id);
+      if (!owners || owners.size !== 1) return null;
+      for (const b of owners) return b;
+      return null;
+    }
+    function hasOtherOwner(byId, id, self) {
+      const owners = id && byId.get(id);
+      if (!owners) return false;
+      for (const b of owners) if (b !== self) return true;
+      return false;
+    }
     function matchingPressureLink(brush, byId) {
       const ref = brush && brush.bruDualRefUuid, sub = brush && brush.dualSubBrush;
       if (!ref || !sub || !sub._rawState || !brush._rawState || brush._rawState.bruDualRefUuid !== ref) return null;
-      const linked = byId.get(ref) || byId.get(sub.bruUuid);
+      const linked = uniqueOwner(byId, ref) || uniqueOwner(byId, sub.bruUuid);
       if (!linked || linked === brush || !linked._rawState || (ref !== linked.pkgId && ref !== linked.bruUuid)) return null;
       const from = linked._rawState, nested = sub._rawState;
       if (from.pkgId !== ref && from.bruUuid !== ref) return null;
@@ -539,7 +1075,10 @@
       brushList.forEach(function (b) {
         if (!b) return;
         for (const id of [b.pkgId, b.bruUuid]) {
-          if (id) byId.set(id, byId.has(id) && byId.get(id) !== b ? null : b);
+          if (!id) continue;
+          let owners = byId.get(id);
+          if (!owners) { owners = new Set(); byId.set(id, owners); }
+          owners.add(b);
         }
       });
       const embeddedEdits = new Map();
@@ -570,7 +1109,7 @@
 
     function bruPackAddItem(ctx, brushList, brush, i) {
       const ref = brush && brush.bruDualRefUuid;
-      const itemOpts = Object.assign({}, ctx.packOpts, { _linkTargetPresent: !!ref && ctx.byId.has(ref) });
+      const itemOpts = Object.assign({}, ctx.packOpts, { _linkTargetPresent: !!ref && hasOtherOwner(ctx.byId, ref, brush) });
       if (brush && brush._pcBurntBorderSubUuid) {
         itemOpts._linkTargetPresent = !!nativeBorderSubInPack(brush, brushList);
       }
@@ -800,14 +1339,17 @@
       items.forEach(function (item, i) {
         if (!item.bruDualSubBrush) return;
         const sub = item.bruDualSubBrush;
-        if (item.embeddedSubPng || sub.noShape || sub.bruBuiltinTipRef) {
+        if (item.embeddedSubPng || sub.texId !== undefined) {
           // makeBruEmbedded has already converted the secondary metadata.
           item.dualSubName = sub.name;
           return;
         }
         const guardedLink = ctx.opts._compactPrimaries?.has(packOrigin(brushList[i])) &&
-          guardedPackOrigins.get(brushList[i+1]) === sub;
-        const ix = guardedLink ? i + 1 : brushList.indexOf(sub);
+          guardedPackOrigins.get(brushList[i + 1]) === sub;
+        let ix = guardedLink ? i + 1 : brushList.indexOf(sub);
+        if (ix < 0 && sub.bruUuid) {
+          ix = items.findIndex(function (x, k) { return k !== i && x && x.bruUuid === sub.bruUuid; });
+        }
         item.bruDualSubBrush = ix >= 0 ? items[ix] : makeBru(sub, ctx.packOpts).meta;
         item.dualSubName = item.bruDualSubBrush.name;
       });
@@ -860,15 +1402,33 @@
       return Array.from(buckets.values());
     }
 
+    function canSingleBruPassthrough(brush, opts) {
+      if (!brush || !brush._rawBru || !brush._rawBru.length || opts._noFilePassthrough) return false;
+      if (opts.bruGrouping || opts.bruGroupPrefixes || brush._bruLayout) return false;
+      const effOpts = (opts.pressure === undefined && opts.pressureMode === 'off')
+        ? Object.assign({}, opts, { pressure: false })
+        : (opts.pressure === undefined && opts.pressureMode === 'on' &&
+          brush.source !== 'bru' && !brush._rawBru && !brush._bruExtra && !brush._bruPressure &&
+          !brush._nativeDualFromBru && !brush._nativeTexFromBru && !brush._bruTexParams)
+          ? Object.assign({}, opts, { pressure: true }) : opts;
+      if (effOpts.bruStaticForeignDual === true && brush.source === 'procreate' &&
+          brush._nativeDualFromBru === true && brush.dualOn === true) return false;
+      if (autoAbrEmbedded(brush, effOpts)) return false;
+      if (!brush._burntOutlineDone && effOpts.burntOutline !== 'off' && burntOutlineCandidate(brush, effOpts)) return false;
+      if (brush.dualTip && (effOpts.embedSubTip || brush._nativeDualFromBru)) return false;
+      if (nativeBruMainBitmapRequested(brush, effOpts, bruBuiltinMainRef(brush))) return false;
+      return rawBrushUnchanged(brush, effOpts);
+    }
+
     function makeBruPack(brushList, opts) {
       return util.withPixelHashCache(function () {
       opts = opts || {};
       brushList = expandBurntOutlineVariants(brushList, opts);
       const native = nativeBruPack(brushList, opts);
       if (native) return native;
-      if (brushList.length === 1 && !opts.bruGrouping && !opts.bruGroupPrefixes && !brushList[0]._bruLayout) {
-        const only = makeBru(brushList[0], opts);
-        if (only.passthrough) return { bytes: only.bytes, count: 1, meta: null, passthrough: true };
+      if (brushList.length === 1 && !opts.bruGrouping && !opts.bruGroupPrefixes && !brushList[0]._bruLayout &&
+          canSingleBruPassthrough(brushList[0], opts)) {
+        return { bytes: new Uint8Array(brushList[0]._rawBru), count: 1, meta: null, passthrough: true };
       }
       const ctx = bruPackContext(brushList, opts);
       brushList.forEach(function (brush, i) { bruPackAddItem(ctx, brushList, brush, i); });
@@ -891,13 +1451,19 @@
         if (native) return native;
       }
       if (brushList.length === 1 && !opts.bruGrouping && !opts.bruGroupPrefixes && !brushList[0]._bruLayout) {
-        /* 单支也走异步：那一次同步重活最长（2048² 纹理烘焙），不让出的话取消照样点不到 */
-        const only = util.withPixelHashCache(function () { return makeBru(brushList[0], opts); }, exportCache);
-        if (only.passthrough) return { bytes: only.bytes, count: 1, meta: null, passthrough: true };
+        /* 单支也走异步：先让出线程并检查取消，再决定走原生透传还是单次转换，避免吞取消、双次转换或进度条卡 0% */
         await yieldTick();
         if (hooks.shouldAbort && hooks.shouldAbort()) throw abortError();
+        const canPass = util.withPixelHashCache(function () { return canSingleBruPassthrough(brushList[0], opts); }, exportCache);
+        if (canPass) {
+          if (hooks.onBrush) hooks.onBrush(0, 1);
+          return { bytes: new Uint8Array(brushList[0]._rawBru), count: 1, meta: null, passthrough: true };
+        }
         const ctxOne = bruPackContext(brushList, opts);
         util.withPixelHashCache(function () { bruPackAddItem(ctxOne, brushList, brushList[0], 0); }, exportCache);
+        if (hooks.onBrush) hooks.onBrush(0, 1);
+        await yieldTick();
+        if (hooks.shouldAbort && hooks.shouldAbort()) throw abortError();
         return bruPackFinalize(ctxOne, brushList);
       }
       const ctx = bruPackContext(brushList, opts);
@@ -913,7 +1479,7 @@
     }
 
     return {
-      dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, resolveDualInfo,
+      dualNeedsPair, autoAbrEmbedded, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, resolveDualInfo,
       buildBruDualPairBrushes, makeBruDualPair,
       makeBruEmbedded, burntOutlineCandidate, nativeDualBorderCandidate, expandBurntOutlineVariants,
       applyBurntOutline, planBruGrouping, guardedPackOrigins, brushGroupPath, groupBrushBuckets,

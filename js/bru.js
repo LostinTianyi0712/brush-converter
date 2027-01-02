@@ -89,10 +89,11 @@
      新增已知字段后请同步更新此表（extract.js 可重新生成）；漏了也不会写坏——buildMetadata
      会跳过本次已写出的字段号，不会重复。 */
   const BRU_KNOWN_FIELDS = new Set([
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
     28, 29, 30, 31, 32, 33, 35, 36, 37, 41, 42, 43, 44, 47, 49, 50, 51, 56, 57, 58, 59, 60, 61, 62, 63, 64,
-    65, 67, 74, 77, 78, 79, 80, 81, 82, 83, 84, 87, 90, 92, 93, 94, 95, 96, 97, 99, 100, 101, 103,
-    104, 105, 106, 107, 108, 109, 115, 117, 119, 120, 121, 122, 123, 125, 126, 127, 129, 130, 134, 135, 136, 137, 138, 139, 158
+    65, 66, 67, 74, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 90, 92, 93, 94, 95, 96, 97, 99, 100, 101, 103,
+    104, 105, 106, 107, 108, 109, 115, 117, 118, 119, 120, 121, 122, 123, 125, 126, 127, 129, 130, 131, 132,
+    134, 135, 136, 137, 138, 139, 143, 144, 145, 156, 157, 158, 159, 160, 161, 162, 163
   ]);
 
   // The engine distinguishes missing fields from explicit defaults on
@@ -402,7 +403,7 @@
       if (pressure.brightness) parts.push(u8arr(fF32(113, pressure.brightness)));
       if (pressure.secondary) parts.push(u8arr(fF32(114, pressure.secondary)));
     }
-    parts.push(u8arr(fVarint(79, 1)));                          // TAPEREFFECT
+    if (b.bruTaperEffect === true || (b.bruTaperEffect !== false && !absent.has(79))) parts.push(u8arr(fVarint(79, 1))); // TAPEREFFECT (3.5.0 标定：锥度尾部动效)
     const smoothing = b.smoothingStrength === undefined ? 0.2 : Math.max(0, Math.min(1, b.smoothingStrength));
     if (!absent.has(80) && (!omitted.has(80) || Math.fround(smoothing) !== Math.fround(0.2))) parts.push(u8arr(fF32(80, smoothing))); // SMOOTHSTRENGTH
     if (b.bruUuid || b.bruDualRefUuid) {
@@ -442,13 +443,11 @@
           u8arr(fBytes(4, iconPath)), u8arr(fVarint(5, 1)), encodeFields(tail)
         ]);
         parts.push(u8arr(fBytes(121, msg)));
-        // 真实双笔刷文件里还有 f87 / f158，一并写入（经验值，来自样本）
         /* 【第230轮】BRU 源带着数字枚举（f122 原值）时直接用，别再经名字表绕一圈：
            Procreate 侧的 dualBlendMode 是它自己的下标，绕过去会把 12=linearHeight 写成 0。 */
         /* 【第232轮·field-matrix】源里带 f87（实测 −1 的 10 字节 varint）时原样写回，
            替代经验常数 9629115——双笔源里有 f87 的 13 支此前全部 VALUE 失真。 */
         if (!absent.has(87)) parts.push(u8arr(b._bruF87Raw || fVarint(87, 9629115)));
-        if (!absent.has(158)) parts.push(u8arr(fF32(158, 90)));
       }
     }
     /* 【第232轮】非双笔但源里带 f87 的笔刷（eye 等 93 支，值 −1）：原样写回。 */
@@ -491,6 +490,69 @@
        s3c→s4 出现 `f138: — → -1`。面板 100%（默认）时值为 0，App 省略不写。 */
     if (sizeInfluence < -1e-6) parts.push(u8arr(fF32(138, sizeInfluence))); // SIZEPRESSUREINFLUENCE
     if (flowInfluence < -1e-6) parts.push(u8arr(fF32(139, flowInfluence))); // FLOWPRESSUREINFLUENCE
+    /* 画世界 Pro 3.5.0 单变量实测标定字段（2026-12-30）：
+       f15 不透明度随机 / f66 圆度方向(1=水平) / f85 绘画光标 / f86 悬停光标 / f118 颜色压力最小压力 /
+       f124 不透明度平滑关闭(1=关) / f128 新版引擎(1=新版) / f131 纹理随机偏移 / f132 纹理旋转(度) /
+       f143 纹理笔尖中心采样 / f144 拖动偏移 / f145 纹理每条线随机 / f155 形状辅助色 / f156 丝带 /
+       f157 倾斜开关 / f158 倾斜触发角((90-UI)*2/3, 0..60) / f159 倾斜不透明度 / f160 倾斜渐变 /
+       f161 倾斜扩散 / f162 倾斜大小 / repeated f163 压力曲线({f1:x, f2:y} in 0..100) */
+    if ((b.opacityJitterPct || 0) > 0) parts.push(u8arr(fF32(15, Math.max(0, Math.min(1, b.opacityJitterPct / 100)))));
+    if (b.bruRoundnessHoriz === true) parts.push(u8arr(fVarint(66, 1)));
+    if (Number.isFinite(b.bruPaintCursor) && b.bruPaintCursor >= 1) parts.push(u8arr(fVarint(85, Math.max(1, Math.min(3, Math.round(b.bruPaintCursor))))));
+    if (Number.isFinite(b.bruHoverCursor) && b.bruHoverCursor >= 1) parts.push(u8arr(fVarint(86, Math.max(1, Math.min(3, Math.round(b.bruHoverCursor))))));
+    if (Number.isFinite(b.bruColorMinPressure) && b.bruColorMinPressure > 1e-6) parts.push(u8arr(fF32(118, Math.max(0, Math.min(1, b.bruColorMinPressure)))));
+    if (b.bruOpacitySmooth === false) parts.push(u8arr(fVarint(124, 1)));
+    if (b.bruEngineNew === true) parts.push(u8arr(fVarint(128, 1)));
+    if (Number.isFinite(b.bruTexRandOffsetPct) && b.bruTexRandOffsetPct > 1e-6) parts.push(u8arr(fF32(131, Math.max(0, Math.min(1, b.bruTexRandOffsetPct / 100)))));
+    const texRotDeg = Number.isFinite(b.bruTextureRotationDeg)
+      ? ((b.bruTextureRotationDeg % 360) + 360) % 360
+      : (Number.isFinite(b.textureRotation) && Math.abs(b.textureRotation) > 1e-6
+          ? (((b.textureRotation * 180 / Math.PI) % 360) + 360) % 360 : 0);
+    if (texRotDeg > 1e-4 && texRotDeg < 359.9999) parts.push(u8arr(fF32(132, texRotDeg)));
+    if (b.bruTexSampleCenter === true) parts.push(u8arr(fVarint(143, 1)));
+    if (Number.isFinite(b.bruTexDragOffsetPct) && b.bruTexDragOffsetPct > 0) {
+      // 3.5.0 exports integer slider values in float32 steps of 0.01.
+      // Preserve noninteger percentages decoded from native floats.
+      const pct = Math.min(100, b.bruTexDragOffsetPct);
+      parts.push(u8arr(fF32(144, Number.isInteger(pct) ? pct * Math.fround(0.01) : pct / 100)));
+    }
+    if (b.bruTexRandOffsetPerStroke === true) parts.push(u8arr(fVarint(145, 1)));
+    if (b.bruShapeSecondaryColor === true) parts.push(u8arr(fVarint(155, 1)));
+    if (b.bruRibbon === true) parts.push(u8arr(fVarint(156, 1)));
+    if (b.bruTiltOn === true) parts.push(u8arr(fVarint(157, 1)));
+    let tiltRaw = b._bruRawTiltAngle;
+    if (!Number.isFinite(tiltRaw)) {
+      const deg = Number.isFinite(b.bruTiltAngleDeg) ? b.bruTiltAngleDeg : b.tiltAngleDeg;
+      tiltRaw = Number.isFinite(deg) ? Math.max(0, Math.min(60, (90 - deg) / 1.5)) : 0;
+      // UI truncates degrees. If float32 rounded the inverse up, the label can
+      // lose one degree. Step down one positive float, only for new integer angles.
+      if (Number.isInteger(deg) && Math.fround(tiltRaw) > tiltRaw) {
+        const value = new Float32Array([tiltRaw]);
+        new Uint32Array(value.buffer)[0]--;
+        tiltRaw = value[0];
+      }
+    }
+    if (tiltRaw > 0) parts.push(u8arr(fF32(158, tiltRaw)));
+    if (Number.isFinite(b.bruTiltOpacity) && b.bruTiltOpacity > 1e-6) parts.push(u8arr(fF32(159, Math.max(0, Math.min(1, b.bruTiltOpacity)))));
+    if (Number.isFinite(b.bruTiltGradation) && b.bruTiltGradation > 1e-6) parts.push(u8arr(fF32(160, Math.max(0, Math.min(1, b.bruTiltGradation)))));
+    if (Number.isFinite(b.bruTiltSpread) && b.bruTiltSpread > 1e-6) parts.push(u8arr(fF32(161, Math.max(0, Math.min(1, b.bruTiltSpread)))));
+    if (Number.isFinite(b.bruTiltSize) && b.bruTiltSize > 1e-6) parts.push(u8arr(fF32(162, Math.max(0, Math.min(1, b.bruTiltSize)))));
+    const rawCurve = Array.isArray(b.bruPressureCurve) && b.bruPressureCurve.length >= 2 ? b.bruPressureCurve : null;
+    if (rawCurve) {
+      const isIdentity = rawCurve.length === 2 &&
+        Math.abs(rawCurve[0].x) < 1e-4 && Math.abs(rawCurve[0].y) < 1e-4 &&
+        Math.abs(rawCurve[1].x - 100) < 1e-4 && Math.abs(rawCurve[1].y - 100) < 1e-4;
+      if (!isIdentity) {
+        for (const pt of rawCurve) {
+          const px = Math.max(0, Math.min(100, Number(pt.x) || 0));
+          const py = Math.max(0, Math.min(100, Number(pt.y) || 0));
+          const ptParts = [];
+          if (px > 1e-6) ptParts.push(u8arr(fF32(1, px)));
+          if (py > 1e-6) ptParts.push(u8arr(fF32(2, py)));
+          parts.push(u8arr(fBytes(163, ptParts.length ? util.concat(ptParts) : new Uint8Array(0))));
+        }
+      }
+    }
     /* 【第232轮】未知字段原样透传：把 _rawUnknown 里的原始 wire 字节追加到 meta 末尾
        （protobuf 字段无序，App 按字段号取值）。只追加本次构建**没有写过**的字段号——
        某个字段号将来升级为已知时自动停止透传，不会重复写。
@@ -504,6 +566,9 @@
         if (!u || !u.length) continue;
         const it = readFields(u, 0, u.length);
         if (it.length === 1 && it[0].raw && it[0].raw.length === u.length && !written.has(it[0].f)) {
+          if (it[0].f === 124 && b._bruDropF124) continue;
+          if (it[0].f === 128 && b.bruEngineNew === false) continue;
+          if (it[0].f === 155 && b.bruShapeSecondaryColor === false) continue;
           extraBytes.push(u);
         }
       }
@@ -673,25 +738,35 @@
     return util.concat([meta.subarray(0, start), u8arr(fBytes(121, encodeFields(sub))), meta.subarray(start + link.raw.length)]);
   }
 
+  function exactField(fields, id, wire) {
+    const entries = fields.filter(f => f.f === id);
+    return entries.length === 1 && entries[0].w === wire ? entries[0].v : undefined;
+  }
+
+  // A complete numeric nib is meaningful without a shape resource. A
+  // missing/undecodable linked image must never be treated as such a nib.
+  function parameterNib(fields) {
+    if (fields.some(f => f.f === 7 || (f.f === 32 && f.v))) return false;
+    const size = exactField(fields, 8, 5), ratio = exactField(fields, 22, 5);
+    const hardness = exactField(fields, 23, 5);
+    return Number.isFinite(size) && size > 0 && ratio > 0 && ratio <= 1 && hardness >= 0 && hardness <= 1;
+  }
+
   /* 【第298轮】50B 索引头里副笔的四项字段（+0x1d 内置笔尖旗标、+0x21 内置纹理旗标、
      +0x25 副笔尖 PNG 长度、+0x29 副笔纹理 PNG 长度）必须与 f121 子消息的 f6/f7 及尾部 PNG 对应：
      - 之前把「副笔尖 + 副笔纹理」总长全塞进 +0x25、+0x29 置 0，App 导入时按 +0x25 把两张图拼接块
        算 md5 覆盖 DB 的副笔 maskTexPath，且因 +0x29=0 不解出副笔纹理；
      - 副笔用 psN 内置笔尖（如金属勾线01 / 金属亮片04 的 ps22）时，+0x20 置 1、+0x25=0，
        尾部唯一的 PNG 是副笔纹理，长度写进 +0x29。 */
-  function describeRetainedBuiltinSecondary(meta, template) {
+  function describeRetainedSecondary(meta, template) {
     if (!template || !template.length) return null;
     function exactFields(raw) {
       const fields = readFields(raw, 0, raw.length);
       const tail = fields[fields.length - 1];
       return tail && tail.raw.byteOffset + tail.raw.length === raw.byteOffset + raw.length ? fields : [];
     }
-    function exactField(fields, id, wire) {
-      const entries = fields.filter(f => f.f === id);
-      return entries.length === 1 && entries[0].w === wire ? entries[0].v : undefined;
-    }
-    function builtinIds(raw) {
-      const fields = exactFields(raw), shape = exactField(fields, 7, 2), grain = exactField(fields, 6, 2);
+    function builtinIds(fields) {
+      const shape = exactField(fields, 7, 2), grain = exactField(fields, 6, 2);
       if (!shape || !grain) return null;
       const tip = util.utf8Decode(shape).replace(/\u0000+$/, '');
       const tex = util.utf8Decode(grain).replace(/\u0000+$/, '');
@@ -699,9 +774,15 @@
     }
     const top = exactFields(meta), link = exactField(top, 121, 2);
     if (!link || exactField(top, 119, 0) !== 1) return null;
+    // A parameter-only f121 still needs the active sub-brush directory
+    // entry, with neither a built-in flag nor an appended image.
+    const original = exactFields(template), output = exactFields(link);
+    const plain = fields => !fields.some(f => f.f === 6 || f.f === 28 || f.f === 31) && parameterNib(fields);
+    if (plain(original) && plain(output))
+      return { builtinTip: false, builtinTex: false, shapeLen: 0, grainLen: 0 };
     // Native active BRU layers with a builtin tip and texture can have
     // no trailing PNG at all. The descriptor must still mark both assets.
-    const previous = builtinIds(template), written = builtinIds(link);
+    const previous = builtinIds(original), written = builtinIds(output);
     if (!previous || !written || previous.tip !== written.tip || previous.tex !== written.tex) return null;
     return { builtinTip: true, builtinTex: true, shapeLen: 0, grainLen: 0 };
   }
@@ -818,7 +899,7 @@
     const embedded = brush.embeddedSubPng && brush.embeddedSubPng.length ? brush.embeddedSubPng : null;
     const sub = brush.bruDualSubBrush;
     const hasMaterialSecondary = !!(embedded || (sub && (sub.noShape || sub.bruBuiltinTipRef)));
-    const retainedSecondary = hasMaterialSecondary ? null : describeRetainedBuiltinSecondary(meta, brush.bruLinkTemplate);
+    const retainedSecondary = hasMaterialSecondary ? null : describeRetainedSecondary(meta, brush.bruLinkTemplate);
     const hasSecondary = hasMaterialSecondary || !!retainedSecondary;
     /* 【第231轮】noShape 也能带纹理段：楠.bru「眼睛」的原生布局就是「无笔尖图 + f6 纹理像素」
        （rec+0x52=0、imgLen=0、texLen=实长，实测 _probe/verify230）。此前 `!noShape &&`
@@ -895,7 +976,7 @@
       const embedded = b.embeddedSubPng || new Uint8Array(0);
       const sub = b.bruDualSubBrush || b.dualSubBrush;
       const hasMaterialSecondary = !!(embedded.length || (sub && (sub.noShape || sub.bruBuiltinTipRef)));
-      const retainedSecondary = hasMaterialSecondary ? null : describeRetainedBuiltinSecondary(meta, b.bruLinkTemplate);
+      const retainedSecondary = hasMaterialSecondary ? null : describeRetainedSecondary(meta, b.bruLinkTemplate);
       const hasSecondary = hasMaterialSecondary || !!retainedSecondary;
       const texture = b.bruTextureBytes || new Uint8Array(0);
       const builtinTexture = b.hasTexture && b.texAssetId && !texture.length;
@@ -1254,9 +1335,9 @@
          时 App 不生效，所以关掉 f61 就当 0，避免把惰性字段当成真的副色动态。 */
       const colorFgBg = colorDynOn ? Math.max(0, Math.min(1, num(o[109], 0))) : 0;
       // The native colour-pressure switch (f110) is independent of random
-      // colour (f61). f124 alone enables secondary colour, never dormant HSV.
+      // colour (f61) and opacity smoothing (f124).
       // Keep all raw fields for disabled controls and lossless native edits.
-      const pressureColor = f => (o[110] || (f === 114 && o[124]))
+      const pressureColor = f => o[110]
         ? Math.max(0, Math.min(1, num(o[f], 0))) || undefined : undefined;
       const smoothingStrength = num(o[80], 0.2);                      // 平滑强度（f80）
       // 画世界Pro 3.0：f120=本笔刷uuid；f121 field2=包ID，field3及后续字段为副笔参数。
@@ -1387,7 +1468,7 @@
         // Native v8/proto31 off omits f115 while leaving f19 stale. Normalize
         // bruRotationMode to 0 so in-memory edits to 1 are detected cleanly;
         // _bruModernRotationOff still preserves omission of f115 when untouched.
-        bruRotationMode: (version === 8 && o[37] === 31 && o[115] === undefined) ? 0 : Math.max(0, Math.min(4, Math.round(num(o[115], o[19] ? 1 : 0)))),
+        bruRotationMode: (version === 8 && o[37] === 31 && o[115] === undefined) ? 0 : Math.max(0, Math.min(5, Math.round(num(o[115], o[19] ? 1 : 0)))),
         _bruModernRotationOff: version === 8 && o[37] === 31 && o[115] === undefined,
         roundness: roundnessPct,
         roundnessJitterPct: o[130] === undefined ? 0 : Math.max(0, Math.min(100, num(o[130], 0) * 100)),
@@ -1491,7 +1572,11 @@
           if (typeof v === 'string') return v;
           try { return util.utf8Decode(v); } catch (e) { return ''; }
         })(o[7]),
-        bruProceduralTip: !tip && !o[31] && !(o[7] && o[7].length),
+        // Native v8 can keep USESHAPE checked on an image-free nib.
+        // Repacking can produce v7. Require an explicit empty slot and no f7.
+        bruProceduralTip: !tip && !(o[7] && o[7].length) && (!o[31] ||
+          ((version === 7 || version === 8) && completeMeta && !!subHeader?.noMainImage &&
+            exactField(fields, 31, 0) === 1 && parameterNib(fields))),
         bruShapeInverted: !!o[32],
         /* 【第289轮】f41：笔尖页「笔尖」下拉是否为「方形笔触」。读出来才能往返原样写回。 */
         bruSquareTip: !!o[41],
@@ -1503,6 +1588,58 @@
          brushset 往返回来就只能按 sizePx×minSizeRatio 重算（真机落库 smallWidth 5/7/6 → 87.45/34.47/43.45）。
          读出来不会改直接转换的输出：写侧只在「源值优先」时才用它（`_bruNativeSmallWidthFromSource`）。 */
       if (Number.isFinite(o[9]) && o[9] >= 0) brush._bruNativeSmallWidth = o[9];
+      // 画世界 Pro 3.5.0 实测标定字段读取（保持缺省为 undefined，避免影响既有基线）
+      if (o[15] !== undefined) brush.opacityJitterPct = Math.max(0, Math.min(100, num(o[15], 0) * 100));
+      if (o[66] !== undefined) brush.bruRoundnessHoriz = !!o[66];
+      if (o[79] !== undefined || (version === 8 && o[37] === 31 && completeMeta)) brush.bruTaperEffect = !!o[79];
+      if (o[85] !== undefined) brush.bruPaintCursor = Math.max(0, Math.min(3, Math.round(num(o[85], 0))));
+      if (o[86] !== undefined) brush.bruHoverCursor = Math.max(0, Math.min(3, Math.round(num(o[86], 0))));
+      if (o[118] !== undefined) brush.bruColorMinPressure = Math.max(0, Math.min(1, num(o[118], 0)));
+      if (o[124] !== undefined) brush.bruOpacitySmooth = !o[124];
+      if (o[128] !== undefined) brush.bruEngineNew = !!o[128];
+      if (o[131] !== undefined) brush.bruTexRandOffsetPct = Math.max(0, Math.min(100, num(o[131], 0) * 100));
+      if (o[132] !== undefined) {
+        const rotDeg = ((num(o[132], 0) % 360) + 360) % 360;
+        brush.bruTextureRotationDeg = rotDeg;
+        brush.textureRotation = rotDeg * Math.PI / 180;
+      }
+      if (o[143] !== undefined) brush.bruTexSampleCenter = !!o[143];
+      if (o[144] !== undefined) brush.bruTexDragOffsetPct = Math.max(0, Math.min(100, num(o[144], 0) * 100));
+      if (o[145] !== undefined) brush.bruTexRandOffsetPerStroke = !!o[145];
+      if (o[155] !== undefined) brush.bruShapeSecondaryColor = !!o[155];
+      if (o[156] !== undefined) brush.bruRibbon = !!o[156];
+      if (o[157] !== undefined) brush.bruTiltOn = !!o[157];
+      if (o[158] !== undefined && Number.isFinite(o[158])) {
+        brush._bruRawTiltAngle = o[158];
+        brush.bruTiltAngleDeg = Math.max(0, Math.min(90, 90 - 1.5 * o[158]));
+      }
+      if (o[159] !== undefined) brush.bruTiltOpacity = Math.max(0, Math.min(1, num(o[159], 0)));
+      if (o[160] !== undefined) brush.bruTiltGradation = Math.max(0, Math.min(1, num(o[160], 0)));
+      if (o[161] !== undefined) brush.bruTiltSpread = Math.max(0, Math.min(1, num(o[161], 0)));
+      if (o[162] !== undefined) brush.bruTiltSize = Math.max(0, Math.min(1, num(o[162], 0)));
+      if (o[157]) {
+        if (brush.bruTiltAngleDeg === undefined) brush.bruTiltAngleDeg = 90;
+        brush.tiltAngleDeg = brush.bruTiltAngleDeg;
+        if (brush.bruTiltOpacity > 0) brush.tiltOpacityDyn = brush.bruTiltOpacity;
+        if (brush.bruTiltGradation > 0) brush.tiltGradationDyn = brush.bruTiltGradation;
+        if (brush.bruTiltSpread > 0) brush.tiltSpreadDyn = brush.bruTiltSpread;
+        if (brush.bruTiltSize > 0) brush.tiltSizeDyn = brush.bruTiltSize;
+      }
+      const f163Items = fields.filter(it => it.f === 163 && it.w === 2 && it.v instanceof Uint8Array);
+      if (f163Items.length >= 2) {
+        const pts100 = [];
+        for (const it of f163Items) {
+          const po = it.v.length ? fieldsToObj(readFields(it.v, 0, it.v.length)) : {};
+          const px = Math.max(0, Math.min(100, num(po[1], 0)));
+          const py = Math.max(0, Math.min(100, num(po[2], 0)));
+          pts100.push({ x: px, y: py });
+        }
+        brush.bruPressureCurve = pts100;
+        brush._rawBruPressureCurve = pts100.map(pt => ({ x: pt.x, y: pt.y }));
+        const isLinear = pts100.length === 2 && Math.abs(pts100[0].x) < 1e-4 && Math.abs(pts100[0].y) < 1e-4 &&
+          Math.abs(pts100[1].x - 100) < 1e-4 && Math.abs(pts100[1].y - 100) < 1e-4;
+        if (!isLinear) brush.pressureCurve = pts100.map(pt => ({ x: pt.x / 100, y: pt.y / 100 }));
+      }
       if (!tip && (brush.bruProceduralTip || brush.oldTexId)) {
         brush._bruProceduralOmissions = NATIVE_TIP_DEFAULT_FIELDS.filter(field => o[field] === undefined);
       }
@@ -1521,8 +1658,25 @@
       // The same-format writer can still honor an explicit smoothing edit.
       if (embeddedMeta && completeMeta && !fields.some(f => f.f === 80)) brush._bruAbsentFields = [80];
       if (rawTipPng) brush._rawTipPng = rawTipPng;
+      // Keep native v8 spacing evidence for linked layers too. A BRU
+      // generated from another program may use the legacy projection.
+      if (version === 8 && completeMeta && nativeSpacingFormula === 1 &&
+          ((o[128] === 1 && o[146] === 1) || o[155] === 1))
+        brush._bruShortStamp = true;
+      if (version === 8 && completeMeta && rawTipPng && tip?.rgba && o[155] === 1 &&
+          !brush.bruShapeInverted && !brush.bruShapeRgbOpacity &&
+          !brush.hasTexture && !brush.bruDualEnabled && !brush.colorDynamicsOn &&
+          !brush.smudgeOn && !brush.wetEdgesOn)
+        brush._bruRgbStamp = util.brushFingerprint({tip});
       if (textureBytes) brush._rawBruTexture = textureBytes;
       if (grainRgba) brush._grainRgba = grainRgba;
+      const burnPair = brush.bruTextureBlendMode === 14 && brush.bruDualBlendMode === 3;
+      if (grainRgba && brush.bruProceduralTip && (brush.textureInverted || burnPair) && brush.bruTexturePerTip)
+        brush._bruPaperState = util.brushFingerprint({paper:grainRgba});
+      // Snapshot decoded pixels only for an embedded, fixed canvas texture.
+      if (version === 8 && completeMeta && grainRgba && textureBytes && o[99] === 1 &&
+          brush.hasTexture && brush.bruTextureBlendMode === 0 && !brush.textureDepth)
+        brush._bruFixedPaperPixels = util.brushFingerprint({paper:grainRgba});
       if (subHeader && subHeader.hasSub && (subHeader.shapeLen === 0 || subHeader.shapeLen === 0xffffffff) &&
           (subHeader.builtinTip || (subHeader.grainLen > 0 && subHeader.grainLen !== 0xffffffff))) {
         brush._subBuiltinTip = !!subHeader.builtinTip;
@@ -1555,6 +1709,11 @@
         }
         if (unknownFields.length) brush._rawUnknown = unknownFields;
       }
+      if (version === 8 && completeMeta && brush.bruShapeRgbOpacity && brush.tip?.rgba &&
+          brush.dualTip?.rgba && brush.dualBlendMode === 'normal' && !brush.hasTexture)
+        brush._bruTintPair = util.brushFingerprint({tip:brush.tip,dualTip:brush.dualTip});
+      if (burnPair && brush._bruPaperState && brush.dualTip?.rgba)
+        brush._bruBurnSub = util.brushFingerprint({tip:brush.dualTip});
       brushes.push(brush);
       const parsed = brushes[brushes.length - 1];
       parsed._rawState = {};
@@ -1606,14 +1765,18 @@
     const firstTexSize = firstTextureLen === 0xffffffff ? 0 : firstTextureLen;
     let pos = BODY_START + firstMetaLen + firstTipSize + firstTexSize;
     if (firstMetaLen > 0 && BODY_START + firstMetaLen <= bytes.length) {
+      const mainFlag = util.u32(bytes, rec + 0x52);
       const firstSubHdr = {
+        noMainImage: firstEnd >= pos && firstEnd <= bytes.length &&
+          ((mainFlag === 0 && firstImgLen === 0) ||
+           (mainFlag === 1 && firstImgLen === 0xffffffff && firstTextureLen === 0xffffffff &&
+            util.u32(bytes, rec + 0x5a) === 0xffffffff)),
         hasSub: bytes[rec + 0x6a] === 1,
         builtinTip: util.u32(bytes, rec + 0x6b) === 1,
         shapeLen: util.u32(bytes, rec + 0x73),
         grainLen: util.u32(bytes, rec + 0x77)
       };
-      const builtinMain = firstTipSize === 0 && firstEnd >= pos && firstEnd <= bytes.length &&
-        util.u32(bytes, rec + 0x52) === 1;
+      const builtinMain = firstTipSize === 0 && firstEnd >= pos && firstEnd <= bytes.length && mainFlag === 1;
       pushBrush(BODY_START, BODY_START + firstMetaLen, BODY_START + firstMetaLen,
         Math.min(bytes.length, BODY_START + firstMetaLen + firstTipSize),
         undefined, Math.min(bytes.length, firstEnd || bytes.length), firstTexSize, firstSubHdr, builtinMain);
@@ -1658,6 +1821,7 @@
       const validEnd = endOff >= expectEnd && endOff <= bytes.length;
       if (!validEnd) endOff = expectEnd;
       const subHdr = {
+        noMainImage: validEnd && img1Len === 0 && util.u32(bytes, pos) === 0,
         hasSub: bytes[pos + 0x1c] === 1,
         builtinTip: util.u32(bytes, pos + 0x1d) === 1,
         shapeLen: util.u32(bytes, pos + 0x25),
@@ -1685,6 +1849,8 @@
   }
 
   function resolveDualLinks(brushes, warnings, decodeTemplate) {
+    // Resolve links after every standalone brush is available. f121 embeds the
+    // secondary settings; field2 is a package ID, not a secondary brush UUID.
     brushes.slice().forEach(function (primary) {
       if (!primary.bruLinkTemplate) return;
       const embedded = decodeTemplate(primary.bruLinkTemplate);
@@ -1697,6 +1863,8 @@
       const subTipEntry = (primary.embeddedTips && primary.embeddedTips.find(function (t) { return !t.isSubGrain; })) || null;
       const embeddedTip = subTipEntry || primary.dualTip || null;
       const sub = Object.assign({}, linked || {}, embedded, {
+        // Record-local embedded pixels are authoritative; a same-named brush
+        // elsewhere in the pack must not replace them.
         tip: embeddedTip || (linked ? linked.tip : null), dualOn: false, dualTip: undefined,
         bruDualRefUuid: null, bruLinkTemplate: null, _rawMeta: undefined
       });
@@ -1717,7 +1885,8 @@
     });
   }
 
-  /* Streaming Blob/File parser for large (>1GB) .bru brush packs. */
+  /* Streaming Blob/File parser for large (>1GB) .bru brush packs.
+     Reads one brush record at a time via Blob.slice(), reusing parseBru() per record. */
   async function parseBlobAsync(blob, opts) {
     opts = opts || {};
     const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : function () {};
@@ -1745,8 +1914,11 @@
     function makeSingleHead(baseHead, idx50, payloadLen, builtinMain) {
       const h = new Uint8Array(BODY_START);
       h.set(baseHead.subarray(0, 22), 0);
-      if (idx50) h.set(idx50, 100);
-      else h.set(baseHead.subarray(100, BODY_START), 100);
+      if (idx50) {
+        h.set(idx50, 100);
+      } else {
+        h.set(baseHead.subarray(100, BODY_START), 100);
+      }
       const dv = new DataView(h.buffer);
       dv.setUint32(10, BODY_START + payloadLen, false);
       dv.setUint32(14, 1, false);
@@ -1832,6 +2004,7 @@
     });
 
     const result = { version, totalSize, count: count || brushes.length, brushes, warnings };
+    // Stream-read trailing HSJGRP01 group metadata without loading the full file
     if (fileSize >= 38 && util.ascii(head, 22, 8) === GROUP_MARK) {
       const gStart = util.u32(head, 30), gLen = util.u32(head, 34);
       const validHeader = version === 8 && util.u32(head, 18) === 1 && totalSize === fileSize &&

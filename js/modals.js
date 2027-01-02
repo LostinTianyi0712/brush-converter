@@ -13,9 +13,71 @@
       'GitHub：<a href="https://github.com/LostinTianyi0712" target="_blank" rel="noopener">LostinTianyi0712</a><br>' +
       'QQ：<b>941034827</b><br>' +
       '如付费获取，请联系商家退款。</div>' +
-      '<div class="modal-thanks">特别感谢：<a href="https://github.com/tohsakarat/Brush-Converter" target="_blank" rel="noopener">tohsakarat / Brush-Converter</a>（提供了 PS6 文件格式规范与 ABR 参数解析参考，本项目仅参考其公开规范与思路，未使用其代码）</div>' +
+      '<div class="modal-extra" data-notice-extra>' +
+        '<div class="modal-extra-tools">' +
+          '<button type="button" class="btn ghost" data-notice-action="glossary">名词解释</button>' +
+          '<button type="button" class="btn ghost" data-notice-action="log">导出日志</button>' +
+        '</div>' +
+        '<div class="modal-extra-legal" data-notice-legal></div>' +
+      '</div>' +
       '<div class="modal-note">此公告仅在第一次打开时显示，之后可在页面底部点「公告」再次查看。</div>' +
       '<div class="modal-actions"><button type="button" data-close>我知道了</button></div>';
+  }
+
+  function attachNoticeExtras(doc, card) {
+    const legal = card && typeof card.querySelector === 'function' ? card.querySelector('[data-notice-legal]') : null;
+    if (legal && typeof doc.getElementById === 'function' && typeof doc.createElement === 'function') {
+      [
+        ['mitLicense', 'MITNC-1.1 协议'],
+        ['thirdPartyLicense', '第三方声明与素材说明']
+      ].forEach(function (pair) {
+        const src = doc.getElementById(pair[0]);
+        if (!src) return;
+        const details = doc.createElement('details');
+        details.className = 'license-notice';
+        const summary = doc.createElement('summary');
+        summary.textContent = pair[1];
+        const pre = doc.createElement('pre');
+        pre.tabIndex = 0;
+        pre.textContent = src.textContent;
+        details.appendChild(summary);
+        details.appendChild(pre);
+        legal.appendChild(details);
+      });
+    }
+    if (card && typeof card.addEventListener === 'function') {
+      card.addEventListener('click', function (e) {
+        const btn = e && e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-notice-action]') : null;
+        if (!btn || typeof doc.getElementById !== 'function') return;
+        const act = btn.getAttribute('data-notice-action');
+        const target = doc.getElementById(act === 'glossary' ? 'btnGlossary' : 'btnLog');
+        if (target && !target.disabled && typeof target.click === 'function') target.click();
+      });
+    }
+  }
+
+  function bindModalClose(doc, back, onClose) {
+    let closed = false;
+    function onKey(e) {
+      if (back.isConnected === false) { close(); return; }
+      if (e && e.key === 'Escape') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        close();
+      }
+    }
+    function close() {
+      if (closed) return;
+      closed = true;
+      if (doc && typeof doc.removeEventListener === 'function') doc.removeEventListener('keydown', onKey);
+      if (typeof onClose === 'function') onClose();
+      back.remove();
+    }
+    back._closeModal = close;
+    if (doc && typeof doc.addEventListener === 'function') doc.addEventListener('keydown', onKey);
+    back.addEventListener('click', function (e) {
+      if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) close();
+    });
+    return close;
   }
 
   function showNoticeModal(deps) {
@@ -23,21 +85,19 @@
     const storage = (deps && deps.localStorage) || (typeof localStorage !== 'undefined' ? localStorage : null);
     if (!doc) return;
     const old = doc.querySelector('.modal-backdrop');
-    if (old) old.remove();
+    if (old) { if (typeof old._closeModal === 'function') old._closeModal(); else old.remove(); }
     const back = doc.createElement('div');
     back.className = 'modal-backdrop';
     const card = doc.createElement('div');
     card.className = 'modal-card';
     card.innerHTML = noticeHtml();
+    attachNoticeExtras(doc, card);
     const quark = root.BCApp?.updateUi?.PAN_URLS?.quark;
     if (quark) card.querySelector('[data-quark-download]').href = quark;
     back.appendChild(card);
     doc.body.appendChild(back);
-    back.addEventListener('click', function (e) {
-      if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) {
-        try { if (storage) storage.setItem(NOTICE_KEY, '1'); } catch (err) { /* ignore */ }
-        back.remove();
-      }
+    bindModalClose(doc, back, function () {
+      try { if (storage) storage.setItem(NOTICE_KEY, '1'); } catch (err) { /* ignore */ }
     });
   }
 
@@ -67,7 +127,7 @@
     const doc = (deps && deps.document) || (typeof document !== 'undefined' ? document : null);
     if (!doc) return;
     const old = doc.querySelector('.modal-backdrop');
-    if (old) old.remove();
+    if (old) { if (typeof old._closeModal === 'function') old._closeModal(); else old.remove(); }
     const back = doc.createElement('div');
     back.className = 'modal-backdrop';
     const card = doc.createElement('div');
@@ -75,9 +135,7 @@
     card.innerHTML = html;
     back.appendChild(card);
     doc.body.appendChild(back);
-    back.addEventListener('click', function (e) {
-      if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) back.remove();
-    });
+    bindModalClose(doc, back);
   }
 
   /* 底部「名词解释」与「赞赏码」弹窗（与公告并列，点开查看） */
@@ -112,7 +170,7 @@
           '<h2>赞赏作者</h2>' +
           '<div class="reward-modal-box">' +
             '<img src="reward.jpg" alt="微信赞赏码">' +
-            '<p>本工具永久免费开源。如果帮到了你，欢迎微信扫码随缘赞赏支持作者继续维护（完全自愿）。</p>' +
+            '<p>本工具永久免费（MITNC-1.1 协议）。如果帮到了你，欢迎微信扫码随缘赞赏支持作者继续维护（完全自愿）。</p>' +
           '</div>' +
           '<div class="modal-actions"><button type="button" data-close>我知道了</button></div>',
           deps

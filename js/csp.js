@@ -16,8 +16,12 @@
   function isSut(bytes) {
     if (!sqlite.isSqlite(bytes)) return false;
     try {
-      const db = sqlite.read(bytes);
-      return !!(sqlite.getTable(db, 'Variant') || sqlite.getTable(db, 'MaterialFile'));
+      const masterRows = sqlite.readRows(bytes, 1);
+      for (const r of masterRows) {
+        const v = r && r.values;
+        if (v && v[0] === 'table' && (v[1] === 'Variant' || v[1] === 'MaterialFile')) return true;
+      }
+      return false;
     } catch (e) {
       return false;
     }
@@ -31,8 +35,20 @@
     while (pos + 512 <= bytes.length) {
       const nameRaw = util.utf8Decode(bytes.subarray(pos, pos + 100)).replace(/\u0000[\s\S]*$/, '');
       if (!nameRaw) break; // end of archive
-      const sizeOct = util.utf8Decode(bytes.subarray(pos + 124, pos + 136)).replace(/\u0000[\s\S]*$/, '').trim();
-      const size = parseInt(sizeOct, 8) || 0;
+      let fullName = nameRaw;
+      const magic = util.ascii(bytes, pos + 257, 6).replace(/\u0000/g, '');
+      if (magic === 'ustar') {
+        const prefix = util.utf8Decode(bytes.subarray(pos + 345, pos + 500)).replace(/\u0000[\s\S]*$/, '');
+        if (prefix) fullName = prefix + '/' + nameRaw;
+      }
+      let size;
+      if (bytes[pos + 124] & 0x80) {
+        size = bytes[pos + 124] & 0x7f;
+        for (let i = 1; i < 12; i++) size = size * 256 + bytes[pos + 124 + i];
+      } else {
+        const sizeOct = util.utf8Decode(bytes.subarray(pos + 124, pos + 136)).replace(/\u0000[\s\S]*$/, '').trim();
+        size = parseInt(sizeOct, 8) || 0;
+      }
       const type = bytes[pos + 156] || 0x30;
       const dataStart = pos + 512;
       const dataEnd = dataStart + size;
@@ -42,8 +58,9 @@
         const m = /(?:^|\n)\d+ path=([^\n]*)/.exec(body);
         if (m) paxName = m[1];
       } else if (type === 0x30 || type === 0) { // regular file (may still be a directory name ending with /)
-        if (!/\/$/.test(nameRaw)) {
-          files.push({ name: paxName || nameRaw, data: bytes.subarray(dataStart, dataEnd) });
+        const entryName = paxName || fullName;
+        if (!/\/$/.test(entryName)) {
+          files.push({ name: entryName, data: bytes.subarray(dataStart, dataEnd) });
         }
         paxName = null;
       } else {
@@ -152,6 +169,40 @@
      [2]=flags (0x10 = pressure on; 0 = off — every Variant stores a blob even when
      dynamics are off), [3]=minimum percent. Samples: 三角 ok.sut (size 16/57,
      opacity 16/47), SAH_BrushSmear.sut (size 16/20), sample_ceshi2.sut (size 144/10). */
+  // CSP's factory "Fallen leaves" and "Leaves": bit 7 enables
+  // Random and word 6 is its minimum. Pressure is independent (bit 4).
+  // R871: 12 opacity effectors in EditImageTool.todb use the same
+  // 48/240 layout. Some also carry a third curve after the tilt graph.
+  function randomAmount(blob, opacity = false) {
+    if (!(blob instanceof Uint8Array) || blob.length < 48) return;
+    const d = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    const flags = d.getUint32(8), floor = d.getUint32(24);
+    if (d.getUint32(0) !== 48 || d.getUint32(4) !== 240 || floor > 100 ||
+        !(opacity ? [0,16,128,144,192,208] : [0,16,128,144]).includes(flags) ||
+        48 + d.getUint32(32) + d.getUint32(36) + (opacity ? d.getUint32(44) : 0) !== blob.length) return;
+    return flags & 128 ? 100 - floor : 0;
+  }
+
+  // "Rain" has a percent-based size taper. Only interpret a single
+  // active diameter target. Leave distance, velocity and compound targets alone.
+  function sizeTaper(v) {
+    const blob = v.BrushInOutTarget;
+    if (v.BrushInOutType !== 1 || v.BrushInOutBySpeed === 1 ||
+        !(blob instanceof Uint8Array) || blob.length < 24 || blob.length % 12 ||
+        ![v.BrushInRatio, v.BrushOutRatio].every(n => Number.isFinite(n) && n >= 0 && n <= 100)) return;
+    const d = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    if (d.getUint32(0) !== 12 || d.getUint32(8) !== 12 || (d.getUint32(4) + 1) * 12 !== blob.length) return;
+    let found;
+    for (let i = 12; i < blob.length; i += 12) {
+      const on = d.getUint32(i + 4);
+      if (!on) continue;
+      if (found || on !== 1 || d.getUint32(i) !== 1001 || d.getUint32(i + 8) > 100) return;
+      found = {offset:i, blob, amount:(100 - d.getUint32(i + 8)) / 100,
+        inRatio:v.BrushInRatio, outRatio:v.BrushOutRatio, off:!v.BrushUseIn && !v.BrushUseOut};
+    }
+    return found;
+  }
+
   function readEffector(blob) {
     if (!(blob instanceof Uint8Array) || blob.length < 16) return { pressure: false, min: 1 };
     const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
@@ -252,6 +303,16 @@
     new DataView(out.buffer).setUint32(0, 48, false);
     out.set(blob.subarray(44), 48);
     return out;
+  }
+
+  // Parse only the first active pressure record after native validation.
+  // A second, inactive controller can remain in the serialized data.
+  function flowResponse(blob) {
+    if (!blob) return;
+    const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    const floor = dv.getUint32(12, false) / 100;
+    const active = decodePressureGraph(blob.subarray(48,48+dv.getUint32(32, false)));
+    if (active) return active.map(p=>({x:p.x, y:floor+(1-floor)*p.y}));
   }
 
   function encodePressureGraph(points) {
@@ -356,6 +417,94 @@
     return {BrushRotationInSpray:angle, BrushRotationEffectorInSpray:1, BrushRotationRandomInSpray:random};
   }
 
+  // V142 unlinked spray: the area and the individual particle have
+  // independent pixel sizes. Retain the native angle and manual interval
+  // for targets that can position particles, without resizing the source.
+  function fixedSprayGeometry(v, version, sprayAngle) {
+    if (version !== 142 || !sprayAngle || v.BrushUseSpray !== 1 ||
+        v.UseDualBrush !== 1 || v.DualUseSpray !== 0 || v.SyncDualBrushSize !== 0 ||
+        v.BrushUsePatternImage !== 1 || v.DualUsePatternImage !== 1 ||
+        v.BrushRibbon !== 1 || v.BrushSpraySizeSyncBrushSize !== 0 ||
+        v.BrushSprayUseFixedPoint !== 0 || v.BrushAutoIntervalType !== 0 ||
+        v.BrushSizeUnit !== 0 || v.BrushSpraySizeUnit !== 0 || v.DualSizeUnit !== 0 ||
+        v.BrushRotationEffector !== 3 || v.BrushVerticalThicknes !== 0 ||
+        v.BrushPatternReverseHorizontal !== 0 || v.BrushPatternReverseVertical !== 0) return;
+    const neutral = b => b instanceof Uint8Array && b.length === 44 &&
+      util.u32(b,0) === 44 && util.u32(b,4) === 240 && util.u32(b,40) === 100 &&
+      b.subarray(8,40).every(n => n === 0);
+    if (!neutral(v.BrushSpraySizeEffector) || !neutral(v.BrushSprayDensityEffector) ||
+        !neutral(v.BrushIntervalEffector) || !neutral(v.BrushThicknessEffector)) return;
+    const area = v.BrushSize, particle = v.BrushSpraySize, count = v.BrushSprayDensity;
+    const interval = v.BrushInterval;
+    if (![area,particle].every(n => Number.isFinite(n) && n >= 1 && n <= 4000) ||
+        !Number.isInteger(count) || count < 2 || count > 16 ||
+        !Number.isFinite(interval) || interval < .1 || interval > 1000) return;
+    return {area,particle,count,angle:sprayAngle.BrushRotationInSpray,interval};
+  }
+
+  // Photoshop color burn cannot leave ink where the two alpha masks sum
+  // to at most 255. Only project the original unedited pair as particles.
+  // Match ABR maskFromRGBA (alpha, not RGB), without importing the writer.
+  function adobeFixedSpray(b, opts = {}) {
+    const s = b?._cspStroke?.fixedSpray;
+    if (!s || b.source !== 'csp' || b.cspVersion !== 142 || !b._rawSutGroup?.bytes?.length ||
+        !b._rawBrushState || !b.dualOn || !b.dualBrush?.enabled || !b.dualSubBrush?.tip ||
+        b.dualBlendMode !== 'colorBurn' || b.dualCompositeMode !== 3 || b.dualBrush.blend !== 3 ||
+        !b.scatterOn || b.scatterCount !== s.count || b.sizePx !== s.area || b.spacingPct !== s.interval ||
+        b._cspStroke.sprayAngle?.BrushRotationInSpray !== s.angle ||
+        opts.fidelity === false || opts.forceRebuild || opts.referenceFrame === 'legacy' ||
+        (opts.sizeScale !== undefined && opts.sizeScale !== 1) || opts.spacingOverride > 0 ||
+        (opts.pressureMode !== undefined && opts.pressureMode !== 'auto') ||
+        opts.dualBake === false || opts.noDualBake ||
+        ['pressure','scatter','scatterScale','flowPct','textureDepth','minSizeRatio','minOpacityRatio',
+          'pressureCurve','pressureCurves'].some(key => opts[key] !== undefined)) return;
+    // Renaming is harmless. Fingerprint nested tip aliases and paper with a
+    // fresh cache so in-place pixel edits never use the original projection.
+    let initial;
+    try { initial = JSON.parse(b._rawBrushState); } catch (_) { return; }
+    const hashes = new WeakMap();
+    if (!initial || b._rawBrushState !== util.brushFingerprint({...b,name:initial.name,group:initial.group}, hashes) ||
+        b._sutTipState !== util.brushFingerprint({tip:b.tip}, hashes) ||
+        b._sutPaperState !== util.brushFingerprint({paper:b._patternPixels}, hashes)) return;
+    function alphaPeak(t) {
+      if (!(t?.rgba instanceof Uint8Array) || t.rgba.length !== t.w * t.h * 4) return 0;
+      let peak = 0;
+      for (let i = 3; i < t.rgba.length; i += 4) peak = Math.max(peak, t.rgba[i]);
+      return peak;
+    }
+    const peak = alphaPeak(b.tip), subPeak = alphaPeak(b.dualTip);
+    if (peak && subPeak && peak + subPeak <= 255) return {...s,peak};
+  }
+
+  // In a linked CSP spray, BrushSize is the diameter of the spray area.
+  // BrushSpraySize is the individual stamp. Keep the model's stamp size
+  // and center-to-center interval independent of the scattering radius.
+  // Limit conversion to the fixed, single-particle, manual-spacing case.
+  function linkedSprayGeometry(v, version) {
+    if (version !== 145 || v.BrushUseSpray !== 1 ||
+        !Number.isInteger(v.BrushSprayDensity) || v.BrushSprayDensity < 1 || v.BrushSprayDensity > 16 ||
+        v.BrushSpraySizeSyncBrushSize !== 1 || v.BrushSprayUseFixedPoint !== 0 ||
+        v.BrushRibbon !== 0 || v.BrushUsePatternImage !== 1 || v.BrushSprayBias !== 0 ||
+        v.BrushSizeUnit !== 0 || v.BrushSpraySizeUnit !== 0 || v.BrushAutoIntervalType !== 0 ||
+        v.BrushRotationEffectorInSpray !== 1 || v.BrushRotationInSpray !== 0 ||
+        v.BrushRotationEffector !== 3 || v.BrushPatternReverseHorizontal || v.BrushPatternReverseVertical) return;
+    // The template uses fixed-length V145 records. A neutral flag alone
+    // does not prove that a foreign record has no active curves or offsets.
+    const neutral = b => b instanceof Uint8Array && b.length === 48 && util.u32(b,0) === 48 &&
+      [240,496].includes(util.u32(b,4)) && util.u32(b,40) === 100 && util.u32(b,44) === 0 &&
+      b.subarray(8,40).every(n => n === 0);
+    if (!neutral(v.BrushSpraySizeEffector) || !neutral(v.BrushSprayDensityEffector)) return;
+    const area = v.BrushSize, particle = v.BrushSpraySize, step = v.BrushInterval;
+    if (![area,particle].every(n => Number.isFinite(n) && n >= 1 && n <= 4000) ||
+        !Number.isFinite(step) || step < .1 || step > 1000) return;
+    const scatterPct = 50 * area / particle, spacingPct = step * area / particle;
+    // REAL columns can overshoot the 1000% cap by one or two ulps.
+    const limit = 1000 * (1 + 4 * Number.EPSILON);
+    if (scatterPct > limit || spacingPct > limit) return;
+    return {sizePx:particle, spacingPct:Math.min(spacingPct,1000), scatterPct:Math.min(scatterPct,1000),
+      scatterOn:true, scatterBothAxes:true, scatterCount:v.BrushSprayDensity};
+  }
+
   function readExtraCspFields(v, clamp, sizePx) {
     if (!v) return {};
     const taperIn = flag(v.BrushUseIn), taperOut = flag(v.BrushUseOut);
@@ -421,7 +570,7 @@
   function nativeTextureParams(v) {
     const params = {};
     for (const [key, min, max] of [['TextureBrightness', -100, 100], ['TextureContrast', -100, 100],
-      ['TextureCompositeMode', 0, 8]]) {
+      ['TextureCompositeMode', 0, 9], ['TextureStressDensity', 0, 1], ['TextureForPlot', 0, 1]]) {
       const n = v[key];
       if (Number.isInteger(n) && n >= min && n <= max) params[key] = n;
     }
@@ -473,7 +622,9 @@
           if (/<data\b[^>]*>\s*BrushPattern\s*<\/data>/i.test(xmlText)) entry.role = 'pattern';
           else if (/<data\b[^>]*>\s*PaperTexture\s*<\/data>/i.test(xmlText)) entry.role = 'texture';
         }
-        const layer = files.filter(function(f){return /data\/material(?:_\d+)?\.layer$/i.test(f.name);})[0];
+        const layers = files.filter(function(f){return /data\/material(?:_\d+)?\.layer$/i.test(f.name);});
+        const layer = layers[0];
+        if (layers.length === 1) entry.layerName = layer.name.split('/').pop();
         if (layer && cspMaterial) {
           try {
             const image = cspMaterial.read(layer.data), rgba = new Uint8Array(image.w*image.h*4);
@@ -547,34 +698,59 @@
     const legacyPatterns = legacyMaterials.filter(function (e) { return e.role === 'pattern'; });
     const legacyTextures = legacyMaterials.filter(function (e) { return e.role === 'texture'; });
     const legacyNonTex = legacyMaterials.filter(function (e) { return e.role !== 'texture'; });
+    // Some v142 archives omit OriginalPath for every material. The two tips
+    // and the two papers can share filenames across roles. Within a role use
+    // the filenames only for an unambiguous pair of single references.
+    function legacyPair(entries, mainRef, subRef, mainPath, subPath) {
+      if (entries.length !== 2 || !mainPath || !subPath || materials[mainPath] || materials[subPath] ||
+          util.u32(mainRef, 4) !== 1 || util.u32(subRef, 4) !== 1) return null;
+      const match = path => entries.find(e => e.layerName && path.endsWith(':data:' + e.layerName));
+      const main = match(mainPath), sub = match(subPath);
+      return main && sub && main !== sub ? { main, sub } : null;
+    }
     selections.forEach(function (selection, idx) {
       const v = selection.row;
       const brushName = selection.name || (selections.length > 1 ? baseName + ' #' + (idx + 1) : baseName);
       const tipPath = cspMaterial.referencePath(v.BrushPatternImageArray);
       const texturePath = cspMaterial.referencePath(v.TextureImage);
       const dualTipPath = cspMaterial.referencePath(v.DualPatternImageArray);
+      const dualTexturePath = flag(v.UseDualBrush) && cspMaterial.referencePath(v.DualTextureImage);
+      const tips = flag(v.UseDualBrush) && flag(v.BrushUsePatternImage) && flag(v.DualUsePatternImage) &&
+        legacyPair(legacyPatterns, v.BrushPatternImageArray, v.DualPatternImageArray, tipPath, dualTipPath);
+      const papers = dualTexturePath && legacyPair(legacyTextures, v.TextureImage, v.DualTextureImage, texturePath, dualTexturePath);
       // An explicitly linked image may serve as a tip; unlinked paper
       // textures must never stand in for a missing brush pattern.
-      const tipMaterial = flag(v.BrushUsePatternImage) && (materials[tipPath] || legacyPatterns[0] || legacyNonTex[0]);
-      const textureMaterial = materials[texturePath] || (texturePath ? legacyTextures[0] : null);
+      const tipMaterial = flag(v.BrushUsePatternImage) && (materials[tipPath] || tips?.main || legacyPatterns[0] || legacyNonTex[0]);
+      const textureMaterial = materials[texturePath] || papers?.main || (texturePath ? legacyTextures[0] : null);
       const dualTipMaterial = (flag(v.UseDualBrush) && flag(v.DualUsePatternImage))
-        ? (materials[dualTipPath] || legacyPatterns[1] || (legacyPatterns[0] && legacyPatterns[0] !== tipMaterial ? legacyPatterns[0] : null))
+        ? (materials[dualTipPath] || tips?.sub || legacyPatterns[1] || (legacyPatterns[0] && legacyPatterns[0] !== tipMaterial ? legacyPatterns[0] : null))
         : null;
       const tip = tipMaterial ? tipMaterial.tip : null;
       // CSP 5.1.5 native A/B: control 3 -> 67 is main tip direction of line.
       // Keep only the one directly referenced, unmodified bitmap as provenance.
-      const simpleLineShape = v.BrushRotationEffector === 67 && v.BrushUseSpray === 0 &&
-        v.BrushRibbon === 0 && v.BrushPatternReverseHorizontal === 0 && v.BrushPatternReverseVertical === 0 &&
+      const simpleShape = v.BrushUseSpray === 0 && v.BrushRibbon === 0 &&
         tip?.rgba && !tipMaterial.approximate && materials[tipPath] === tipMaterial &&
         util.u32(v.BrushPatternImageArray, 4) === 1;
+      const simpleLineShape = simpleShape && v.BrushRotationEffector === 67 &&
+        v.BrushPatternReverseHorizontal === 0 && v.BrushPatternReverseVertical === 0;
+      // Factory "Rose": random angle (3 | 128) and independent random flips (2).
+      const randomTip = simpleShape && [3,131].includes(v.BrushRotationEffector) &&
+        [0,2].includes(v.BrushPatternReverseHorizontal) && [0,2].includes(v.BrushPatternReverseVertical) &&
+        Number.isInteger(v.BrushRotationRandomScale) && v.BrushRotationRandomScale >= 0 &&
+        v.BrushRotationRandomScale <= 100;
+      const activeRandomTip = randomTip && (v.BrushRotationEffector === 131 ||
+        v.BrushPatternReverseHorizontal === 2 || v.BrushPatternReverseVertical === 2);
       if (flag(v.BrushUsePatternImage) && !tip) warnings.push('CSP 文件中没有可读的笔尖素材，转换时将自动生成圆头笔尖');
-      if (tipMaterial && !materials[tipPath]) warnings.push('CSP 旧素材缺少 OriginalPath，无法准确定位笔尖；暂用首个素材预览，需核对图案');
+      if (tips) warnings.push('CSP 旧素材缺少 OriginalPath，已按图层文件名匹配主副笔尖，请核对图案');
+      else if (tipMaterial && !materials[tipPath]) warnings.push('CSP 旧素材缺少 OriginalPath，无法准确定位笔尖；暂用首个素材预览，需核对图案');
       if (tipMaterial && tipMaterial.approximate) warnings.push('CSP 笔尖取自缩略图（原始 material.layer 加密或像素布局不支持，无法还原精确笔尖）');
       if (texturePath && !(textureMaterial && textureMaterial.mask)) warnings.push('CSP 纹理素材不可读，纹理未提取');
       if (textureMaterial && textureMaterial.approximate) warnings.push('CSP 纹理取自缩略图，分辨率与原始纹理可能不同');
       const verifiedDualSpray = version === 145 && (v.DualUseSpray === 0 || v.DualUseSpray === 1) &&
         Number.isInteger(v.DualSprayDensity) && v.DualSprayDensity >= 1 && v.DualSprayDensity <= 16;
       const dualFields = readDualFields(v, clamp, verifiedDualSpray && v.DualSprayDensity === 1);
+      const paperDensity = finiteNumber(v.DualTextureDensity, NaN);
+      if (dualTexturePath && paperDensity > 0 && paperDensity <= 100) dualFields._cspDualTextureDensity = paperDensity;
       if (verifiedDualSpray && dualFields.dualOn) dualFields._cspDualSprayOn = v.DualUseSpray === 1;
       if (dualFields.dualBrush && dualTipMaterial && dualTipMaterial.tip) {
         dualFields.dualBrush.tip = dualTipMaterial.tip;
@@ -614,10 +790,24 @@
       const texDensityRaw = finiteNumber(v.TextureDensity, NaN);
       const texScaleRaw = finiteNumber(v.TextureScale2, NaN);
       const sizeFx = readEffector(v.BrushSizeEffector);
+      const single = !dualFields.dualOn && v.BrushUseSpray === 0 && v.BrushRibbon === 0;
+      const jitter = single ? randomAmount(v.BrushSizeEffector) : undefined;
+      const sprayGeometry = !dualFields.dualOn && linkedSprayGeometry(v,version);
+      const sprayAngle = nativeSprayAngle(v, version);
+      const fixedSpray = tip && dualFields.dualTip && !tipMaterial.approximate &&
+        !dualTipMaterial.approximate && fixedSprayGeometry(v, version, sprayAngle);
+      const taper = (single || sprayGeometry) && sizeTaper(v);
       const opacityFx = readEffector(v.BrushOpacityEffector);
+      const opacityRandom = randomAmount(v.BrushOpacityEffector, true);
+      if (opacityRandom === undefined && (v.BrushOpacityEffector?.[11] & 0x80))
+        warnings.push(brushName + '：CSP 不透明度动态布局未标定，未推算随机不透明度');
+      const flowEffector = compatibleNativeSinglePressureEffector(v.BrushFlowEffector, version);
       const sizeEffectorV142 = version === 142 ? compatibleV142SizeEffector(v.BrushSizeEffector) : undefined;
       const hasSizeDynamics = sizeFx.pressure;
       const hasOpacityDynamics = opacityFx.pressure;
+      const paper = textureMaterial?.mask && !textureMaterial.approximate &&
+        materials[texturePath] === textureMaterial ? nativeTextureParams(v) : null;
+      const paperMode = paper ? ir.cspTextureToAbr(paper.TextureCompositeMode) : undefined;
       brushes.push(Object.assign({
         name: brushName,
         tip: tip,
@@ -625,13 +815,19 @@
         _patternPixels: textureMaterial ? textureMaterial.mask : null,
         // Source provenance for same-format export. Do not associate live
         // controls with a fallback thumbnail or an unlinked legacy texture.
-        _cspNativeTexture: textureMaterial?.mask && !textureMaterial.approximate &&
-          materials[texturePath] === textureMaterial
+        _cspNativeTexture: paper
           ? {
             pixels:textureMaterial.mask,
-            params:nativeTextureParams(v),
+            params:paper,
             densityEffector:compatibleNativeSinglePressureEffector(v.TextureDensityEffector, version)
           } : undefined,
+        // Keep signed paper controls separate from the original alpha image.
+        // Never apply settings from a missing or fallback paper to another image.
+        ...(paper?.TextureBrightness !== undefined ? { textureBrightness:paper.TextureBrightness } : {}),
+        ...(paper?.TextureContrast !== undefined ? { textureContrast:paper.TextureContrast } : {}),
+        // Only an independently linked paper owns this mode. A fallback
+        // thumbnail does not carry the effect of a missing texture.
+        ...(paperMode ? { textureBlendMode:paperMode } : {}),
         textureDepth: Number.isFinite(texDensityRaw) ? clamp(texDensityRaw / 100, 0, 1) : 1,
         textureScale: Number.isFinite(texScaleRaw) ? Math.max(0.01, texScaleRaw / 100) : 1,
         textureInverted: flag(v.TextureReverseDensity),
@@ -648,6 +844,9 @@
         pressureOpacity: hasOpacityDynamics,
         minOpacityRatio: hasOpacityDynamics ? opacityFx.min : 1,
         source: 'csp',
+        // 67 is a complete line-direction control, not a random angle.
+        // Only expose it for the verified, linked single main bitmap.
+        ...(simpleLineShape && !dualFields.dualOn ? {dynamicsControlAngle:6} : {}),
         cspVersion: version,
         // 回写原生 SUT 时用于定位这一支对应的 Variant 行（同一 SUT 的“当前/初始”副本）
         _rawSutVariantId: v.VariantID,
@@ -656,7 +855,7 @@
         _cspStroke: {
           angle: modelAngle(rotation), spacingPct: spacingPct,
           correction: nativeStrokeCorrection(v),
-          flowEffector: compatibleNativeSinglePressureEffector(v.BrushFlowEffector, version),
+          flowEffector, flowResponse:flowResponse(flowEffector),
           flowPct: clamp(flow, 0, 1),
           // Same-format levels; zero is the explicit None setting.
           ...(Number.isInteger(v.AntiAlias) && v.AntiAlias >= 0 && v.AntiAlias <= 3 ? {antiAlias: v.AntiAlias} : {}),
@@ -666,7 +865,8 @@
             (v.BrushVerticalThicknes === 0 || v.BrushVerticalThicknes === 1)
             ? {thicknessAxis: v.BrushVerticalThicknes} : {}),
           inkMixing: nativeInkMixing(v, version),
-          sprayAngle: nativeSprayAngle(v, version),
+          sprayAngle,
+          ...(fixedSpray ? {fixedSpray} : {}),
           // Spray deviation is independent of the particle's angle mode.
           ...((version === 142 || version === 145) && v.BrushUseSpray === 1 &&
             Number.isInteger(v.BrushSprayBias) && v.BrushSprayBias >= -100 && v.BrushSprayBias <= 100
@@ -674,6 +874,11 @@
           ...(sizeEffectorV142 ? {sizeEffectorV142, sizePx, sizeEffectorMin: sizeFx.min} : {}),
           rotationEffector: finiteNumber(v.BrushRotationEffector, undefined),
           ...(simpleLineShape ? {lineShapeRgba:tip.rgba} : {}),
+          ...(sprayGeometry ? {linkedSpray:true} : {}),
+          ...(single && randomTip ? {randomTip:true,activeRandomTip} : {}),
+          ...(opacityRandom !== undefined ? {randomOpacity:true} : {}),
+          ...(jitter !== undefined ? {randomSize:true, activeRandomSize:!!(util.u32(v.BrushSizeEffector,8) & 128)} : {}),
+          ...(taper ? {sizeTaper:taper} : {}),
           rotationRandomScale: finiteNumber(v.BrushRotationRandomScale, undefined),
           autoIntervalType: finiteNumber(v.BrushAutoIntervalType, undefined),
           interval: finiteNumber(v.BrushInterval, undefined),
@@ -682,7 +887,19 @@
           ...(version === 136 && finiteNumber(v.BrushAutoIntervalType, NaN) === 0 && knownNativeIntervalEffector(v.BrushIntervalEffector)
             ? { intervalEffector: v.BrushIntervalEffector, pressureSize: hasSizeDynamics, pressureOpacity: hasOpacityDynamics } : {})
         }
-      }, readExtraCspFields(v, clamp, sizePx), dualFields));
+      }, readExtraCspFields(v, clamp, sizePx), dualFields, sprayGeometry || {}, {
+        ...(jitter > 0 ? {sizeJitterPct:jitter} : {}),
+        ...(opacityRandom > 0 ? {opacityJitterPct:opacityRandom} : {}),
+        ...(single && activeRandomTip ? {
+          angleJitterDeg:v.BrushRotationEffector === 131 ? v.BrushRotationRandomScale * 1.8 : 0,
+          flipXJitter:v.BrushPatternReverseHorizontal === 2, flipYJitter:v.BrushPatternReverseVertical === 2
+        } : {}),
+        ...(taper ? {
+          taperStartLength:flag(v.BrushUseIn) ? v.BrushInRatio / 100 : 0,
+          taperEndLength:flag(v.BrushUseOut) ? v.BrushOutRatio / 100 : 0,
+          taperSize:taper.amount, taperOpacity:0
+        } : {})
+      }));
     });
     return { brushes: brushes, warnings: warnings };
   }
@@ -768,10 +985,22 @@
       const thickRaw = finiteNumber(p.BrushThickness, NaN);
       const thickness = Number.isFinite(thickRaw) ? clamp(thickRaw, 1, 100) : 100;
       const rotation = finiteNumber(p.BrushRotation, 0);
-      const sizeCurve = p.BrushSizeEffector && Array.isArray(p.BrushSizeEffector.curve) ? p.BrushSizeEffector.curve.length : 0;
-      const flowCurve = p.BrushFlowEffector && Array.isArray(p.BrushFlowEffector.curve) ? p.BrushFlowEffector.curve.length : 0;
-      const hasSizeDynamics = sizeCurve > 2;
-      const hasOpacityDynamics = flowCurve > 2;
+      function readDecryptedEffector(fx, fallbackMin) {
+        if (fx instanceof Uint8Array) return readEffector(fx);
+        if (!fx || typeof fx !== 'object') return { pressure: false, min: 1 };
+        const flagsRaw = finiteNumber(fx.flags, NaN);
+        const curveLen = Array.isArray(fx.curve) ? fx.curve.length : 0;
+        const pressure = Number.isFinite(flagsRaw) ? ((flagsRaw & 0x10) !== 0) : (curveLen >= 2);
+        const minRaw = finiteNumber(fx.min, NaN);
+        const min = pressure
+          ? (Number.isFinite(minRaw) ? clamp(minRaw / 100, 0, 1) : fallbackMin)
+          : 1;
+        return { pressure: pressure, min: min };
+      }
+      const sizeFx = readDecryptedEffector(p.BrushSizeEffector, 0.2);
+      const opacityFx = readDecryptedEffector(p.BrushOpacityEffector, 0.3);
+      const hasSizeDynamics = sizeFx.pressure;
+      const hasOpacityDynamics = opacityFx.pressure;
       const usePattern = (p.BrushUsePatternImage === undefined || p.BrushUsePatternImage === null)
         ? true : flag(p.BrushUsePatternImage);
       let tip = usePattern ? findReferencedTip(p.BrushPatternImageArray) : null;
@@ -800,9 +1029,9 @@
         roundness: thickness,
         pressure: hasSizeDynamics || hasOpacityDynamics,
         pressureSize: hasSizeDynamics,
-        minSizeRatio: hasSizeDynamics ? 0.2 : 1,
+        minSizeRatio: hasSizeDynamics ? sizeFx.min : 1,
         pressureOpacity: hasOpacityDynamics,
-        minOpacityRatio: hasOpacityDynamics ? 0.3 : 1,
+        minOpacityRatio: hasOpacityDynamics ? opacityFx.min : 1,
         source: 'csp-decrypted',
         cspVersion: json.manager ? finiteNumber(json.manager.Version, undefined) : undefined,
         ...(stroke ? { _cspStroke: stroke } : {}),
@@ -869,7 +1098,7 @@
   }
 
   const api = {
-    decodePressureGraph, encodePressureGraph, knownNativeIntervalEffector, isSut, parseSut, parseDecrypted, parseDecryptedAssets, hasDecrypted, findDecryptedFor, readTar };
+    decodePressureGraph, encodePressureGraph, knownNativeIntervalEffector, adobeFixedSpray, isSut, parseSut, parseDecrypted, parseDecryptedAssets, hasDecrypted, findDecryptedFor, readTar };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { csp: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

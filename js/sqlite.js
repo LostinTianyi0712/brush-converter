@@ -58,7 +58,7 @@
     if (t === 2) return ((bytes[pos] << 8) | bytes[pos + 1]) << 16 >> 16;
     if (t === 3) { const v = ((bytes[pos] << 16) | (bytes[pos + 1] << 8) | bytes[pos + 2]); return (v << 8) >> 8; }
     if (t === 4) return util.i32(bytes, pos);
-    if (t === 5) return ((bytes[pos] << 8) | bytes[pos + 1]) * 4294967296 + u32(bytes, pos + 2);
+    if (t === 5) return ((((bytes[pos] << 8) | bytes[pos + 1]) << 16) >> 16) * 4294967296 + u32(bytes, pos + 2);
     if (t === 6 || t === 7) {
       const b = bytes.subarray(pos, pos + 8);
       if (t === 7) {
@@ -115,20 +115,28 @@
       let k = minLocal + ((totalPayload - minLocal) % (usable - 4));
       if (k > maxLocal) k = minLocal;
       local = k;
+      if (cellPos + local + 4 > bytes.length) throw new Error('SQLite 记录溢出指针越界，数据库已损坏');
       overflow = u32(bytes, cellPos + local);
     }
+    if (cellPos + local > bytes.length) throw new Error('SQLite 记录局部负载越界，数据库已损坏');
     const out = new Uint8Array(totalPayload);
     out.set(bytes.subarray(cellPos, cellPos + local), 0);
     let filled = local;
     let next = overflow;
     let guard = 0;
-    while (next > 0 && filled < totalPayload && ++guard < 100000) {
+    const totalPages = Math.floor(bytes.length / pageSize);
+    const visited = {};
+    while (filled < totalPayload) {
+      if (!(next > 1) || next > totalPages || visited[next] || ++guard >= 100000) {
+        throw new Error('SQLite 溢出页断链或非法页号，数据库已损坏');
+      }
+      visited[next] = 1;
       const pageOff = (next - 1) * pageSize;
-      const isPage1 = next === 1;
-      const hdr = pageOff + (isPage1 ? 100 : 0);
-      const nextPage = u32(bytes, hdr);
+      if (pageOff < 0 || pageOff + 4 > bytes.length) throw new Error('SQLite 溢出页越界，数据库已损坏');
+      const nextPage = u32(bytes, pageOff);
       const take = Math.min(usable - 4, totalPayload - filled);
-      out.set(bytes.subarray(hdr + 4, hdr + 4 + take), filled);
+      if (pageOff + 4 + take > bytes.length) throw new Error('SQLite 溢出页数据截断，数据库已损坏');
+      out.set(bytes.subarray(pageOff + 4, pageOff + 4 + take), filled);
       filled += take;
       next = nextPage;
     }
@@ -144,8 +152,10 @@
       const pageOff = (pageNo - 1) * pageSize;
       const isPage1 = pageNo === 1;
       const hdr = pageOff + (isPage1 ? 100 : 0);
+      if (pageOff < 0 || hdr + 8 > bytes.length) return;
       const type = bytes[hdr];
       const interior = (type === 0x05 || type === 0x02);
+      if (interior && hdr + 12 > bytes.length) return;
       const cellCount = u16(bytes, hdr + 3);
       const ptrBase = hdr + (interior ? 12 : 8);
       const cells = [];
@@ -176,6 +186,10 @@
     if (pageSize === 0 || pageSize === 1) pageSize = 65536;
     const reserved = bytes[20] || 0;
     const usable = pageSize - reserved;
+    if (pageSize < 512 || (pageSize & (pageSize - 1)) !== 0 || usable < 480) {
+      throw new Error('SQLite 页大小无效，数据库已损坏');
+    }
+    if (bytes.length < pageSize) throw new Error('SQLite 文件已截断，数据库已损坏');
     const encoding = u32(bytes, 56) || 1;
     const masterRows = readTableRows(bytes, pageSize, usable, reserved, 1);
     // Raw sqlite_master entries (tables, indexes, views, triggers) — the writer
@@ -225,10 +239,16 @@
 
   /* Raw rows of one table b-tree: [{rowid, values:[...]}] in key order. */
   function readRows(bytes, rootPage) {
+    if (!isSqlite(bytes)) throw new Error('不是 SQLite 数据库');
     let pageSize = u16(bytes, 16);
     if (pageSize === 0 || pageSize === 1) pageSize = 65536;
     const reserved = bytes[20] || 0;
-    return readTableRows(bytes, pageSize, pageSize - reserved, reserved, rootPage);
+    const usable = pageSize - reserved;
+    if (pageSize < 512 || (pageSize & (pageSize - 1)) !== 0 || usable < 480) {
+      throw new Error('SQLite 页大小无效，数据库已损坏');
+    }
+    if (bytes.length < pageSize) throw new Error('SQLite 文件已截断，数据库已损坏');
+    return readTableRows(bytes, pageSize, usable, reserved, rootPage);
   }
 
   function getTable(db, name) {

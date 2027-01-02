@@ -43,6 +43,8 @@
     const location = deps.location || (typeof globalThis !== 'undefined' ? globalThis.location : null);
     const navigator = deps.navigator || (typeof globalThis !== 'undefined' ? globalThis.navigator : {});
     const fetch = deps.fetch || (typeof globalThis !== 'undefined' ? globalThis.fetch : undefined);
+    const AbortControllerCtor = deps.AbortController || (typeof globalThis !== 'undefined' ? globalThis.AbortController : undefined);
+    const UPDATE_TIMEOUT_MS = deps.updateTimeoutMs > 0 ? deps.updateTimeoutMs : 8000;
     const toast = deps.toast || (() => {});
     const SITE_BASE = deps.SITE_BASE || 'https://lostintianyi0712.github.io/brush-converter/';
     const SITE_RAW_BASE = deps.SITE_RAW_BASE || 'https://raw.githubusercontent.com/LostinTianyi0712/brush-converter/main/';
@@ -72,10 +74,24 @@
     const urls = updateSources();
     let lastErr = null;
     for (const u of urls) {
+      const ctl = typeof AbortControllerCtor === 'function' ? new AbortControllerCtor() : null;
+      let timer = null;
+      let onTimeout = null;
+      const timeoutPromise = new Promise(function (_, reject) {
+        onTimeout = function () {
+          if (ctl) { try { ctl.abort(); } catch (e) { /* ignore */ } }
+          reject(new Error('请求超时'));
+        };
+      });
+      timeoutPromise.catch(function () { /* 由 race 消费 */ });
       try {
-        const res = await fetch(BC.update.bust(u), { cache: 'no-store' });
+        timer = setTimeout(onTimeout, UPDATE_TIMEOUT_MS);
+        const res = await Promise.race([
+          fetch(BC.update.bust(u), { cache: 'no-store', signal: ctl ? ctl.signal : undefined }),
+          timeoutPromise
+        ]);
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        const json = await res.json();
+        const json = await Promise.race([res.json(), timeoutPromise]);
         const info = BC.update.normalize(json);
         if (!info || !/^\d+\.\d+(?:\.\d+)?$/.test(info.version)) throw new Error('内容不是版本信息');
         // 镜像可报告版本，但不能改变下载目的地。离线包内的 version.json 也不参与覆盖。
@@ -85,6 +101,7 @@
         }
         return info;
       } catch (e) { lastErr = e; }
+      finally { clearTimeout(timer); }
     }
     throw lastErr || new Error('没有可用的更新源');
   }
@@ -133,7 +150,7 @@
   function showUpdateModal(info) {
     const ver = (info && info.version) || (UPDATE.latest && UPDATE.latest.version) || '';
     const old = document.querySelector('.modal-backdrop');
-    if (old) old.remove();
+    if (old) { if (typeof old._closeModal === 'function') old._closeModal(); else old.remove(); }
     const back = document.createElement('div');
     back.className = 'modal-backdrop';
     const card = document.createElement('div');
@@ -187,8 +204,24 @@
       else if (act === 'baidu') openExternal(PAN_URLS.baidu);
       else if (act === 'github') openExternal(PAN_URLS.github);
     });
+    let closed = false;
+    const onKey = function (e) {
+      if (back.isConnected === false) { close(); return; }
+      if (e && e.key === 'Escape') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        close();
+      }
+    };
+    const close = function () {
+      if (closed) return;
+      closed = true;
+      if (document && typeof document.removeEventListener === 'function') document.removeEventListener('keydown', onKey);
+      back.remove();
+    };
+    back._closeModal = close;
+    if (document && typeof document.addEventListener === 'function') document.addEventListener('keydown', onKey);
     back.addEventListener('click', function (e) {
-      if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) back.remove();
+      if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) close();
     });
   }
   function renderUpdateLinks(newer, info) {
@@ -258,7 +291,7 @@
       el.text.textContent = '发现新版本 v' + info.version + day + '，当前 v' + APP_VERSION +
         (updateNative() ? '。点「打开下载页」取新包' : '。点「刷新页面」即可更新');
     } else {
-      el.text.textContent = '已是最新版本 v' + APP_VERSION + (info && info.date ? '（线上 ' + String(info.date).slice(0, 10) + '）' : '');
+      el.text.textContent = '';
     }
   }
   function applyDownloads(value) {
@@ -283,7 +316,9 @@
     if (!opts.silent) renderUpdate('checking');
     try {
       const info = await fetchLatestVersion();
-      applyDownloads(info.downloads);
+      // 手动检查按本次结果刷新，缺配置时恢复内置值。后台仅取得镜像版本时保留当前链接。
+      // 只有官方响应会写入 downloads 属性，官方撤下配置时也应清除旧地址。
+      if (!opts.silent || Object.prototype.hasOwnProperty.call(info, 'downloads')) applyDownloads(info.downloads);
       UPDATE.latest = info; UPDATE.error = null;
       const newer = BC.update.isNewer(info.version, APP_VERSION);
       /* 静默检查只在「有新版」时写底栏，避免每次启动都多一行字 */
@@ -297,7 +332,7 @@
       }
       return info;
     } catch (e) {
-      applyDownloads(null);
+      if (!opts.silent) applyDownloads(null);
       UPDATE.error = e;
       if (!opts.silent) renderUpdate('error', null, e);
       if (!opts.silent) toast('检查更新失败：' + (e.message || e), 5000);

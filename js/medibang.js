@@ -36,7 +36,7 @@
     let pos = 0;
     while (pos + 132 <= pac.length && util.ascii(pac, pos, 4) === 'PAC ') {
       const sectionSize = u32(pac, pos + 4);
-      if (!sectionSize || pos + sectionSize > pac.length) break;
+      if (sectionSize < 132 || pos + sectionSize > pac.length) break;
       let name = '';
       for (let i = 0; i < 64; i++) {
         const c = pac[pos + 68 + i];
@@ -204,6 +204,9 @@
     if (!isMdp(bytes)) throw new Error('不是 MediBang .mdp 材质文件');
     const xmlLen = u32(bytes, 12);
     const dataLen = u32(bytes, 16);
+    if (xmlLen > bytes.length - 20 || xmlLen > 16 * 1024 * 1024 || dataLen > bytes.length - 20 - xmlLen) {
+      throw new Error('MediBang .mdp 文件头长度无效或文件已截断');
+    }
     const xml = util.utf8Decode(bytes.subarray(20, 20 + xmlLen));
     const pac = bytes.subarray(20 + xmlLen, 20 + xmlLen + dataLen);
     const info = parseXml(xml);
@@ -316,10 +319,18 @@
       + '</Mdiapp>\n';
   }
 
+  function utf8Truncate(str, maxBytes) {
+    const raw = util.utf8Encode(String(str || ''));
+    if (raw.length <= maxBytes) return raw;
+    let end = maxBytes;
+    while (end > 0 && (raw[end] & 0xc0) === 0x80) end--;
+    return raw.subarray(0, end);
+  }
+
   function pacSection(name, payload) {
     const header = new Uint8Array(132);
     header.set(util.utf8Encode('PAC '), 0);
-    const nb = util.utf8Encode(name.slice(0, 63));
+    const nb = utf8Truncate(name, 63);
     header.set(nb, 68);
     const out = util.concat([header, payload]);
     // section size = 132 + payload; fill fields 4/8/12/16
@@ -413,7 +424,69 @@
     return util.concat([head, xmlBytes, pac]);
   }
 
-  const api = { isMdp, parseMdp, writeMdp, patchXml };
+  // Only parse literal controls. Input Lua is never run, copied to the
+  // output, or allowed to resolve a file or a texture ID.
+  function parseScript(bytes, filename) {
+    if (!bytes?.length || bytes.length > 512 * 1024) throw new Error('MediBang 笔刷脚本为空或超过 512 KiB');
+    const text = util.utf8Decode(bytes).replace(/^\uFEFF/, '');
+    const code = text.replace(/--\[\[[\s\S]*?\]\]|--[^\n]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g,' ');
+    if (code.includes('\0') || !/\bfunction\s+main\s*\(\s*\w+\s*,\s*\w+\s*,\s*\w+\s*\)/.test(code) ||
+        !/\bbs_(?:ellipse|rect|pixel_set|polygon|texture|textureid)\s*\(/.test(code) || !/\bend\b/.test(code))
+      throw new Error('无法识别 MediBang .bs 笔刷脚本，需有 main(x,y,p) 和绘制指令');
+    const b = {source:'bs', name:String(filename).split(/[/\\]/).pop().replace(/\.bs$/i,'') || 'Script',
+      sizePx:30, spacingPct:10, hardness:1, roundness:100, opacity:1, pressureSize:false, pressureOpacity:false};
+    const warnings = ['MediBang 脚本只做静态读取，预览为近似笔尖。导出时重新生成脚本，不执行或复制原 Lua。'];
+    for (const [key, low, high] of [['roundness',1,100],['angle',-360,360],['opacity',0,1],['pressureSize',0,1],['pressureOpacity',0,1]]) {
+      const hit = code.match(new RegExp('^local bc_' + key + ' = (-?\\d+(?:\\.\\d+)?)\\s*$','m'));
+      if (hit && +hit[1] >= low && +hit[1] <= high) b[key] = key.startsWith('pressure') ? +hit[1] === 1 : +hit[1];
+    }
+    b.pressure = b.pressureSize || b.pressureOpacity;
+    const table = code.match(/^local bs_texture = \{([0-9, ]{1,256})\}\s*$/m);
+    const cells = table && table[1].split(',').map(Number);
+    if (cells?.length === 64 && cells.every(v => Number.isInteger(v) && v >= 0 && v <= 255)) {
+      const rgba = new Uint8Array(256);
+      cells.forEach((v,i) => { rgba.fill(v,i*4,i*4+3); rgba[i*4+3] = 255; });
+      b._grainRgba = {w:8,h:8,rgba};
+      b.hasTexture = true;
+      b.textureDepth = 1;
+    } else if (/\bbs_texture(?:id)?\b/.test(code)) warnings.push('无法解析脚本中的纹理引用，未读取外部文件或猜测素材编号');
+    return {brushes:[b], warnings};
+  }
+
+  // The local Lua table is sampled by this script itself. bs_texture is
+  // not assumed to be a function provided by the host.
+  function writeScript(b, tex) {
+    const bounded = (n,lo,hi,d) => Number.isFinite(n) ? +Math.max(lo,Math.min(hi,n)).toFixed(6) : d;
+    const controls = {roundness:bounded(b.roundness,1,100,100), angle:bounded(b.angle,-360,360,0),
+      opacity:bounded(b.opacity,0,1,1), pressureSize:b.pressureSize ? 1 : 0, pressureOpacity:b.pressureOpacity ? 1 : 0};
+    const lines = Object.keys(controls).map(k => 'local bc_' + k + ' = ' + controls[k]);
+    const warnings = ['.bs 按宿主笔宽生成椭圆笔，忽略自定义笔尖、双笔和原脚本逻辑。请在 MediBang 中核对尺寸、间距和压感。'];
+    if (tex) {
+      const depth = bounded(b.textureDepth,0,1,1);
+      const cells = Array.from({length:64}, (_,i) => {
+        const x = Math.floor(((i % 8) + .5) * tex.w / 8), y = Math.floor(((i >> 3) + .5) * tex.h / 8);
+        return Math.round(255 * (1 - depth) + depth * tex.gray[y * tex.w + x]);
+      });
+      lines.push('local bs_texture = {' + cells.join(',') + '}');
+      warnings.push('脚本以 8×8 灰阶点阵近似纹理，纹理随笔尖移动');
+    } else if (b.hasTexture && b.textureDepth !== 0) warnings.push('无可用纹理或已禁用纹理，脚本未嵌入纹理');
+    lines.push('function main(x, y, p)', '  local r, g, b = bs_fore()',
+      '  local w = bs_width_max()', '  if bc_pressureSize == 1 then w = w * p end',
+      '  local h = w * bc_roundness / 100', '  local rad = bc_angle * 0.017453292519943295',
+      '  local a = bs_opaque() * 255 * bc_opacity', '  if bc_pressureOpacity == 1 then a = a * p end',
+      '  if w <= 0 or a <= 0 then return 1 end');
+    if (tex) lines.push('  for j = 0, 7 do', '    for i = 0, 7 do',
+      '      local dx, dy = i - 3.5, j - 3.5', '      local tone = bs_texture[1 + j * 8 + i]',
+      '      if dx * dx + dy * dy <= 16 and tone > 0 then',
+      '        local u, v = bs_rotate(dx * w / 8, dy * h / 8, rad)',
+      '        bs_ellipse(x + u, y + v, w / 8, h / 8, rad, r, g, b, a * tone / 255)',
+      '      end', '    end', '  end');
+    else lines.push('  bs_ellipse(x, y, w, h, rad, r, g, b, a)');
+    lines.push('  return 1', 'end', 'bs_setmode(1)', '');
+    return {bytes:util.utf8Encode(lines.join('\n')), count:1, warnings};
+  }
+
+  const api = { parseScript, writeScript, isMdp, parseMdp, writeMdp, patchXml, pacSection };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { medibang: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

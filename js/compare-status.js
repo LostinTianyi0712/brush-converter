@@ -22,6 +22,22 @@
     return opts;
   }
 
+  function splitLostItems(text) {
+    const out = [];
+    let depth = 0, start = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '(' || ch === '（') depth++;
+      else if (ch === ')' || ch === '）') depth = Math.max(0, depth - 1);
+      else if (ch === '、' && depth === 0) {
+        out.push(text.slice(start, i));
+        start = i + 1;
+      }
+    }
+    out.push(text.slice(start));
+    return out;
+  }
+
   /* Prepare visible links before the next tap; conversion itself may outlive
      the user activation needed by mobile download/share UI. */
   function formatSize(n) {
@@ -108,10 +124,10 @@
         }
         const txt = reports.join('\n');
         const lines = txt.split(String.fromCharCode(10));
-        const lostLines = lines.filter(function (l) { return l.indexOf('丢失：') >= 0; });
+        const lostLines = lines.filter(function (l) { return /^\s+丢失：/.test(l); });
         const names = [];
         lostLines.forEach(function (ln) {
-          ln.replace(/丢失：/, '').split('、').forEach(function (x) {
+          splitLostItems(ln.replace(/^\s+丢失：/, '')).forEach(function (x) {
             const nm = x.split('(')[0].trim();
             if (nm && names.indexOf(nm) < 0) names.push(nm);
           });
@@ -134,8 +150,9 @@
       } catch (e) { el.style.display = 'none'; }
       // 没有笔尖（shape）图的笔刷在预检里也要说清楚：转出后是参数生成的圆形/椭圆笔尖。
       try {
+        if (version !== precheckVersion) return;
         const opts = getOpts();
-        const tipResolutionNotice = importTipResolutionNotice ? importTipResolutionNotice(brushes, opts.tipSize) : '';
+        const tipResolutionNotice = opts.target === 'texture_png' ? '' : (importTipResolutionNotice ? importTipResolutionNotice(brushes, opts.tipSize) : '');
         if (tipResolutionNotice && el.style.display !== 'none') el.textContent += '；' + tipResolutionNotice;
         const list = opts.target === 'abr' && abrTipAuditList ? abrTipAuditList(brushes, opts) : brushes;
         const audit = BC.convert.tipSourceAudit ? BC.convert.tipSourceAudit(list, opts) : null;
@@ -144,13 +161,17 @@
            · 画世界内置纹理没载入 → 去下纹理库
            · 画世界参数化笔尖（源里没有图、也没引用）→ **不提**，任何图库都补不了，
              以前那句「N 支没有笔尖图、会用参数生成笔尖」只会让人以为图库没生效 */
-        const needLib = (audit && (audit.noTipRef || []).length) || 0;
-        const texMissing = (audit && (audit.bruTexMissing || []).length) || 0;
+        const needLib = (state.hsjShapesLoading && !BC.hsjShapes) ? 0 : ((audit && (audit.noTipRef || []).length) || 0);
+        const texMissing = (state.hsjTexLoading && !BC.hsjTextures) ? 0 : ((audit && (audit.bruTexMissing || []).length) || 0);
+        const procreateMissing = (state.shapeLibLoading && !(state.shapeLib && state.shapeLib.size)) ? 0 : ((audit && (audit.procreateBundledMissing || []).length) || 0);
+        const kritaMissing = (audit && (audit.kritaMissing || []).length) || 0;
         const otherNoTip = (audit && (audit.noTipOther || []).length) || 0;
-        if (audit && (needLib || texMissing || otherNoTip) && el.style.display !== 'none') {
+        if (audit && (needLib || texMissing || procreateMissing || kritaMissing || otherNoTip) && el.style.display !== 'none') {
           const parts = [];
           if (needLib) parts.push(needLib + ' 支的笔尖图没从素材库取到（导入笔尖图库后重试）');
           if (texMissing) parts.push(texMissing + ' 支画世界内置纹理未载入（需下载纹理库）');
+          if (procreateMissing) parts.push(procreateMissing + ' 支 Procreate 笔刷缺少内置素材（需导入 Procreate 笔尖图库）');
+          if (kritaMissing) parts.push(kritaMissing + ' 支 Krita 笔刷缺少主笔尖素材（需补齐源包素材）');
           if (otherNoTip) parts.push(otherNoTip + ' 支没有笔尖图、会按参数生成');
           el.textContent += '；另 ' + parts.join('，');
         }
@@ -164,9 +185,16 @@
         el = document.createElement('div');
         el.id = 'toast';
         document.body.appendChild(el);
+      }
+      if (!el.getAttribute || !el.getAttribute('role')) el.setAttribute('role', 'status');
+      if (!el.getAttribute || !el.getAttribute('aria-live')) el.setAttribute('aria-live', 'polite');
+      if (!el._toastBound) {
+        el._toastBound = true;
+        el.addEventListener('click', function () { clearTimeout(el._t); });
         el.addEventListener('click', function () { el.classList.remove('show'); });
       }
-      const wait = Math.min(ms || TOAST_DEFAULT_MS, TOAST_MAX_MS);
+      if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) ms = TOAST_DEFAULT_MS;
+      const wait = Math.max(500, Math.min(ms || TOAST_DEFAULT_MS, TOAST_MAX_MS));
       el.textContent = msg;
       el.classList.add('show');
       clearTimeout(el._t);
@@ -176,6 +204,10 @@
     /* 【第290轮（作者：Claude）】输出位置可点击：桌面版直接打开保存文件夹，安卓打开系统「下载」。
        网页版拿不到真实路径（浏览器下载 / showDirectoryPicker 都不给路径），保持纯文字。 */
     let outputOpenTarget = null;
+    let outputLocVersion = 0;
+    let outputLocInited = false;
+    let warnPanelInited = false;
+    let compareInited = false;
     function canOpenLocation(loc) {
       if (!loc) return false;
       if (loc.kind === 'desktop') return !!(loc.dir && window.BrushDesktop && typeof window.BrushDesktop.openFolder === 'function');
@@ -186,6 +218,7 @@
       return window.BCSaver && window.BCSaver.lastLocation ? window.BCSaver.lastLocation : null;
     }
     function setOutputLocation(text, loc) {
+      outputLocVersion++;
       const el = document && document.getElementById ? document.getElementById('outPathText') : null;
       if (!el) return;
       el.textContent = text || '已取消保存';
@@ -226,34 +259,41 @@
       return '浏览器默认下载目录';
     }
     function initOutputLocation() {
+      if (outputLocInited) return;
+      outputLocInited = true;
       setOutputLocation(defaultOutputHint(), null);
+      const locVersion = outputLocVersion;
       /* 【第290轮】桌面版已记住保存目录时，一打开就显示真实路径并可点击打开 */
       if (window.BrushDesktop && typeof window.BrushDesktop.getOutputFolder === 'function') {
         Promise.resolve(window.BrushDesktop.getOutputFolder()).then(function (dir) {
-          if (dir) setOutputLocation('保存到 ' + dir, { kind: 'desktop', dir: dir });
+          if (dir && locVersion === outputLocVersion) setOutputLocation('保存到 ' + dir, { kind: 'desktop', dir: dir });
         }).catch(function () { /* 拿不到就保留默认提示 */ });
       }
       const el = document && document.getElementById ? document.getElementById('outPathText') : null;
       if (!el) return;
       el.addEventListener('click', openOutputLocation);
       el.addEventListener('keydown', function (e) {
+        if (!outputOpenTarget) return;
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openOutputLocation(); }
       });
     }
 
     function setProgress(p, text) {
       if (!progressEl) return;
+      const bar = progressEl.querySelector ? progressEl.querySelector('.bar') : null;
+      const ptext = progressEl.querySelector ? progressEl.querySelector('.ptext') : null;
       if (p === null) {
         // 有文字时保留面板显示阶段提示（解压中/解析中）；无文字才隐藏进度条
         if (!text) { progressEl.classList.add('hidden'); return; }
         progressEl.classList.remove('hidden');
-        progressEl.querySelector('.bar').style.width = '0%';
-        progressEl.querySelector('.ptext').textContent = text;
+        if (bar) bar.style.width = '0%';
+        if (ptext) ptext.textContent = text;
         return;
       }
+      const ratio = Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0;
       progressEl.classList.remove('hidden');
-      progressEl.querySelector('.bar').style.width = Math.round(p * 100) + '%';
-      progressEl.querySelector('.ptext').textContent = text || '';
+      if (bar) bar.style.width = Math.round(ratio * 100) + '%';
+      if (ptext) ptext.textContent = text || '';
     }
 
     /* #264 转换提示常驻面板：警告/失败原因不再一闪而过 */
@@ -303,8 +343,11 @@
     }
 
     function initWarnPanel() {
+      if (warnPanelInited) return;
       const btn = $('#btnWarnClose');
-      if (btn) btn.addEventListener('click', function () { const p = $('#warnPanel'); if (p) p.style.display = 'none'; });
+      if (!btn) return;
+      warnPanelInited = true;
+      btn.addEventListener('click', function () { const p = $('#warnPanel'); if (p) p.style.display = 'none'; });
     }
 
     function renderResultPanel() {
@@ -328,6 +371,7 @@
       let share = getPreparedShare ? getPreparedShare() : null;
       const shareSource = getPreparedShareSource ? getPreparedShareSource() : null;
       if (shareSource !== files) {
+        if (shareSource && saver && saver.releaseDownloads) saver.releaseDownloads();
         if (setPreparedShareSource) setPreparedShareSource(files);
         share = null;
         if (saver && saver.prepareShare) {
@@ -361,15 +405,18 @@
           : '这个浏览器可能拦下载，请用系统浏览器打开后重试。';
         note.appendChild(txt);
         if (!iosWebKit) {
-          const appLink = document.createElement('a');
-          appLink.className = 'btn primary';
           const panUrls = getPanUrls ? getPanUrls() : null;
-          appLink.setAttribute('data-quark-download', '');
-          appLink.href = (panUrls && panUrls.quark) || '';
-          appLink.target = '_blank';
-          appLink.rel = 'noopener';
-          appLink.textContent = '安卓版 App（夸克网盘）';
-          note.appendChild(appLink);
+          const quarkUrl = panUrls && panUrls.quark;
+          if (/^https?:\/\//i.test(String(quarkUrl || ''))) {
+            const appLink = document.createElement('a');
+            appLink.className = 'btn primary';
+            appLink.setAttribute('data-quark-download', '');
+            appLink.href = String(quarkUrl);
+            appLink.target = '_blank';
+            appLink.rel = 'noopener noreferrer';
+            appLink.textContent = '安卓版 App（夸克网盘）';
+            note.appendChild(appLink);
+          }
         }
         list.appendChild(note);
       }
@@ -408,11 +455,14 @@
 
     // 参数对比预览（转换前也能看）
     function initCompare() {
+      if (compareInited) return;
       const btn = $('#btnCompare');
       const modal = $('#compareModal');
       const frame = $('#compareFrame');
       const close = $('#compareClose');
-      if (!btn || !modal) return;
+      if (!btn || !modal || !frame) return;
+      compareInited = true;
+      frame.setAttribute('sandbox', '');
       btn.addEventListener('click', function () {
         const sel = $('#optTarget');
         const target = sel ? sel.value : 'bru';
@@ -439,18 +489,19 @@
       // #265 以前只能点按钮/背板关，ESC 无效，也没有焦点圈禁
       function closeCompare() {
         modal.style.display = 'none';
+        frame.srcdoc = '';
         try { btn.focus(); } catch (e) { /* ignore */ }
       }
       if (document) {
         document.addEventListener('keydown', function (ev) {
-          if (ev.key !== 'Escape' || modal.style.display !== 'flex') return;
+          if (ev.defaultPrevented || ev.key !== 'Escape' || modal.style.display !== 'flex') return;
           ev.preventDefault();
           closeCompare();
         });
       }
       modal.addEventListener('keydown', function (ev) {
-        if (ev.key !== 'Tab') return;
-        const focusables = modal.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+        if (ev.defaultPrevented || ev.key !== 'Tab') return;
+        const focusables = modal.querySelectorAll('button, [href], input, select, textarea, iframe, [tabindex]:not([tabindex="-1"])');
         if (!focusables.length) return;
         const first = focusables[0], last = focusables[focusables.length - 1];
         if (ev.shiftKey && document && document.activeElement === first) { ev.preventDefault(); last.focus(); }

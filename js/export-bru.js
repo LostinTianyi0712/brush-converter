@@ -4,9 +4,9 @@
 
   function create(deps) {
     const {
-      util, png, hsjModel, procreate, bru, pressureSizeOn, rawBrushUnchanged, sanitizeBrushNumbers,
+      ir,      util, png, hsjModel, procreate, bru, gobrush, pressureSizeOn, rawBrushUnchanged, sanitizeBrushNumbers,
       clampScaledSize, angleControlAliases, flowCurveInfluence, builtinTipKey, tipToRGBA,
-      isKritaSpikedTip, synthTip, dualNeedsPair, makeBruEmbedded, bruProcreateColor, bruSecondaryJitter,
+      isKritaSpikedTip, synthTip, dualNeedsPair, autoAbrEmbedded, makeBruEmbedded, bruProcreateColor, bruSecondaryJitter,
       hardnessFromAlpha, isPlainHardDisc, BRU_MAX_SIZE_PX, BRU_AUTO_SPACING_PCT, BRU_MIN_SPACING_PCT,
       bruIndependentTexture, dormantBruTexture, bruTextureBytes, expandTinyBinaryTip, isBinarySquareTip,
       applyProcreateCanvas, burntOutlineCandidate,
@@ -25,9 +25,12 @@
     }
     function prepareBruBrushForTip(brush, opts) {
       brush = angleControlAliases(brush);
+      if ((brush.source === 'csp' || brush.source === 'mtd') && brush._cspStroke?.lineShapeRgba &&
+          brush.dynamicsControlAngle === 6 && brush.bruRotationMode === undefined)
+        brush = {...brush, bruRotationMode:1};
       // Match Procreate's native writer for an explicit slider-only edit.
-      // Never replace an edited degree value, or an untouched 180–360° source
-      // value with the capped 100% display alias.
+      // A direct degree edit takes precedence. Keep the source range
+      // intact here. The BRU serializer limits the final angle to 180°.
       const rawPc = brush.source === 'procreate' && !brush._bruExtra && !brush._bruTexParams && brush._rawNormalized;
       if (rawPc && Number.isFinite(brush.procreateRotationScatterPct) &&
           brush.procreateRotationScatterPct !== rawPc.procreateRotationScatterPct &&
@@ -61,6 +64,7 @@
         brush.source === 'csp' || brush.source === 'csp-decrypted' || brush.source === 'gopaint' ||
         brush.source === 'image' || brush.source === 'krita' || brush.source === 'mypaint' ||
         brush.source === 'sai2' || brush.source === 'painter' ||
+        (brush.source === 'ibispaint' && opts?.referenceFrame !== 'legacy' && opts?.fidelity !== false) ||
         (brush.source === 'mtd' && Number.isInteger(brush._rawSutVariantId));
       // 【第356轮】Procreate 内置 Brush-Preset-Flat-Ink 缺失时若回退为斜椭圆会丢失扁平直方笔头（如 #25 锡｜亮色叠加）；
       // 主笔无 Shape.png 且自身或未拆双笔的 Sub01 引用 Flat-Ink 时合成水平扁平笔头，避免 554px 斜灰块失真。
@@ -93,37 +97,38 @@
       return { tipImg, synthesizedTip, nativeTipGeometry, subFlatInk, bridgedShapeFlag, nativeShape };
     }
 
-    function applyBruDualBake(tipImg, brush, opts, subFlatInk) {
+    // A shared bitmap can have different pitches. For Normal and Burn the static
+    // companion uses the maxSize ratio, while the main BRU paper repeats
+    // every image width times f24. Require at least a pixel of relative
+    // displacement over their common radius before treating them separately.
+    function distinctGrainPitches(brush, s, opts, match) {
+      if ((brush.dualBlendMode !== 0 && !(brush.dualBlendMode === 10 && s.grainBlendMode === 7)) ||
+          brush._params?.textureApplication !== 0 ||
+          brush.textureScale === s.textureScale || brush.textureRotation || s.textureRotation ||
+          brush.grainRotationFollow || s.grainRotationFollow ||
+          !(brush._params.maxSize > 0 && s._params.maxSize > 0) ||
+          !(brush.textureScale > 0 && s.textureScale > 0) ||
+          brush.textureScale !== brush._params.textureScale || s.textureScale !== s._params.textureScale ||
+          brush.dualBrush.diameter !== s.sizePx) return false;
+      const diameter = clampScaledSize(brush.sizePx * (opts.sizeScale || 1), brush.sizePx);
+      const ratio = s._params.maxSize / brush._params.maxSize;
+      const main = match.plain?.w * match.scale, sub = diameter * ratio * s.textureScale;
+      const radius = diameter * Math.min(1, ratio) / 2;
+      return Math.min(main, sub) >= 2 && radius * Math.abs(main - sub) >= Math.max(main, sub);
+    }
+
+    function applyBruDualBake(tipImg, brush, opts, subFlatInk, match) {
       const bakingDual = !subFlatInk && !brush.bruDualRefUuid && opts.dualBake !== false && brush.dualOn && brush.dualTip && (brush.dualTip.rgba || brush.dualTip.data) && opts.noDualBake !== true;
       if (bakingDual) {
-        /* 【第219轮】副笔烘焙的保护阀。
-           画世界的副笔是「另一笔画一遍」（位置/尺寸独立），Procreate 的副笔是「与主笔混合」，
-           烘焙只能按 alpha 相乘去近似。对「主笔本身很稀」的笔尖（亮片/闪光粉粒），相乘等于把
-           主笔再乘一次不到 0.3 的副笔覆盖 —— 实测楠.bru：
-             · #35「13亮片」主笔 cov33.49 → 烘后 1.47（掉 96%）
-             · #57「35亮片」主笔 cov7.60 → 烘后 5.67、alpha 均值 3.15 → 0.89（掉 72%）
-           这类结果已不是「近似」，而是把笔尖吃掉。既然非 BRU 源无论如何都不会把副笔写成
-           画世界原生双笔（第181轮：会「重影」），烘焙掉一半以上墨量时直接不烘更接近原笔。
-           阈值 0.5 依据：楠.bru 11 支带副笔的笔刷里，掉墨少的 4 支（#50 等）只掉 18%，
-           其余全部掉 51%~96%，中间没有样本，落点不敏感。 */
         const baked = bakeDualTip(tipImg, brush, !!(opts && opts.bakeDualBlendLegacy));
         const before = tipAlphaStats(tipImg), after = tipAlphaStats(baked);
-        /* 只在「笔尖有结构」时启用：均匀笔尖（整块实心/纯 alpha）相乘等于整体调不透明度，
-           那是第237轮锁定的正常合成，不能拦。
-           【第419轮（作者：Antigravity）】Procreate Overlay（dualBlend=11）的窄副笔塑形遮罩（如 #25 锡
-           用窄 Flat-Ink 裁切宽 Mess 云团）刻意收窄整体覆盖，只要保留有效墨量（after.mean > 0.05）应放行。 */
         const structured = before.sd > 0.01;
         const isProcreateOverlayMask = brush.source === 'procreate' && !brush._bruExtra && !!brush._params &&
           Number(brush.procreateDualBlendMode) === 11 && after.mean > 0.05;
         const isProcreateSmallerSubMask = !!(baked && baked._pcSmallerSubMask && after.mean > 0.015);
-        /* 【第444轮（作者：Lead）】曾经试过给减墨族（subtract/difference/exclusion）放行 50% 阈值，
-           **真机否掉，已回退**：残卷｜质感（subtract, 1075px）对 iPad 参照 #30 —— 横线
-           band +44.79%→+42.24%、gray +25.33→**+62.44**、cDE 9.533→**22.629**；
-           弧线 band +31.80%→−5.57%、gray +36.26→**+60.91**、cDE 11.453→**21.512**。
-           带误差变好但灰阶/颜色大退 —— Procreate 的 subtract 作用在**渲染后的笔迹颜色**上，
-           不是笔尖 alpha；把它烘成 alpha 等于凭空减掉原笔没有减掉的墨。
-           所以这一族保持「烘不动就退回不烘」，阈值对所有族统一（第219轮楠.bru 11 支的依据不变）。 */
-        if (baked === tipImg || opts.dualBakeGuard === false || !structured || isProcreateOverlayMask || isProcreateSmallerSubMask || after.mean >= before.mean * 0.5) return { tip: baked, protected: false, applied: baked !== tipImg, bakingDual };
+        if (baked === tipImg || opts.dualBakeGuard === false || !structured || isProcreateOverlayMask || isProcreateSmallerSubMask || after.mean >= before.mean * 0.5) {
+          return { tip: baked, protected: false, applied: baked !== tipImg, bakingDual };
+        }
         return { tip: tipImg, protected: true, bakingDual };
       }
       return { tip: tipImg, protected: false, bakingDual };
@@ -132,12 +137,14 @@
     // Predict only the fallback's bake guard, not success of an embedded pair.
     // This uses the same input tip and alpha test as the BRU writer, but does
     // not allocate/encode a BRU, an archive backup, or a thumbnail.
-    function bruPredictBakeProtection(brush, opts) {
+    function bruPredictBakeProtection(brush, opts, outcome) {
       if (opts.dualBakeGuard === false) return false;
       return util.withPixelHashCache(function () {
         const prepared = prepareBruBrushForTip(sanitizeBrushNumbers(brush), opts);
         const initial = prepareBruTip(prepared.brush, opts);
-        return applyBruDualBake(initial.tipImg, prepared.brush, opts, initial.subFlatInk).protected;
+        const match = brush.source === 'procreate' && outcome && bruIndependentTexture(prepared.brush, opts);
+        const result = applyBruDualBake(initial.tipImg, prepared.brush, opts, initial.subFlatInk, match);
+        return result.protected;
       });
     }
 
@@ -167,8 +174,118 @@
         brush._bruNativeBuiltinTipState !== util.brushFingerprint({ tip }));
     }
 
+    // Only calibrate untouched sampled tips. A uniform scale can change
+    // the rasterized short edge, so project after scaling in the writer.
+    function unchangedAbrSingle(b, opts) {
+      return b.source === 'abr' && b.sourceFormat !== 'tpl' && !b._bruExtra &&
+        b._abrSampledMainInterpolate && b._rawNormalized && b._rawPreset && b._rawSample?.length &&
+        !b.dualOn && !b.dualTip && !b.dualSubBrush && !b.bruDualEnabled && !b.bruDualRefUuid &&
+        !b._pcLinkedSecondary && !b.wetEdgesOn && !b.buildUp && b.roundness === 100 && !b.angle &&
+        !b.flipX && !b.flipY && !b.shapeInverted && !b.spacingJitterPct &&
+        opts.referenceFrame !== 'legacy' && opts.scatterScale == null && opts.tipEdgeGamma == null &&
+        opts.textureScale == null && !opts.noTextureBake && opts.bruDensity !== 'auto' &&
+        rawBrushUnchanged({...b,name:b._rawNormalized.name},{...opts,sizeScale:1});
+    }
+
+    function abrDabFit(b, opts) {
+      if (b.source !== 'abr' || b.scatterCount !== 1 ||
+          !(b.tip?.w > b.tip?.h && b.tip.h > 0) || !unchangedAbrSingle(b,opts)) return;
+      // R891. On large downsampled photo tips the same short pitch
+      // behaves differently under Multiply paper. Adding impressions
+      // without the paper raised ink from 4 to 43 (PS 11.7). Preserve
+      // the tile and ease only the depth of the static BRU bake.
+      if (!b.scatterOn && b.dynamicsControlAngle === 5 && b.sizeJitterPct >= 50 &&
+          b.roundnessJitterPct >= 25 && !b.dynamicsControlSize && b._abrSizeFloor >= .5 &&
+          b.sizePx * (opts.sizeScale ?? 1) <= b.tip.w / 2 && b.angleJitterDeg <= 5) {
+        if (!b.hasTexture && b.spacingPct >= 50 && b.spacingPct <= 100) return {step:.5};
+        if (b.textureBlendMode === 'Mltp' && b.textureDepth === 1 && b.abrTextureCoverage &&
+            b.grainDepthMinimum >= .8 && !b.textureInverted && b.spacingPct <= 30)
+          return {depth:.6};
+      }
+      if (!b.scatterOn || b.tip.w < 2*b.tip.h || b.hasTexture) return;
+      // A strip of separate dabs already carries soft edges in alpha.
+      // In HSJ an additional radial falloff erased the two outer dabs.
+      // Once those marks are visible again they contribute to width.
+      // The 3-lobe control matched PS at 1/sqrt(2) spread and 3 times
+      // the deposit rate. Keep the original bitmap and one stamp per dab.
+      if (!b.scatterBothAxes && b.dynamicsControlScatter === 2 && !b.dynamicsControlAngle &&
+          b.tip.w >= 6*b.tip.h && b.angleJitterDeg > 0 && !b.sizeJitterPct &&
+          !b.roundnessJitterPct && b.hardness === undefined && b.scatterPct > 0 && b.scatterPct <= 50) {
+        const {w,h,bpp,data} = b.tip;
+        if (bpp !== 1 || data?.length !== w*h) return;
+        let groups = 0, previous = false;
+        for (let x=0; x<w; x++) {
+          let active = false;
+          for (let y=0; y<h; y++) {
+            if (data[y*w+x] >= 32) { active = true; break; }
+          }
+          if (active && !previous) groups++;
+          previous = active;
+        }
+        if (groups === 3) return {range:b.scatterPct * Math.SQRT1_2, step:1/3, hardness:1};
+      }
+      if (!b.scatterBothAxes || b.dynamicsControlScatter !== 0 ||
+          !(b.scatterPct > 0 && b.scatterPct <= 50) || b.angleJitterDeg > 10) return;
+      const aspect = b.tip.h / b.tip.w;
+      // R891. Simultaneous size and roundness jitter overshoot the
+      // nominal band. Anchor the size at the middle of the PS jitter
+      // range and keep both random controls and the short-side pitch.
+      if (b.dynamicsControlAngle === 6 && b.sizeJitterPct >= 90 && b.roundnessJitterPct >= 50 &&
+          b.dynamicsControlSize === 2 && b.minSizeRatio < .25 && b.spacingPct <= 30)
+        return {range:b.scatterPct * aspect, scale:(1+b.minSizeRatio)/2};
+      // With neither jitter, projecting spread alone reduced both the
+      // band and its coverage. Two impressions at half pitch retained
+      // the measured column variation without widening it again.
+      if (b.dynamicsControlAngle === 0 && !b.sizeJitterPct && !b.roundnessJitterPct &&
+          b.dynamicsControlSize === 2 && b.minSizeRatio === 1 && b.angleJitterDeg > 0 &&
+          b.spacingPct >= 20 && b.spacingPct <= 30)
+        return {range:b.scatterPct * aspect, step:.5};
+    }
+
+    // At small diameters HSJ missed whole rows of a tall bristle tip.
+    // Sample over one output pixel vertically, before applying the paper.
+    // Use a fresh mask so the original remains editable and reusable.
+    function abrBristleTip(b, opts) {
+      const t = b.tip;
+      if (b.source !== 'abr' || !t?.data || t.bpp !== 1 || t.data.length !== t.w*t.h ||
+          !(t.w > 0 && t.h >= 5*t.w && t.h <= 8*t.w && t.h <= bruOutputTipCap(opts)) ||
+          !(t.h >= 1.5*b.sizePx && t.h <= 8*b.sizePx) || (opts.sizeScale ?? 1) !== 1 ||
+          b.tipEdgeGamma != null || !b.hasTexture || !b._patternPixels || !(b.textureDepth > 0 && b.textureDepth <= .4) ||
+          b.dynamicsControlFlow !== 2 || b.scatterOn || b.sizeJitterPct || b.roundnessJitterPct ||
+          b.angleJitterDeg || !(b.spacingPct >= 5 && b.spacingPct <= 10) ||
+          !unchangedAbrSingle(b,opts)) return b;
+      const initial = b.dynamicsControlAngle === 5 && b.textureBlendMode === 'linearHeight';
+      const follow = b.dynamicsControlAngle === 6 && b.textureBlendMode === 'Hght';
+      if (!initial && !follow) return b;
+      const {w,h} = t;
+      const sizePx = b.sizePx * Math.SQRT2;
+      const pitch = Math.max(1,Math.round(b.sizePx*w/h)*b.spacingPct/100);
+      const projected = {...b,sizePx,spacingPct:100*pitch/sizePx};
+      // A continuous height texture already has a bristle on every row.
+      // Retain the mask and use the measured edge curve after the bake.
+      if (follow) return {...projected,tipEdgeGamma:.2};
+      const radius = Math.round(h/(2*b.sizePx));
+      const data = new Uint8Array(t.data);
+      for (let i=0; i<data.length; i++) {
+        const y = Math.floor(i/w);
+        const lo = Math.max(-radius,-y), hi = Math.min(radius,h-1-y);
+        for (let j=lo; j<=hi; j++) data[i] = Math.max(data[i],t.data[i+j*w]);
+      }
+      return {...projected,tip:{...t,data}};
+    }
+
     function makeBruInner(brush, opts) {
       opts = opts || {};
+      brush = procreate.resolveSecondaryEdits(brush);
+      // 外来笔的直接调用可只给 pressureMode。与界面一致，显式布尔优先。
+      // 显式要求关闭压感 (pressureMode:'off') 同样覆盖原生 BRU；pressureMode:'on' 仅作用于外来笔。
+      if (opts.pressure === undefined && opts.pressureMode === 'off') {
+        opts = {...opts, pressure:false};
+      } else if (opts.pressure === undefined && opts.pressureMode === 'on' &&
+          brush.source !== 'bru' && !brush._rawBru && !brush._bruExtra && !brush._bruPressure &&
+          !brush._nativeDualFromBru && !brush._nativeTexFromBru && !brush._bruTexParams) {
+        opts = {...opts, pressure:true};
+      }
       // Procreate imports from our BRU bridge normally reconstruct the original
       // native pair. An explicit static output is not that default: detach the
       // live link, but keep the secondary mask for the existing guarded blend.
@@ -183,6 +300,9 @@
         // The output no longer has a live dual, so a verified main grain can
         // stay separate instead of being flattened along with it.
         opts = {...opts, _bruStaticBridge: true, embedSubTip: false};
+      }
+      if (autoAbrEmbedded(brush, opts)) {
+        return makeBruEmbedded(brush, {...opts, forceEmbedSubTip:true});
       }
       const prepared = prepareBruBrushForTip(brush, opts);
       brush = prepared.brush;
@@ -223,10 +343,16 @@
         return { bytes: new Uint8Array(brush._rawBru), pngBytes: null, meta: null,
           tipW: 0, tipH: 0, passthrough: true };
       }
+      const pairedBurn = brush.source === 'abr' && opts.fidelity !== false && !opts.bakeDualBlendLegacy &&
+        brush.bruDualEnabled && brush._abrBurnSubUuid && brush._abrBurnSubUuid === brush.bruDualSubBrush?.bruUuid;
+      const dabFit = abrDabFit(brush,opts);
+      brush = abrBristleTip(brush,opts);
+      if (dabFit?.scale) brush = {...brush,sizePx:brush.sizePx*dabFit.scale};
       const initialTip = prepareBruTip(brush, opts);
       let { tipImg } = initialTip;
       const { synthesizedTip, nativeTipGeometry, subFlatInk, bridgedShapeFlag, nativeShape } = initialTip;
-      const bake = applyBruDualBake(tipImg, brush, opts, subFlatInk);
+      const match = bruIndependentTexture(brush, opts);
+      const bake = applyBruDualBake(tipImg, brush, opts, subFlatInk, match);
       tipImg = bake.tip;
       const dualBakeProtected = bake.protected;
       const bakingDual = bake.bakingDual;
@@ -255,7 +381,6 @@
          带笔尖 PNG 的 B5 修正 f35 编码后可以出墨。'always' 允许非圆笔尖使用精确命中的纹理；
          'off' = 旧行为（烘焙）。用户显式选了 bruTexAsset（pt24 等）时让位给用户选项。
          只用预计算指纹表反查（hsj-textures-lib.matchKnown），不解码整库、不要求先下载纹理库。 */
-      const match = bruIndependentTexture(brush, opts);
       const dormant = match ? null : dormantBruTexture(brush, opts);
       const customTexture = dormant?.data || bruTextureBytes(brush, match);
       const disc = match && !match.custom && !bakingDual && isPlainHardDisc(rgba, w, h);
@@ -398,7 +523,21 @@
           if (brush.wetEdgesOn) wetTexture = texture;
           if (!match) movingLimit = hsjModel.bakedMovingLimit(brush, texture, opts);
           tipForHardness = rgba;   /* 【第401轮】烘焙前的原始笔尖（下一行起 rgba 会被换成副本） */
-          const bakeDepth = brush.textureDepth === undefined ? 0.35 : brush.textureDepth;
+          const paired = pairedBurn
+            ? { flow:brush.flowPct, spacing:opts.spacingOverride > 0 ? opts.spacingOverride : brush.spacingPct } : null;
+          // Calibrated on actual linked strokes. Only soften the static
+          // paper bake, leaving the source PAT, mask and flow unchanged.
+          const halfPaper = brush.source === 'abr' && brush.bruDualEnabled && brush._abrPaperSubUuid &&
+            brush._abrPaperSubUuid === brush.bruDualSubBrush?.bruUuid && opts.textureDepth === undefined;
+          const depth = halfPaper ? brush.textureDepth / 2 : (dabFit?.depth ?? brush.textureDepth ?? 0.35);
+          // BRU 内嵌副笔不再另挂自定义纸纹。静态笔尖取压力范围中点，
+          // 显式关压力时按原笔满压深度处理。
+          const pressureOff = opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off');
+          const bakeDepth = paired && !pressureOff && brush.dynamicsControlTextureDepth === 2
+            ? depth * (1 + (brush.grainDepthMinimum || 0)) / 2 : depth;
+          const bakeTone = paired ? {
+            brightness: brush.textureBrightness || 0, contrast: brush.textureContrast || 0
+          } : grainTone;
           /* 【第435轮（作者：Lead）】把烘焙参数提成变量，供「深度截断」重烘复用（原为内联字面量）。 */
           const bakeOpts = {
             _patternPixels: { w: texture.w, h: texture.h, mode: 1, data: texture.gray },
@@ -407,6 +546,14 @@
             textureScale: brush.textureScale,
             grainDepthMinimum: brush.grainDepthMinimum,
             abrDepthControlFloor: brush.source === 'abr',
+            abrPairedBurn: paired,
+            // Only the static fallback needs a pixel blend. Do not modify
+            // separate texture layers, legacy bakes or edited tone controls.
+            abrStampBlend: brush.source === 'abr' && brush._rawPreset && opts.fidelity !== false &&
+              !opts.bakeDualBlendLegacy && brush._patternPixels?.mode === 1 &&
+              (paired || (!brush.textureBrightness && !brush.textureContrast)) &&
+              brush._rawNormalized?.textureBlendMode === brush.textureBlendMode
+              ? brush.textureBlendMode : undefined,
             // Photoshop scales an actual PAT in document pixels, not as a
             // fraction of the tip bitmap. Pass the nominal BRU diameter only
             // for an ABR specifying the pattern scale and its source pixels.
@@ -421,7 +568,7 @@
           const bakeFloor = hsjModel.bakeAlphaFloor(brush);
           rgba = new Uint8Array(rgba);
           kritaStaticSubtract = stampKritaSubtract(rgba, w, h, brush, opts);
-          if (!kritaStaticSubtract) bakeTextureIntoRGBA(rgba, w, h, bakeOpts, bakeDepth, grainTone, bakeFloor);
+          if (!kritaStaticSubtract) bakeTextureIntoRGBA(rgba, w, h, bakeOpts, bakeDepth, bakeTone, bakeFloor);
           textureBaked = true;
           /* 【第400轮】把阻尼信息挂到笔刷上，供测试与损失报告引用（不改任何输出字段）。
              rawRatio = 阻尼前的原始保留率；damp = 衰减被等比减弱的比例；ratio = 最终保留率。 */
@@ -440,7 +587,7 @@
           const capDepth = hsjModel.textureDepthCap(brush, rawDepthRatio);
           if (capDepth !== null && capDepth < bakeDepth) {
             rgba = new Uint8Array(tipForHardness);
-            bakeTextureIntoRGBA(rgba, w, h, bakeOpts, capDepth, grainTone, bakeFloor);
+            bakeTextureIntoRGBA(rgba, w, h, bakeOpts, capDepth, bakeTone, bakeFloor);
             bakeDepthCap = { rawRatio: rawDepthRatio, sourceDepth: bakeDepth, depth: capDepth };
             /* 只把截断后的深度交给**本次输出**（f123），绝不写回 brush.textureDepth ——
                同一个 brush 对象会被多次转换（关纹理、开纹理、打包），写回会让后一次调用读到被改过的源值
@@ -492,7 +639,7 @@
       /* 【第366轮 Phase 2】纹理深度计算与 f123=1-uiDepth 换算归口至 core/model-hsjpro.js + core/ir.js。 */
       if (texMatchId) {
         const uiDepth = hsjModel.computeGrainUiDepth(
-          texDepthEff === brush.textureDepth ? brush : Object.assign({}, brush, { textureDepth: texDepthEff }), match);
+          texDepthEff === brush.textureDepth ? brush : Object.assign({}, brush, { textureDepth: texDepthEff }), match, opts);
         effectiveTextureDepth = hsjModel.depthToF123(uiDepth);
       }
       const nativeGrainJitter = brush.source === 'bru' ||
@@ -501,14 +648,17 @@
          该层的亮度/对比/反相必须读自副笔自身（sub），不能把主笔的负亮度/零对比错套到副笔暗纹理上（#22 流光纱2 Sub 亮度 +34.8/对比 +38.4 曾被 Main -13.9/0 覆盖）。 */
       const subLayerBrush = (match && match.fromSubGrain && brush.dualSubBrush) ? brush.dualSubBrush : null;
       const layerSource = subLayerBrush || brush;
-      const hardMixGrain = !!texMatchId && hsjModel.isProcreateHardMixGrain(layerSource);
+      const subtractGrain = !!texMatchId && hsjModel.isProcreateSubtractGrain(layerSource);
       // Native A/B (round 509): BRU Hard Mix fills the ink core and leaves holes
       // only on the rim. Multiply preserves this converted coverage mask.
-      const effectiveTextureBlendMode = hardMixGrain ? 0 : brush.bruTextureBlendMode;
-      // Procreate hard-mix Grain encodes ink darkness; BRU texture pixels encode
+      const effectiveTextureBlendMode = subtractGrain ? 0 : (layerSource.bruTextureBlendMode ??
+        (texMatchId && !match?.dense && !match?.fixedPaperFill && !match?.noInvert &&
+          opts.referenceFrame !== 'legacy' && ['procreate','gopaint'].includes(layerSource.source)
+          ? ir.bruGrainCode(layerSource) : undefined));
+      // Procreate Subtract grain here encodes ink darkness; BRU texture pixels encode
       // coverage. Convert polarity once.
       const effectiveTextureInverted = match && match.noInvert ? false
-        : (hardMixGrain ? !layerSource.textureInverted : layerSource.textureInverted);
+        : (subtractGrain ? !layerSource.textureInverted : layerSource.textureInverted);
       const subLayerTone = subLayerBrush && subLayerBrush._params && !subLayerBrush._bruTexParams && !subLayerBrush._nativeTexFromBru
         ? { brightness: Math.max(-100, Math.min(100, Number(subLayerBrush.textureBrightness) || 0)),
             contrast: Math.max(-100, Math.min(100, Number(subLayerBrush.textureContrast) || 0)) }
@@ -517,7 +667,7 @@
       // Round 514 native A/B (网点 #117): flipping polarity without negating
       // brightness turns negative source brightness (-0.39 -> f35=31) into a
       // uniform gray veil (midFrac 66.6% -> 4.0% after negating to f35=71).
-      const mappedGrainTone = hardMixGrain && baseGrainTone && Number(baseGrainTone.brightness)
+      const mappedGrainTone = subtractGrain && baseGrainTone && Number(baseGrainTone.brightness)
         ? { brightness: -baseGrainTone.brightness, contrast: baseGrainTone.contrast }
         : baseGrainTone;
       // Undo the dark encoding of older bridge shapes. New bridge masks already
@@ -558,7 +708,7 @@
           (!brush._bruTipShapeHash || (brush._rawShape && util.md5(brush._rawShape) === brush._bruTipShapeHash))) ||
         (brush._rawTipPng && brush._rawTipPng.length && brush._bruForceRawTipPng)
       );
-      const pngBytes = canRestoreTipRaw
+      const encodedTip = canRestoreTipRaw
         ? new Uint8Array(brush._bruTipRaw || brush._rawTipPng)
         // 中大图降低无损压缩强度，笔尖像素及尺寸保持不变。
         : png.encode(w, h, encodeRgba, w * h >= 128 * 128 ? 1 : undefined);
@@ -583,7 +733,126 @@
       const keepMaxRatio = sizeScale === 1 && (!nativeSize || !Number.isFinite(nativeSize.maxSizePx) ||
         maxSizePx === nativeSize.maxSizePx);
       const keepSizeRatio = keepMaxRatio && (!nativeSize || sizePx === nativeSize.sizePx);
-      let spacingPct = match?.perDab ? match.step : opts.spacingOverride > 0 ? opts.spacingOverride : procreate.sparseStampBruSpacing(brush);
+      const stamp = brush.source === 'procreate' && !match?.perDab && !(opts.spacingOverride > 0)
+        ? procreate.stampForBru(brush, {w,h,rgba:encodeRgba,pngBytes:encodedTip,sizePx}, opts) : null;
+      const pngBytes = stamp?.pngBytes || encodedTip;
+      let spacingPct = match?.perDab ? match.step : opts.spacingOverride > 0 ? opts.spacingOverride :
+        gobrush.stampDistancePct(brush, opts) ?? stamp?.spacingPct ?? brush.spacingPct;
+      const uneditedAbrSpacing = !brush._rawNormalized || brush._rawNormalized.spacingPct === spacingPct;
+      // PS 27.2 steps on the shorter rasterized side of a sampled tip.
+      // A pair of independent sprays has no reliable single-stamp
+      // period when tilt drives both axes or a fixed main tip seeds a
+      // cluster. Also preserve the measured dense multiply paper pair.
+      const pair = brush.dualOn || brush.bruDualEnabled ? brush.dualBrush : null;
+      const independentSpray = brush.scatterOn && brush.scatterPct > 0 && pair?.scatterPct > 0 &&
+        ((brush.dynamicsControlSize === 3 && brush.dynamicsControlAngle === 3) ||
+         (pair.count > 1 && !brush.dynamicsControlSize && !brush.dynamicsControlAngle &&
+          !brush.sizeJitterPct && !brush.angleJitterDeg));
+      const densePaper = pair?.blend === 'Mltp' && brush.textureBlendMode === 'CBrn' &&
+        brush.textureInverted && brush.grainDepthJitter > 0 && spacingPct <= 10;
+      // The BRU image brush steps on its horizontal span before rotation.
+      // Only project the main tip, after resizing, and keep explicit pitches.
+      if (brush.source === 'abr' && brush.sourceFormat !== 'tpl' && opts.fidelity !== false &&
+          opts.referenceFrame !== 'legacy' &&
+          brush._abrSampledMainInterpolate === true && brush._rawSample?.length &&
+          uneditedAbrSpacing && !(opts.spacingOverride > 0) &&
+          !brush._bruExtra && !brush._rawBru && !canRestoreTipRaw && !synthesizedTip &&
+          !match?.perDab && !match?.split && !subFlatInk &&
+            !independentSpray && !densePaper && !brush._pcLinkedSecondary &&
+            brush.roundness > 0 && brush.tip?.w > brush.tip.h &&
+          w > h && spacingPct > 0) {
+        const shortPx = Math.max(1, Math.round(sizePx * brush.tip.h / brush.tip.w));
+        const step = Math.max(1, shortPx * spacingPct / 100);
+        if (step < sizePx * spacingPct / 100) {
+          let left = w, right = -1;
+          for (let y = 0; y < h && (left || right < w - 1); y++) {
+            const start = y * w;
+            for (let x = 0; x < left; x++) {
+              if (encodeRgba[(start + x) * 4 + 3]) { left = x; break; }
+            }
+            for (let x = w - 1; x > right; x--) {
+              if (encodeRgba[(start + x) * 4 + 3]) { right = x; break; }
+            }
+          }
+          const span = right - left + 1;
+          if (span > 0) {
+            spacingPct = Math.min(spacingPct, 100 * step * w / (sizePx * span) * (dabFit?.step ?? 1));
+          }
+        }
+      }
+      // R918 PS 27.2.0 U/V 组实测：Photoshop 随机大小抖动（sizeJitterPct）按每枚随机缩放后直径
+      // 推进步距，平均物理步距为标称值的 [1 - 0.5 * J * (1 - floor)]；画世界 Pro 按固定直径推进，
+      // 跨软件导出时按通用期望步距因子换算（保留用户手动覆盖/已标定缩放对与 legacy 参考系）。
+      if (brush.source === 'abr' && brush.sourceFormat !== 'tpl' && opts.fidelity !== false &&
+          opts.referenceFrame !== 'legacy' && uneditedAbrSpacing && !(opts.spacingOverride > 0) &&
+          !brush._bruExtra && !brush._rawBru && !match?.perDab && !dabFit?.step &&
+          !brush._pcLinkedSecondary && brush.sizeJitterPct > 0 && spacingPct > 0) {
+        const jSz = Math.max(0, Math.min(1, brush.sizeJitterPct / 100));
+        const rawFloor = brush._abrSizeFloor !== undefined ? brush._abrSizeFloor
+          : (brush.dynamicsControlSize === 0 ? 0 : brush.minSizeRatio);
+        const floorSz = Number.isFinite(rawFloor) ? Math.max(0, Math.min(1, rawFloor)) : 0;
+        const jitterMean = 1 - 0.5 * jSz * (1 - floorSz);
+        if (jitterMean > 0 && jitterMean < 1) spacingPct *= jitterMean;
+      }
+      // f90=1 时，扁平主笔的实测点距还要乘短边比例和 f22。
+      // 用图幅尺寸补偿，不改变笔尖像素、圆度、副笔点距或手动指定的间距。
+      if (pairedBurn && !match?.perDab && !(opts.spacingOverride > 0) && w > 0 && w <= h &&
+          brush.roundness > 0 && brush.roundness < 100 && !brush.angle && !brush.angleJitterDeg &&
+          !brush.dynamicsControlRoundness && !brush.roundnessJitterPct && !brush.sizeJitterPct &&
+          brush._rawNormalized && ['roundness', 'angle', 'spacingPct', 'sizePx'].every(k => brush[k] === brush._rawNormalized[k])) {
+        const step = spacingPct * (100 / brush.roundness) * (h / w);
+        if (step > 0 && step <= 1000) spacingPct = step;
+      }
+      // R837 iPad Procreate 5.4.15 + R885–888/R927 画世界 Pro 通用物理步距投影：
+      // Procreate 固定物理步距为 (plotSpacing + 1.5/256)*(√2*D*rd + 1) + 0.5；
+      // 画世界 Pro 新引擎 (f90=1) 按 D * rd * (有效短边 / max(w,h)) * (spacingPct/100) 推进。
+      // 对所有未手改、未走稀疏图幅投影/往返恢复的 Procreate 主/副笔统一换算（含 plotSpacing=0）。
+      const pcNative = brush.source === 'procreate' ? brush._params : null;
+      const pcHasConvMarker = !!pcNative && Object.keys(pcNative).some(k => /^brushConv/i.test(k));
+      if (pcNative && !brush._bruExtra && !brush._rawBru && !brush._nativeArchiveBackup &&
+          !brush._bruPressure && !keepNoShape && !texMatchNoShape &&
+          opts.fidelity !== false && opts.referenceFrame !== 'legacy' && !opts.forceRebuild &&
+          !match?.perDab && !(opts.spacingOverride > 0) &&
+          !stamp?.pngBytes && !stamp?.canvasPitch && (!stamp || stamp.spacingPct === brush.spacingPct) &&
+          Number.isFinite(pcNative.plotSpacing) && pcNative.plotSpacing >= 0 &&
+          spacingPct < 100 &&
+          !pcHasConvMarker &&
+          !pcNative.plotSpacingSpeed && !pcNative.plotSpacingJitter &&
+          (!brush._rawNormalized || (brush.spacingPct === brush._rawNormalized.spacingPct &&
+            brush.roundness === brush._rawNormalized.roundness)) &&
+          Math.abs(pcNative.plotSpacing * 100 * Math.SQRT2 - spacingPct) < 0.01 &&
+          sizePx > 0) {
+        const rd = Math.max(0.05, Math.min(1, (brush.roundness === undefined ? 100 : brush.roundness) / 100));
+        let spanRatio = 1;
+        if (encodeRgba && w > 0 && h > 0 && encodeRgba.length === w * h * 4 &&
+            !brush.bruShapeInverted && !brush.shapeInverted) {
+          let left = w, right = -1, top = h, bottom = -1;
+          for (let y = 0; y < h; y++) {
+            const row = y * w;
+            let x = 0;
+            while (x < w && !encodeRgba[4 * (row + x) + 3]) x++;
+            if (x === w) continue;
+            if (y < top) top = y;
+            bottom = y;
+            if (x < left) left = x;
+            for (let end = w - 1; end > right; end--) {
+              if (encodeRgba[4 * (row + end) + 3]) { right = end; break; }
+            }
+          }
+          if (right >= left) {
+            const visSpan = (brush.bruEngineNew || brush._bruShortStamp)
+              ? Math.min(right - left + 1, bottom - top + 1)
+              : (right - left + 1);
+            spanRatio = Math.max(0.05, visSpan / Math.max(w, h));
+          }
+        }
+        const effSizePx = (brush._pcLinkedEffSize > 0 ? brush._pcLinkedEffSize * sizeScale : sizePx);
+        const physPx = ir.procreateAdvance(effSizePx * rd, pcNative.plotSpacing);
+        const bruPitch = 100 * physPx / (effSizePx * rd * spanRatio);
+        if (Number.isFinite(bruPitch) && bruPitch > 0) {
+          spacingPct = Math.max(BRU_MIN_SPACING_PCT, Math.min(1000, bruPitch));
+        }
+      }
       /* 【第186轮】Procreate 的 spacing 最小可调值是 1%，存成 0 表示「自动间距」而不是
          「无限密」。以前一律钳到 BRU 下限 0.1%，画世界按 dab 逐个盖印，256px 笔尖
          每 0.25px 落一次，网格/网点/描边这类低 alpha 笔尖的间隙被相邻 dab 填满，
@@ -592,16 +861,31 @@
       if (!(spacingPct > 0)) spacingPct = hsjModel.autoLineSpacing(brush, BRU_AUTO_SPACING_PCT, match);
       spacingPct = Math.max(BRU_MIN_SPACING_PCT, Math.min(1000, spacingPct));
       // 原笔只由压力控制流量时，开启传递并保持整笔不透明度恒定（避免与固定喷纹湿边限墨叠加过度减墨）。
-      const flowTransfer = brush._params?.dynamicsPressureOpacityTransfer || 0;
-      const flowOnly = brush.source === 'procreate' && !brush._bruExtra && !brush.dualOn &&
-        !brush.bruDualEnabled && !brush.dualSubBrush && opts.pressure !== false && opts.fidelity !== false &&
-        !(match?.dense === 'spray' && brush.wetEdgesOn) &&
-        !brush.pressureOpacity && brush.minFlowRatio === undefined && brush.bruPressureFlowInfluence === undefined &&
-        brush.minOpacityRatio === 1 && flowTransfer >= 0.5 && (brush._params?.dynamicsPressureOpacity || 0) <= 0;
+      const pencilTransfer = hsjModel.pencilTransfer(brush, opts, match);
+      const flowTransfer = brush.pressureFlow === false ||
+        (brush.dynamicsControlFlow != null && brush.dynamicsControlFlow !== 2)
+        ? 0 : brush._params?.dynamicsPressureOpacityTransfer || 0;
+      // ABR 的 opVr 与 prVr 独立，BRU 共用 f47。未启用的那一路需保持恒定，
+      // 否则单独的不透明度压力会额外触发默认的流量衰减，反之亦然。
+      const abrFlow = hsjModel.abrFlowFloor(brush, opts);
+      const projectedFlow = hsjModel.projectedFlowFloor(brush, opts);
+      const transferFloor = abrFlow ?? projectedFlow;
+      const separateFlowOnly = (transferFloor !== undefined || pencilTransfer?.gain > 0) && !brush.pressureOpacity;
+      // Opening the shared pressure gate for Opacity alone must not turn
+      // on a default flow range when the source explicitly had none.
+      const pixel = brush.source === 'krita' && brush._rawParsedFlags?.pixelFlow;
+      const independentFlowOff = ['gopaint','csp','mtd','krita'].includes(brush.source) &&
+        (brush.pressureFlow === false || (brush.dynamicsControlFlow != null && brush.dynamicsControlFlow !== 2));
+      const fixedFlow = pencilTransfer?.gain === 0 || brush.source === 'abr' || independentFlowOff ||
+        (pixel && !pixel.wash) || (brush.source === 'gopaint' && !brush.dualOn &&
+          brush.gopaintPropBlock && brush.gopaintProps?.pencilPressureFlow === 0);
+      const muteFlow = hsjModel.mutedFlowEdit(brush, opts);
+      const separateOpacityOnly = brush.pressureOpacity && transferFloor === undefined &&
+        brush.minFlowRatio === undefined && (muteFlow || (fixedFlow && brush.bruPressureFlowInfluence === undefined));
       const fullTransfer = match?.dense === 'moving' && opts.pressure !== false && brush.pressureOpacity &&
         flowTransfer === 1 && brush.minFlowRatio === undefined &&
         brush.bruPressureFlowInfluence === undefined;
-      const usePressure = opts.pressure === undefined ? (pressureSizeOn(brush) || !!brush.pressureOpacity || flowOnly) : !!opts.pressure;
+      const usePressure = opts.pressure === undefined ? (pressureSizeOn(brush) || !!brush.pressureOpacity || separateFlowOnly) : !!opts.pressure;
       const preservedPencilFloor = brush.source === 'procreate' && brush.pressureSize &&
         opts.pressure !== false && Number.isFinite(brush._bruPcProjectedSizeFloor) &&
         brush.minSizeRatio === brush._rawNormalized?.minSizeRatio &&
@@ -612,15 +896,16 @@
         brush.minOpacityRatio === brush._rawNormalized.minOpacityRatio;
       const nativeInk = nativeBruFloatFields(brush, brush._rawMeta || brush._bruInkSource, nativeBruWriteKeys);
       const nativeMinOpacity = nativeInk.minOpacityRatio ? brush.minOpacityRatio : undefined;
-      const opacityFloor = hsjModel.opacityOnlyFloor(brush, opts, match);
+      const opacityFloor = pencilTransfer?.opacityFloor ?? hsjModel.opacityOnlyFloor(brush, opts, match, textureBaked);
+      const inkFloor = opacityFloor ?? hsjModel.flowEditOpacityFloor(brush, opts, match, textureBaked);
       // 精细移动颗粒常同时保存触摸和笔端锥度，BRU 只支持一套。保留手动修改。
       const pencil = brush._params;
       // 压力可能只控制流量，此时尺寸和不透明度开关都为关。
-      const penDynamics = usePressure || (opts.pressure !== false && pencil?.dynamicsPressureOpacityTransfer > 0);
+      const penDynamics = usePressure || (opts.pressure !== false && flowTransfer > 0);
       const wetPen = brush.source === 'procreate' && !brush._bruExtra && !brush.dualOn &&
         !brush._pcLinkedSecondary && !brush.dualSubBrush && !brush.bruDualEnabled && brush.wetEdgesOn &&
         brush.scatterOn && brush.scatterCount === 1 &&
-        brush.grainDepthJitter === 0 && pencil?.textureApplication === 0 && pencil.dynamicsPressureOpacityTransfer === 1 &&
+        brush.grainDepthJitter === 0 && pencil?.textureApplication === 0 && flowTransfer === 1 &&
         brush.spacingPct > 0.1 && opts.fidelity !== false;
       const usePenTaper = (match?.dense === 'fine' || match?.dense === 'moving' || match?.dense === 'screen' || match?.dense === 'spray' || wetPen ||
         (brush.source === 'procreate' && !brush._bruExtra && !brush.dualOn && !brush._pcLinkedSecondary &&
@@ -631,6 +916,19 @@
         (pencil.pencilTaperSize > 0.001 || pencil.pencilTaperOpacity > 0.001) &&
         [pencil.pencilTaperSize, pencil.pencilTaperOpacity, pencil.pencilTaperStartLength, pencil.pencilTaperEndLength]
           .every(v => Number.isFinite(v) && v >= 0 && v <= 1);
+      // Procreate 的触摸和手写笔可有不同的锥度。仅明确关闭压感且原档触摸四值全为零时，
+      // 保留手写笔的两个长度和两个强度，但不打开画世界唯一的锥度开关。
+      const dormantPencilTaper = opts.pressure === false && opts.fidelity !== false &&
+        brush.source === 'procreate' && !brush._bruExtra && brush._rawArchive?.length &&
+        !brush.dualOn && !brush.dualSubBrush && !brush.bruDualEnabled && !brush._pcLinkedSecondary &&
+        brush._pcTaperUsesPencil && brush.taperOn && brush._rawNormalized?.taperOn &&
+        (pencil?.pencilTaperSize > 0.001 || pencil?.pencilTaperOpacity > 0.001) &&
+        (pencil.pencilTaperStartLength > 0 || pencil.pencilTaperEndLength > 0) &&
+        ['Size','Opacity','StartLength','EndLength'].every(suffix => {
+          const key = 'taper' + suffix, value = pencil['pencilTaper' + suffix];
+          return pencil[key] === 0 && Number.isFinite(value) && value >= 0 && value <= 1 &&
+            value === brush[key] && value === brush._rawNormalized[key];
+        });
       // 画世界单独保有 f9 和 f50；两者不是可互相重算的同一个参数。
       // 同格式重建只在原几何不动时留住 f9；缩放、改比例和改压感仍走原计算路径。
       const beforeSize = brush._rawState;
@@ -705,6 +1003,37 @@
         ? hsjModel.resolveBurntEdgeBorder(brush, opts, match) : null;
       const bruBorder = burntBorder || { on: !!(brush.borderOn || automaticBorder), blend: brush.borderBlend, brightness: brush.borderBrightness, strength: brush.borderStrength };
       const color = bruProcreateColor(brush);
+      // Krita 的压力和随机传感器互相独立。画世界色相按整圈计，
+      // 只支持随压力增加副色，不能把高压回到前景色的曲线反向写出。
+      const kritaPressure = brush.source === 'krita' && brush.colorPressureOn === true && opts.pressure !== false;
+      const colorPressure = {};
+      if (kritaPressure || brush.source === 'gopaint') {
+        for (const axis of ['Hue', 'Saturation', 'Brightness', 'Secondary']) {
+          if (kritaPressure && axis === 'Secondary' && brush.colorPressureSecondaryReversed) continue;
+          const amount = brush['colorPressure' + axis];
+          if (Number.isFinite(amount) && amount > 0) {
+            colorPressure[axis.toLowerCase()] = Math.min(1, amount) * (kritaPressure && axis === 'Hue' ? 0.5 : 1);
+          }
+        }
+      }
+      const hasColorPressure = Object.keys(colorPressure).length > 0;
+      // 3.5.0 关闭笔压支持时颜色始终取满压。只启用颜色压力时，把最小笔径锁在 100%。
+      const abrColorPressure = brush.source === 'abr' && brush.colorDynamicsOn === true &&
+        brush.dynamicsControlColor === 2 && opts.pressure !== false
+        ? 1 - (Number.isFinite(brush.colorMinRatio) ? Math.max(0, Math.min(1, brush.colorMinRatio)) : 0) : 0;
+      const activeColorPressure = opts.pressure === false ? undefined
+        : brush.colorDynamicsOn !== false && color?.pressure ? color.pressure
+        : hasColorPressure ? colorPressure : abrColorPressure > 0 ? {secondary:abrColorPressure} : undefined;
+      const colorNeedsPressure = !!activeColorPressure && opts.pressure === undefined && !pressureSizeOn(brush) &&
+        !brush._bruExtra;
+      // 第930轮 MuMu 1 画世界 Pro 3.5.0 真机实测（BC930P05-07 vs BC930P21-26）+ 原生 35/35 样本一致：
+      // f36 是画世界真实手写笔压感总闸门；f36=0 时即使 f47=1 也会忽略手写笔压感，退化为固定渐入。
+      // 跨软件纯不透明度/流量压感笔须同时写 f36=1 与 f50=1.0（保持尺寸恒定 100%，不引入大小变化）。
+      const wantOpacityTransfer = opts.pressure === false ? false : separateFlowOnly || !!brush.pressureOpacity;
+      const transferNeedsPressure = wantOpacityTransfer && opts.pressure === undefined && !pressureSizeOn(brush) &&
+        brush.source !== 'bru' && !brush._bruExtra;
+      const gateNeedsPressure = colorNeedsPressure || transferNeedsPressure;
+      const keepFlowFixed = colorNeedsPressure && !brush.pressureFlow && brush.minFlowRatio === undefined;
       const mix = bruMixSettings(brush);
       const mixEdit = editedBruMixControls(brush, mix);
       // The random clock (f65) and the input's slider units are independent.
@@ -714,6 +1043,16 @@
       const linkedPrimary = brush.source === 'procreate' && !brush.dualOn &&
         brush.bruDualEnabled === true && brush.bruDualRefUuid && brush.bruDualSubBrush;
       const flowBrush = linkedPrimary ? Object.assign({}, brush, { dualOn: true }) : brush;
+      // Flow compensation changes the ceiling. BRU f51 is the absolute
+      // low endpoint against that final f25. Manual panel values stay literal.
+      const outputFlow = wetGlaze ? (wetEdge ? hsjModel.wetOverlayEdge.flow : hsjModel.WET_OVERLAY_FLOW)
+        : hsjModel.compensateFlowPct(flowBrush, outputSpacing, sizePx, textureBaked, bruPressure,
+          textureBaked ? { bakeAlphaRatio:rgba && rgba.__bakeAlphaRatio, hasTexLayer:!!(texMatchId && !(match && match.fromSubGrain)) } : undefined);
+      const relativeFloor = pencilTransfer?.gain > 0
+        ? (brush.bruPressureFlowInfluence === undefined ? 1 - pencilTransfer.gain : 0)
+        : transferFloor ?? (keepFlowFixed ? 1 : undefined);
+      const projectedLow = relativeFloor !== undefined && brush.minFlowRatio === undefined
+        ? (outputFlow ?? 1) * relativeFloor : undefined;
       let writtenDualMode = brush.bruDualBlendMode;
       const rawMode = brush.source === 'bru' && brush._rawState;
       if (rawMode && writtenDualMode === rawMode.bruDualBlendMode &&
@@ -722,7 +1061,34 @@
       }
       const nativeProcreateMixLow = brush.source === 'procreate' && !brush._bruExtra &&
         Number.isFinite(brush.dynamicsMix) && brush.dynamicsMix > 0 && brush.dynamicsMix < 0.5;
-      const scatter = hsjModel.compensateScatterPct(brush, opts, subFlatInk);
+      const scatter = dabFit?.range ?? hsjModel.compensateScatterPct(brush, opts, subFlatInk);
+      // Photoshop bVTy=3 uses a minimum, whereas BRU stores the amount of tilt.
+      // The range transfers approximately. A pressure switch does not disable tilt.
+      const tiltRange = (control, minimum) => brush.source === 'abr' && control === 3
+        ? Math.max(0, Math.min(1, 1 - (Number.isFinite(minimum) ? minimum : 0))) : undefined;
+      const tiltSize = brush.tiltSizeDyn ?? tiltRange(brush.dynamicsControlSize, brush.minSizeRatio)
+        ?? (brush.source === 'abr' && (brush.tiltJitterPct || 0) > 0 ? Math.max(0, Math.min(1, brush.tiltJitterPct / 100)) : undefined);
+      const tiltOpacity = brush.tiltOpacityDyn ?? tiltRange(brush.dynamicsControlOpacity, brush.minOpacityRatio)
+        ?? tiltRange(brush.dynamicsControlFlow, brush.abrMinFlowRatio);
+      const tiltSpread = brush.tiltSpreadDyn ?? (brush.source === 'abr' && brush.dynamicsControlScatter === 3 &&
+        brush.scatterOn && (brush.scatterPct || 0) > 0 ? Math.max(0.1, Math.min(1, brush.scatterPct / 100)) : undefined);
+      const tiltOn = brush.bruTiltOn ?? ([tiltSize, tiltOpacity, brush.tiltGradationDyn, tiltSpread]
+        .some(v => v > 1e-6) || undefined);
+      const abrFade = brush.source === 'abr' && brush.taperOn === undefined &&
+        (brush.dynamicsControlSize === 1 || brush.dynamicsControlOpacity === 1 || brush.dynamicsControlFlow === 1)
+        ? (function () {
+            const steps = brush.dynamicsControlSize === 1 ? brush.dynamicsFadeSteps?.size
+              : (brush.dynamicsControlOpacity === 1 ? brush.dynamicsFadeSteps?.opacity : brush.dynamicsFadeSteps?.flow);
+            const stepPx = Math.max(1, (brush.sizePx || 50) * Math.max(0.01, (brush.spacingPct || 25) / 100));
+            const strokeSteps = 500 / stepPx;
+            const frac = Number.isFinite(steps) && steps > 0 ? Math.min(1, strokeSteps / steps) : 0.5;
+            if (frac < 0.25) return null;
+            const end = Math.max(0.15, Math.min(0.85, frac));
+            const sz = brush.dynamicsControlSize === 1 ? Math.max(0.1, Math.min(1, (1 - (Number.isFinite(brush.minSizeRatio) ? brush.minSizeRatio : 0)) * frac)) : 0;
+            const op = brush.dynamicsControlOpacity === 1 ? Math.max(0.1, Math.min(1, (1 - (Number.isFinite(brush.minOpacityRatio) ? brush.minOpacityRatio : 0)) * frac))
+              : (brush.dynamicsControlFlow === 1 ? Math.max(0.1, Math.min(1, (1 - (Number.isFinite(brush.abrMinFlowRatio) ? brush.abrMinFlowRatio : 0)) * frac)) : 0);
+            return { end, size: sz, opacity: op };
+          })() : null;
       const meta = {
         name: brush.name || '',
         bruShapeInverted: bridgedShapeFlag ? !!nativeShape && !!brush.shapeInverted : !!brush.bruShapeInverted,
@@ -766,7 +1132,8 @@
           return util.md5(pngBytes).toUpperCase();
         })()),
         sizePx: subFlatInk && brush.dualSubBrush && brush.dualSubBrush.sizePx > 0
-          ? Math.max(1, Math.min(sizePx, Math.round(brush.dualSubBrush.sizePx * 0.86))) : sizePx,
+          ? Math.max(1, Math.min(sizePx, Math.round(brush.dualSubBrush.sizePx * 0.86)))
+          : sizePx,
         /* 【第195轮】优先用公开字段 maxSizePx（BRU 解析侧现在会回填 f12），再用私有 _rawMaxWidth 兜底。
            旧写法只认 _rawMaxWidth，导致 maxSizePx=800 的笔刷被压到 500，f12/f135/f136 全部失真。 */
         maxSizePx,
@@ -777,7 +1144,7 @@
            保证同格式往返逐字节不变。 */
         spacingPct: outputSpacing,
         opacity: outputOpacity,
-        minSizeRatio: usePressure ? (preservedPencilFloor ?? (brush.minSizeRatio === undefined ? 0.1 : brush.minSizeRatio)) : 1,
+        minSizeRatio: usePressure && !gateNeedsPressure ? (preservedPencilFloor ?? (brush.minSizeRatio === undefined ? 0.1 : brush.minSizeRatio)) : 1,
         _bruNativeSmallWidth: brush._bruNativeSmallWidthFromSource && sizeScale === 1 ? brush._bruNativeSmallWidth
           : nativeSmallWidth ?? ((keepNoShape || keepBuiltinTip) && bridgeTipUnchanged && !brush._bruPcSizeEdited && opts.pressure === undefined &&
             sizeScale === 1 && brush.sizePx === bridgeExtra.sizePx && brush.minSizeRatio === bridgeExtra.nativeMinSizeRatio
@@ -790,11 +1157,17 @@
           /* 原生 BRU 直接重建（fidelity:false / forceRebuild）没有 brushset 的
              _bruFieldSet；从源 _rawMeta 取字段存在性，避免把源里缺失的 f35/f33
              等按解析兜底写回（会压平纹理）。显式编辑由下方 EDIT_KEYS 移除缺失态。 */
-          const fromRaw = brush.source === 'bru' && brush._rawMeta && brush._rawState
-            ? bruAbsentFields(bruFieldNumberSet(brush._rawMeta)) : null;
+          const rawFields = brush.source === 'bru' && brush._rawMeta && brush._rawState
+            ? bruFieldNumberSet(brush._rawMeta) : undefined;
+          const fromRaw = bruAbsentFields(rawFields);
           const keepNativeRotationOff = brush._bruModernRotationOff && brush._rawState &&
             brush.bruRotationMode === brush._rawState.bruRotationMode;
           const out = keepNativeRotationOff ? [115] : [];
+          // 内嵌副笔重建时只有核对过主副引用的 f121 来源。仅借它判断 f26
+          // 是否缺省，不能把副笔模板当作新条目的完整字段表。
+          const inkFields = rawFields ?? (brush.source === 'bru' && brush._pcLinkedSecondary && brush._rawState
+            ? bruFieldNumberSet(brush._bruInkSource) : undefined);
+          if (inkFields && !inkFields.includes(26)) out.push(26);
           // The three independent controls can be absent even on an active
           // brush. Preserve omission only at their native default (see bru.js).
           const ex = brush.source === 'procreate' && brush._bruExtra;
@@ -808,12 +1181,12 @@
           (fromRaw || []).concat(fromSet || []).concat(fromExtra || []).forEach(function (f) { if (out.indexOf(f) < 0) out.push(f); });
           return out.length ? out : undefined;
         })(),
-        minOpacityRatio: nativeMinOpacity ?? opacityFloor ?? (usePressure ? (brush.minOpacityRatio === undefined ? 0.25 : brush.minOpacityRatio) : 1),
+        minOpacityRatio: separateFlowOnly ? 1 : nativeMinOpacity ?? inkFloor ?? (usePressure ? (brush.minOpacityRatio === undefined ? 0.25 : brush.minOpacityRatio) : 1),
         bruSmallAlpha: useOriginalMinOpacity ? bruPressure.minOpacity : nativeMinOpacity,
         pressure: usePressure,
         // 把能写进 .bru 的其它参数一起带上（纹理/散布/抖动/锥度/湿边/混色/颜色动态/圆度硬度/流量）
-        pressureSize: opts.pressure === undefined ? pressureSizeOn(brush) : !!opts.pressure,
-        pressureOpacity: opts.pressure === false ? false : flowOnly || !!brush.pressureOpacity,
+        pressureSize: opts.pressure === undefined ? pressureSizeOn(brush) || gateNeedsPressure : !!opts.pressure,
+        pressureOpacity: wantOpacityTransfer,
         /* 第194轮：压力页标定字段（f67/f117/f134/f138/f139）。默认值 = 画世界面板默认，
            undefined 时 bru.js 不写这些字段，输出与旧版完全一致。 */
         bruFlowSmooth: brush.bruFlowSmooth,
@@ -822,28 +1195,24 @@
            导致带 f114 压力副色的 Procreate 双色笔（#05/#06/#15/#16/#19/#20/#23/#33/#34）两端长出多余黑色尖端/黑团；
            原生 Procreate 无锥度(!taperOn)时显式置 false（写 f134=1 关闭淡入淡出），不损真压感通道 f114。 */
         bruFadeInOut: hsjModel.defaultFadeInOut(brush),
-        bruPressureSizeInfluence: brush.bruPressureSizeInfluence !== undefined
-          ? brush.bruPressureSizeInfluence
-          : ((brush.source !== 'bru' && !brush._bruExtra && opts.pressure !== false && hsjModel && hsjModel.curveToInfluencePct)
-            ? hsjModel.curveToInfluencePct(
-              (brush.procreatePressureCurves && brush.procreatePressureCurves.dynamicsPressureSizeCurve) ||
-              (brush.kritaCurves && brush.kritaCurves.Size))
-            : undefined),
-        bruPressureFlowInfluence: brush.bruPressureFlowInfluence !== undefined
-          ? brush.bruPressureFlowInfluence
-          : flowCurveInfluence(brush, opts),
-        /* 【第399轮（作者：Lead）】接上第388轮烘焙流量守恒补偿：把烘焙后 alpha 保留率交给模型层，
-           它据此在稀疏点距区间上调 flowPct，抵消 grainBake 的乘性压淡。
-           hasTexLayer=true 表示纹理走了独立层、没烘进笔尖，不该补偿。 */
-        flowPct: wetGlaze ? (wetEdge ? hsjModel.wetOverlayEdge.flow : hsjModel.WET_OVERLAY_FLOW)
-          : hsjModel.compensateFlowPct(flowBrush, outputSpacing, sizePx, textureBaked, bruPressure,
-          textureBaked ? { bakeAlphaRatio: rgba && rgba.__bakeAlphaRatio, hasTexLayer: !!(texMatchId && !(match && match.fromSubGrain)) } : undefined),
-        minFlowRatio: flowOnly ? Math.max(0, 1 - flowTransfer) : fullTransfer ? 0 : opacityFloor !== undefined ? 1 : wetGlaze && brush.minFlowRatio === undefined
+        // 第930轮真机实测（BC930P04/P08/P24）：f138/f139 是围绕 p=0.5 的中心缩放，降到 <100% 会砍掉满压 100% 并抬高轻压；
+        // 源端非线性压感曲线由下方原生 f163 (bruPressureCurve) 精确承载，不再通过 curveToInfluencePct 破坏性降幅。
+        bruPressureSizeInfluence: brush.bruPressureSizeInfluence,
+        // With a live f14 and a stored f51 below f25, only the 0% Flow
+        // influence (native f139 = -1) can keep both endpoints unchanged.
+        bruPressureFlowInfluence: muteFlow && brush.minFlowRatio < (outputFlow ?? 1) ? 0 :
+          brush.bruPressureFlowInfluence,
+        flowPct: outputFlow,
+        minFlowRatio: projectedLow ?? transferFloor ?? (separateOpacityOnly ? 1 :
+          fullTransfer ? 0 : opacityFloor !== undefined && brush.minFlowRatio === undefined ? 1 : wetGlaze && brush.minFlowRatio === undefined
           ? Math.max(0, 1 - brush._params.dynamicsPressureOpacityTransfer)
-          : (brush.minFlowRatio === undefined && bruPressure ? bruPressure.minFlow : brush.minFlowRatio),
+          : (brush.minFlowRatio === undefined && bruPressure ? bruPressure.minFlow : brush.minFlowRatio)),
         // 真机单变量样本中 f25 或 f51 改变时 f26 可以保持不变。原生来源单独保留它；
         // 其余仍走原 brushset 过桥和缺省逻辑，不由 f26 反推任何面板值。
-        bruSmallFlow: nativeInk.bruSmallFlow ? brush.bruSmallFlow : bruPressure && brush.minFlowRatio === undefined &&
+        // For a new projection retain the former f26 value, without
+        // multiplying the already absolute endpoint by the ceiling again.
+        bruSmallFlow: nativeInk.bruSmallFlow ? brush.bruSmallFlow : projectedLow !== undefined ? projectedLow :
+          bruPressure && brush.minFlowRatio === undefined &&
           (brush.flowPct === undefined || Math.abs(brush.flowPct - bruPressure.flow) <= 1e-6)
           ? bruPressure.smallFlow : undefined,
         bruLegacyMinWidth: opts.pressure === undefined && pressureSizeOn(brush) &&
@@ -858,14 +1227,15 @@
             const edited = brush._rawNormalized && Object.prototype.hasOwnProperty.call(brush._rawNormalized, 'minRoundnessRatio') && brush.minRoundnessRatio !== brush._rawNormalized.minRoundnessRatio;
             return (hadF137 || edited) ? brush.minRoundnessRatio : undefined;
           }
-          return ((brush.roundnessJitterPct || 0) > 0 || brush.dynamicsControlRoundness || (brush.tiltRoundnessDyn || 0) > 0) && brush.minRoundnessRatio < 1
+          return ((brush.roundnessJitterPct || 0) > 0 || brush.dynamicsControlRoundness || (brush.tiltRoundnessDyn || 0) > 0 ||
+            (brush.roundnessDynamics !== undefined && brush.roundnessDynamics < 0.99)) && brush.minRoundnessRatio < 1
             ? brush.minRoundnessRatio : undefined;
         })(),
         flipXJitter: !!brush.flipXJitter,
         flipYJitter: !!brush.flipYJitter,
         /* 【第401轮（作者：Lead）】#119：优先用烘焙前的笔尖反推硬度，避免烘焙把硬度带偏（实测差 19%）。 */
         hardness: texMatchNoShape && !nativeBuiltinMain ? 1 : (brush.hardness === undefined
-          ? hardnessFromAlpha(tipForHardness || rgba, w, h)
+          ? dabFit?.hardness ?? hardnessFromAlpha(tipForHardness || rgba, w, h)
           : brush.hardness),
         smoothingStrength: brush.smoothingStrength,
         /* 【第351轮】画世界「旋转」滑杆区间是 0–360，**收到负值一律按 0 处理**（第351轮真机实测：
@@ -876,19 +1246,103 @@
            已经在 [0,360] 内的值也原样保留——原生 BRU 里有 `angle = 360` 的笔刷（轻舟`毛流笔`），
            折成 0 会让往返基线多出一条假差异。 */
         angle: subFlatInk ? 0 : ((brush.source === 'bru' || !(brush.angle < 0 || brush.angle > 360)) ? brush.angle : normAngle360(brush.angle)),
-        // ABR jitter is percent of a full circle; BRU stores the +/- degree range.
-        angleJitterDeg: brush.source === 'abr' && brush.angleJitterDeg !== undefined ? Math.max(0, Math.min(180, brush.angleJitterDeg * 1.8)) : (brush.source === 'procreate' ? Math.max(0, Math.min(180, brush.angleJitterDeg || 0)) : brush.angleJitterDeg),
-        // Native UI calibration: 0 off, 1 direction, 2 initial, 3 pressure, 4 stylus side rotation.
+        // ABR jitter is percent of a full circle; SAI2 reads 0..360; BRU stores the +/- degree range (0..180).
+        angleJitterDeg: brush.source === 'abr' && brush.angleJitterDeg !== undefined
+          ? Math.min(180, ir.rotationHalfRange(brush))
+          : brush.source === 'sai2' && Number.isFinite(brush.angleJitterDeg)
+          ? Math.max(0, Math.min(180, brush.angleJitterDeg / 2))
+          : (['procreate', 'ibispaint', 'infpainter', 'prbr'].includes(brush.source)
+          ? Math.max(0, Math.min(180, brush.angleJitterDeg || 0)) : brush.angleJitterDeg),
+        // Native UI calibration: 0 off, 1 direction, 2 initial, 3 pressure, 4 stylus side rotation, 5 stylus azimuth.
         // Procreate/Krita/MyPaint 等来源没有「跟随笔迹方向」这个控制：之前留 undefined 会落到写入端默认值 1
         // （笔迹方向），把角度随机（Procreate 的 Shape Scatter）在视觉上吞掉——同一支包浆从 .abr 进来是
-        // mode 0、从 .brushset 进来却是 1。无显式值时一律 0（关）。
-        bruRotationMode: brush.bruRotationMode !== undefined ? brush.bruRotationMode : (brush.source === 'abr' ? ({0:0,2:3,5:2,6:1,7:1}[brush.dynamicsControlAngle || 0] || 0) : 0),
+        // mode 0、从 .brushset 进来却是 1。无显式值时一律 0（关）；3.5.0 新增 5=手写笔方向对接 Azimuth。
+        bruRotationMode: (function () {
+          const base = brush._rawNormalized || brush._rawState;
+          const userEdited = base && brush.bruRotationMode !== base.bruRotationMode;
+          if (brush.bruRotationMode !== undefined && (brush.bruRotationMode !== 0 || userEdited || !brush.shapeAzimuth)) {
+            return brush.bruRotationMode;
+          }
+          if (brush.shapeAzimuth === true || brush._params?.shapeAzimuth === true || brush.gopaintProps?.shapeAzimuth === 1) return 5;
+          if (brush.bruRotationMode !== undefined) return brush.bruRotationMode;
+          if (brush.source === 'abr') return ({0:0,2:3,4:4,5:2,6:1,7:1}[brush.dynamicsControlAngle || 0] || 0);
+          return (brush.dynamicsControlAngle === 6 || brush.angleFollowStroke === true) ? 1 : 0;
+        })(),
+        opacityJitterPct: (brush.opacityJitterPct || 0) > 0 ? brush.opacityJitterPct : undefined,
+        bruRibbon: brush.bruRibbon !== undefined ? !!brush.bruRibbon : (brush.cspRibbon === true ? true : undefined),
+        bruRoundnessHoriz: brush.bruRoundnessHoriz,
+        bruTaperEffect: brush.bruTaperEffect,
+        bruTexSampleCenter: brush.bruTexSampleCenter,
+        bruTexRandOffsetPerStroke: brush.bruTexRandOffsetPerStroke,
+        bruTexRandOffsetPct: brush.bruTexRandOffsetPct,
+        bruTexDragOffsetPct: brush.bruTexDragOffsetPct,
+        bruTextureRotationDeg: brush.bruTextureRotationDeg !== undefined ? brush.bruTextureRotationDeg
+          : ((!textureBaked && !opts.noTextureBake && Number.isFinite(brush.textureRotation) && Math.abs(brush.textureRotation) > 1e-6)
+              ? (((brush.textureRotation * 180 / Math.PI) % 360) + 360) % 360 : undefined),
+        bruColorMinPressure: brush.bruColorMinPressure !== undefined ? brush.bruColorMinPressure
+          : (brush.source === 'abr' && brush.colorDynamicsOn === true && brush.dynamicsControlColor === 2 &&
+             opts.pressure !== false && Number.isFinite(brush.colorMinRatio)
+             ? Math.max(0, Math.min(1, brush.colorMinRatio)) : undefined),
+        bruShapeSecondaryColor: brush.bruShapeSecondaryColor,
+        bruOpacitySmooth: brush.bruOpacitySmooth,
+        _bruDropF124: brush.source === 'bru' && brush._rawState?.bruOpacitySmooth === false && brush.bruOpacitySmooth === true,
+        bruPaintCursor: brush.bruPaintCursor,
+        bruHoverCursor: brush.bruHoverCursor,
+        bruEngineNew: stamp?.bruEngineNew ?? brush.bruEngineNew,
+        bruTiltOn: tiltOn,
+        _bruRawTiltAngle: (brush.source === 'bru' && brush._rawState && brush.bruTiltAngleDeg === brush._rawState.bruTiltAngleDeg)
+          ? brush._bruRawTiltAngle : undefined,
+        bruTiltAngleDeg: brush.bruTiltAngleDeg ?? (tiltOn ? brush.tiltAngleDeg : undefined),
+        bruTiltOpacity: brush.bruTiltOpacity ?? tiltOpacity,
+        bruTiltGradation: brush.bruTiltGradation ?? brush.tiltGradationDyn,
+        bruTiltSpread: brush.bruTiltSpread ?? tiltSpread,
+        bruTiltSize: brush.bruTiltSize ?? tiltSize,
+        bruPressureCurve: (function () {
+          if (opts.pressure === false) return undefined;
+          if (Array.isArray(brush.bruPressureCurve) && brush.bruPressureCurve.length >= 2) return brush.bruPressureCurve;
+          const isNonIdentity = arr => {
+            if (!Array.isArray(arr) || arr.length < 2) return false;
+            const pts = [];
+            for (const p of arr) {
+              const x = Array.isArray(p) ? Number(p[0]) : Number(p && p.x);
+              const y = Array.isArray(p) ? Number(p[1]) : Number(p && p.y);
+              if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+              pts.push([x, y]);
+            }
+            return !(pts.length === 2 && Math.abs(pts[0][0]) < 1e-3 && Math.abs(pts[0][1]) < 1e-3 &&
+              Math.abs(pts[1][0] - 1) < 1e-3 && Math.abs(pts[1][1] - 1) < 1e-3);
+          };
+          const pcCurves = brush.procreatePressureCurves;
+          const pcFallback = pcCurves && (
+            (isNonIdentity(pcCurves.dynamicsPressureOverall) && pcCurves.dynamicsPressureOverall) ||
+            (brush.pressureSize && isNonIdentity(pcCurves.dynamicsPressureSizeCurve) && pcCurves.dynamicsPressureSizeCurve) ||
+            (brush.pressureOpacity && isNonIdentity(pcCurves.dynamicsPressureOpacityCurve) && pcCurves.dynamicsPressureOpacityCurve) ||
+            (brush.pressureFlow && isNonIdentity(pcCurves.dynamicsPressureOpacityTransferCurve) && pcCurves.dynamicsPressureOpacityTransferCurve) ||
+            null
+          );
+          const src = Array.isArray(brush.pressureCurve) && brush.pressureCurve.length >= 2 ? brush.pressureCurve
+            : (pcFallback
+                ? pcFallback
+                : (Array.isArray(brush.gopaintPressureCurve) && brush.gopaintPressureCurve.length >= 2
+                    ? brush.gopaintPressureCurve.map(pt => ({ x: (Number(pt.x) || 0) / 255, y: (Number(pt.y) || 0) / 255 })) : null));
+          if (!src) return undefined;
+          const pts = [];
+          for (const p of src) {
+            const x = Array.isArray(p) ? Number(p[0]) : Number(p && p.x);
+            const y = Array.isArray(p) ? Number(p[1]) : Number(p && p.y);
+            if (!Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+            pts.push({ x: Math.max(0, Math.min(100, x * 100)), y: Math.max(0, Math.min(100, y * 100)) });
+          }
+          const isIdentity = pts.length === 2 && Math.abs(pts[0].x) < 1e-3 && Math.abs(pts[0].y) < 1e-3 &&
+            Math.abs(pts[1].x - 100) < 1e-3 && Math.abs(pts[1].y - 100) < 1e-3;
+          return isIdentity ? undefined : pts;
+        })(),
         sizeJitterPct: brush.sizeJitterPct,
         spacingJitterPct: match?.stepJitter && !(opts.spacingOverride > 0) ? Math.max(brush.spacingJitterPct || 0, match.stepJitter) : brush.spacingJitterPct,
         flowJitterPct: brush.flowJitterPct,
         countJitterPct: brush.countJitterPct,
         scatterOn: subFlatInk ? false : match?.drift ? true : brush.scatterOn,
-        // 【第366轮 Phase 2】散布跨引擎补偿归口至 core/model-hsjpro.js（14 支实测：Procreate→画世界Pro = 1/√cnt，ABR 沿用 0.15）。
+        // 跨引擎散布补偿由 model-hsjpro.js 按来源、印章数量和动态状态计算。
         scatterPct: match?.drift && !subFlatInk ? Math.max(match.drift, scatter || 0) : scatter,
         scatterBothAxes: brush.scatterBothAxes,
         scatterCount: hsjModel.compensateScatterCount(brush),
@@ -918,7 +1372,7 @@
         // 固定纸纹没有移动模式的抖动。主笔移动颗粒已合成，不把它的随机值移给副纸纹。
         textureOffsetJitter: !subLayerBrush && !match?.fixedPaperFill && match?.dense !== 'spray' && !!brush.textureOffsetJitter,
         // 逐印跟随使用画世界原生的每笔尖纹理开关。f99 反向存储，开启时省略。
-        bruTexturePerTip: match?.perDab ? true :
+        bruTexturePerTip: match?.abrPerTip !== undefined ? match.abrPerTip : match?.perDab ? true :
           (match && match.custom && brush.bruTexturePerTip === undefined ? false : brush.bruTexturePerTip),
         // 第206轮：内置纹理精确命中时照抄原生结构（见上方 texMatch 注释）；未命中时这三项都是 undefined/false，输出不变
         noShape: !nativeMainBitmap && (keepNoShape || (texMatchNoShape && !nativeBuiltinMain)) || undefined,
@@ -948,12 +1402,12 @@
         textureDepth: effectiveTextureDepth,
         grainDepthJitter: !subLayerBrush && (nativeGrainJitter || (brush.grainDepthJitter > 0 && (texMatchId || texAssetId)))
           ? brush.grainDepthJitter : undefined,
-        taperOn: brush.taperOn,
-        _bruMappedTaperStart: usePenTaper ? 8 * pencil.pencilTaperStartLength : bruTaperLength(brush, true),
-        _bruMappedTaperEnd: usePenTaper ? 8 * pencil.pencilTaperEndLength : bruTaperLength(brush, false),
+        taperOn: dormantPencilTaper ? false : (abrFade ? true : brush.taperOn),
+        _bruMappedTaperStart: abrFade ? 0 : (usePenTaper ? 8 * pencil.pencilTaperStartLength : bruTaperLength(brush, true)),
+        _bruMappedTaperEnd: abrFade ? 8 * abrFade.end : (usePenTaper ? 8 * pencil.pencilTaperEndLength : bruTaperLength(brush, false)),
         /* 【第232轮】源 BRU 显式带 f77/f78 的标记必须传下去：bru.js 的写侧靠它决定
            「锥度开关关着也要把尺寸/透明度写出来」。少了这个键，轻舟「色块平铺」f77=0.36 往返成 1。 */
-        _bruTaperFields: brush._bruTaperFields === true,
+        _bruTaperFields: brush._bruTaperFields === true || !!dormantPencilTaper,
         /* 【第232轮·field-matrix】字段存在性旗标与原值：写侧「源有字段就写」靠它们
            （f59/f77/f78/f87/f104/f109——源里出现过的字段不再因开关关闭而消失）。 */
         _bruScatterCountField: brush._bruScatterCountField === true,
@@ -967,8 +1421,8 @@
         _bruHollowAlpha: brush._bruHollowAlpha,
         _bruF135: keepMaxRatio ? brush._bruF135 : undefined,
         _bruF136: keepSizeRatio ? brush._bruF136 : undefined,
-        taperSize: usePenTaper ? pencil.pencilTaperSize : brush.taperSize,
-        taperOpacity: usePenTaper ? pencil.pencilTaperOpacity : brush.taperOpacity,
+        taperSize: abrFade ? abrFade.size : (usePenTaper ? pencil.pencilTaperSize : brush.taperSize),
+        taperOpacity: abrFade ? abrFade.opacity : (usePenTaper ? pencil.pencilTaperOpacity : brush.taperOpacity),
         /* 【第355轮实机对照】画世界湿边 f100=1 在固定画布颗粒层(#07/#13/#16)、高散布粒子(#33/#34) 及
            Procreate 轻湿边(<0.6, 受 f101 反向压黑)下会产生硬黑边/整条变黑；强湿边(>=0.6)非颗粒非散步笔保留湿边，
            且 f129 默认置 0（wetEdgesDepth=1）对齐画世界软水彩。BRU 源与 _bruExtra 往返完全不动。 */
@@ -990,7 +1444,8 @@
         // 仅 Procreate 重度混色(dynamicsMix>=0.5)才自动开混色模式，轻湿混(<0.5)保持普通绘图笔正常出墨。
         smudgeOn: mix.on,
         smudgeAmount: (!mix.on && nativeProcreateMixLow) ? brush.dynamicsMix : mix.amount,
-        bruMixLen: mixEdit.len !== undefined ? mixEdit.len : brush.bruMixLen !== undefined ? brush.bruMixLen : (mix.defaults
+        // R882: zero load drags the existing layer without adding foreground ink.
+        bruMixLen: mix.dragOnly ? 0 : mixEdit.len !== undefined ? mixEdit.len : brush.bruMixLen !== undefined ? brush.bruMixLen : (mix.defaults
           ? (brush.dynamicsLoad > 0 ? Math.max(0.1, Math.min(1, brush.dynamicsLoad)) : (brush.wetEdgesAccumulation > 0 ? Math.max(0.1, Math.min(1, brush.wetEdgesAccumulation)) : 0.6))
           : undefined),
         bruMixWater: mixEdit.water !== undefined ? mixEdit.water : brush.bruMixWater !== undefined ? brush.bruMixWater : (mix.defaults
@@ -1005,14 +1460,14 @@
           if (pcBlur !== undefined && exBlur !== undefined && Math.abs(pcBlur - exBlur) > 1e-6) return pcBlur;
           if (brush.bruMixTaper !== undefined) return brush.bruMixTaper;
           if (pcBlur !== undefined && exBlur === undefined && (brush.dynamicsMix > 0 || pcBlur > 0)) return pcBlur;
-          return mix.defaults ? (brush.taperOn || brush.pressureSize ? 0.5 : 0) : undefined;
+          return mix.defaults ? (!mix.dragOnly && (brush.taperOn || brush.pressureSize) ? 0.5 : 0) : undefined;
         })(),
         colorDynamicsOn: brush.colorDynamicsOn === false ? false : ((color ? color.enabled : brush.colorDynamicsOn) || dualColorAmount > 0.001),
         colorPerTip: brush.colorPerTip,
         colorJitterHue: color ? color.hue : brush.colorJitterHue,
         colorJitterSat: color ? color.saturation : brush.colorJitterSat,
         colorJitterVal: color ? color.brightness : brush.colorJitterVal,
-        bruColorPressure: (brush.colorDynamicsOn !== false && color && opts.pressure !== false) ? color.pressure : undefined,
+        bruColorPressure: activeColorPressure,
         colorJitterFgBg: brush.colorDynamicsOn === false ? 0 : (dualColorAmount > 0.001 ? dualColorAmount : brush.colorJitterFgBg),
         bruUuid: brush.bruUuid,
         bruDualRefUuid: brush.bruDualRefUuid,
@@ -1029,7 +1484,8 @@
         bruDualBlendMode: writtenDualMode,
         /* 【第233轮】审计出的三个「写侧恒用常量」字段：源值必须透到写侧 */
         bruProtoVer: brush.bruProtoVer, hollowColor: brush.hollowColor,
-        _bruNativeSpacingFormula: brush.source === 'bru' ? brush._bruNativeSpacingFormula : undefined,
+        _bruNativeSpacingFormula: brush.source === 'bru' ? brush._bruNativeSpacingFormula :
+          (stamp?.canvasPitch ? 0 : undefined),
         bruLegacyDirection: brush.bruLegacyDirection,
         _bruV7DirectionOff: bruV7DirectionOff(brush),
         oldTexId: brush.oldTexId,
@@ -1044,15 +1500,16 @@
       const bridged = bridgedPressureEdit(brush, opts);
       const pressureEdit = bridged || nativePressureEdit(brush);
       if (pressureEdit !== undefined) {
-        const parts = editedPressureFields(util.concat(brush._rawUnknown || []), pressureEdit, !!bridged);
+        const parts = editedPressureFields(util.concat(brush._rawUnknown || []), pressureEdit);
         if (parts) {
           meta._rawUnknown = parts;
-          // The merged block owns f110..114. A second generated f110 would
-          // switch on dormant HSV for a native secondary-only (f124) brush.
+          // The merged block already owns f110..114.
           meta.bruColorPressure = undefined;
         }
       }
-      if (brush.source === 'procreate' && !brush._pcLinkedSecondary) applyProcreateCanvas(brush, meta);
+      if ((brush.source === 'procreate' || brush.canvasBlendMode !== undefined ||
+          (brush.source !== 'bru' && brush.blendMode && brush.blendMode !== 'normal')) &&
+          !brush._pcLinkedSecondary) applyProcreateCanvas(brush, meta);
       const embeddedEdit = nativePressureEdit(brush.dualSubBrush);
       editEmbeddedPressure(meta, embeddedEdit === undefined ? opts._linkedPressureEdit : embeddedEdit, brush);
       /* 【第297轮（作者：Lead）】显式改动优先于「源里没有」：用户/调用方改过的字段一律写出去，
@@ -1102,8 +1559,16 @@
           bruUuid:[120],bruDualRefUuid:[119,120,121,122],dualSubName:[121],bruDualEnabled:[119],dualBlendMode:[122],bruDualBlendMode:[122],
           smudgeOn:[103,104,105,106,107,108],smudgeAmount:[104],bruMixLen:[105],bruMixWater:[106],bruMixLight:[107],bruMixTaper:[108],smoothingStrength:[80],hollowPct:[44],antialiasLevel:[96],
           bruFlowSmooth:[67],bruFingerPressurePct:[117],bruFadeInOut:[134],
-          bruPressureSizeInfluence:[138],bruPressureFlowInfluence:[139]};
+          bruPressureSizeInfluence:[138],bruPressureFlowInfluence:[139],
+          opacityJitterPct:[15],bruRoundnessHoriz:[66],bruTaperEffect:[79],bruPaintCursor:[85],bruHoverCursor:[86],
+          bruColorMinPressure:[118],bruOpacitySmooth:[124],bruEngineNew:[128],bruTexRandOffsetPct:[131],
+          bruTextureRotationDeg:[132],bruTexSampleCenter:[143],bruTexDragOffsetPct:[144],bruTexRandOffsetPerStroke:[145],
+          bruShapeSecondaryColor:[155],bruRibbon:[156],
+          bruTiltOn:[157],bruTiltAngleDeg:[158],bruTiltOpacity:[159],bruTiltGradation:[160],bruTiltSpread:[161],bruTiltSize:[162]};
         Object.keys(mapping).forEach(k=>{if(meta[k]!==old[k])mapping[k].forEach(f=>fields.add(f));});
+        if (JSON.stringify(meta.bruPressureCurve || null) !== JSON.stringify(brush._rawBruPressureCurve || null)) {
+          if (meta.bruPressureCurve || brush.bruPressureCurve !== undefined) fields.add(163);
+        }
         if (nativeInk.bruSmallFlow && meta.bruSmallFlow !== old.bruSmallFlow) fields.add(26);
         if (pressureEdit !== undefined) {
           for (let f = 110; f <= 114; f++) fields.add(f);
@@ -1128,6 +1593,10 @@
       if (kritaStaticSubtract) warnings.push(convertReportMod.KRITA_BRU_SUBTRACT_WARNING);
       // 只用于对照报告；不是 BRU 格式字段。
       if (dualBakeProtected) meta.dualBakeProtected = true;
+      if (dualBakeProtected && brush.source === 'abr') {
+        // The UI consumes this outcome before showing its static-bake message.
+        meta.bruStaticDualOutcome = {route:'main', reason:'护墨回退', guardApplied:true};
+      }
       if (explicitStaticBridge) {
         if (missingStaticTip) meta.bruStaticDualOutcome = {route:'main', reason:'缺少副笔图像', missingTip:true};
         else if (dualBakeProtected) meta.bruStaticDualOutcome = {route:'main', reason:'护墨回退', guardApplied:true};

@@ -145,10 +145,38 @@
        jitter.size/angle/scatter（抖动，0..1 与角度制）、texture.structure（纹理强度）。
        写回键与读键一一对应，单位按已观测样本（见 _probe/minor-fix/report.md）。 */
     const headFlow = num(head, ['flow'], 1);
+    const useTrajectory = bool(head, ['use-trajectory'], false);
     const wetEdges = num(stroke, ['wet-edges'], 0);
+    const lazyStroke = clamp(num(stroke, ['lazy-stroke'], 0), 0, 1);
     const jitSize = num(jitter, ['size'], 0);
     const jitAngle = num(jitter, ['angle'], 0);
     const jitScatter = num(jitter, ['scatter'], 0);
+    const jitFlow = clamp(num(jitter, ['flow'], 0), 0, 1);
+    const jitTexPos = clamp(num(jitter, ['texture-position'], 0), 0, 1);
+    const tipH = clamp(num(jitter, ['color-hue'], 0), 0, 1);
+    const tipS = clamp(num(jitter, ['color-saturation'], 0), 0, 1);
+    const tipV = clamp(num(jitter, ['color-brightness'], 0), 0, 1);
+    const strH = clamp(num(jitter, ['color-start hue'], 0), 0, 1);
+    const strS = clamp(num(jitter, ['color-start saturation'], 0), 0, 1);
+    const strV = clamp(num(jitter, ['color-start brightness'], 0), 0, 1);
+    const hasTipColor = tipH > 0 || tipS > 0 || tipV > 0;
+    const hasStrokeColor = strH > 0 || strS > 0 || strV > 0;
+    const tiltGrad = clamp(num(dyn, ['tilt - gradation'], 0), 0, 1);
+    const texInvert = bool(tex, ['invert'], false);
+    const texAngle = num(tex, ['angle'], 0);
+    const texScale = num(tex, ['scale'], 1);
+    // Preserve native x/y pairs without assuming whether x increases
+    // with pen elevation or with its complement.
+    const painterProfiles = {};
+    for (const [key, points] of Object.entries(dyn)) {
+      const m = /^(tilt|velocity) profile - (size|flow|scatter|texture|head depth|dilution)$/.exec(key);
+      if (!m || !Array.isArray(points) || points.length < 4 || points.length > 512 ||
+          points.length % 2 || !points.every(Number.isFinite)) continue;
+      const flag = m[1] + ' - effects ' + m[2];
+      painterProfiles[key] = {points:points.slice(), enabled:dyn[flag] === true};
+    }
+    if (Object.values(painterProfiles).some(p => p.enabled) || stroke.blendmode || stroke['glaze-strokes'])
+      warnings.push('Infinite Painter 的倾斜、速度曲线及混合与釉色保留原生值，跨格式效果待验证');
     return {
       brushes: [{
         name: name,
@@ -161,6 +189,8 @@
         hardness: hardness,
         angle: angle,
         roundness: 100,
+        ...(useTrajectory ? { angleFollowStroke: true, bruRotationMode: 1, dynamicsControlAngle: 6 } : {}),
+        ...(lazyStroke > 0 ? { smoothingStrength: lazyStroke } : {}),
         pressure: pressureSize || pressureFlow,
         pressureSize: pressureSize,
         minSizeRatio: minSizeRatio,
@@ -172,10 +202,26 @@
         wetEdgesAmount: clamp(wetEdges, 0, 1),
         sizeJitterPct: clamp(jitSize, 0, 1) * 100,
         angleJitterDeg: clamp(Math.abs(jitAngle), 0, 360),
+        ...(jitFlow > 0 ? { flowJitterPct: jitFlow * 100 } : {}),
+        ...(hasTipColor || hasStrokeColor ? {
+          colorDynamicsOn: true,
+          colorPerTip: hasTipColor ? true : false,
+          colorJitterHue: hasTipColor ? tipH : strH,
+          colorJitterSat: hasTipColor ? tipS : strS,
+          colorJitterVal: hasTipColor ? tipV : strV
+        } : {}),
+        ...(tiltGrad > 0 ? { tiltGradationDyn: tiltGrad } : {}),
         scatterOn: jitScatter > 0,
         scatterPct: clamp(jitScatter, 0, 1) * 100,
         textureDepth: clamp(num(tex, ['structure'], 0), 0, 1),
+        ...(jitTexPos > 0 ? { textureOffsetJitter: true } : {}),
+        ...(texInvert ? { textureInverted: true } : {}),
+        ...(Math.abs(texAngle) > 1e-6 ? { textureRotation: texAngle } : {}),
+        ...(texScale > 0 && Math.abs(texScale - 1) > 1e-6 ? { textureScale: texScale } : {}),
         source: 'infpainter',
+        ...(Object.keys(painterProfiles).length ? {painterProfiles} : {}),
+        ...(Number.isInteger(stroke.blendmode) ? {painterBlendMode:stroke.blendmode} : {}),
+        ...(Number.isFinite(stroke['glaze-strokes']) ? {painterGlazeStrokes:stroke['glaze-strokes']} : {}),
         headName: headName,
         /* 【minor-fix】源 properties.json 全量快照：写侧只覆盖自己映射过的键，
            其余原样写回（第 232 轮纪律：只透传未知、不覆盖已知）。 */
@@ -304,13 +350,13 @@
         if (section !== 'display-name') target[section] = val;
         continue;
       }
-      if (!target[section] || typeof target[section] !== 'object' || Array.isArray(target[section])) {
+      if (!Object.prototype.hasOwnProperty.call(target, section) || !target[section] || typeof target[section] !== 'object' || Array.isArray(target[section])) {
         target[section] = cloneProps(val) || {};
         continue;
       }
       const managed = MANAGED[section] || [];
       for (const key of Object.keys(val)) {
-        if (key === '__proto__' || managed.indexOf(key) >= 0) continue;
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype' || managed.indexOf(key) >= 0) continue;
         target[section][key] = cloneProps(val[key]);
       }
     }
@@ -407,11 +453,86 @@
     props['head-properties']['softness'] = Math.max(0, Math.min(1, 1 - (brush.hardness === undefined ? 1 : brush.hardness)));
     props['head-properties']['angle'] = ((brush.angle || 0) * Math.PI / 180);
     props['head-properties']['flow'] = clamp(brush.flowPct === undefined ? 1 : brush.flowPct, 0, 1);
-    props['stroke-properties']['wet-edges'] = clamp(brush.wetEdgesAmount === undefined ? (brush.wetEdgesOn ? 1 : 0) : brush.wetEdgesAmount, 0, 1);
+    // The reader treats native amounts up to .001 as effectively off.
+    // Preserve those on unrelated edits, while respecting an explicit disable.
+    const nativeWet = src?.['stroke-properties']?.['wet-edges'];
+    const keepWeakWet = nativeWet <= .001 && nativeWet === brush.wetEdgesAmount;
+    props['stroke-properties']['wet-edges'] = brush.wetEdgesOn === false && !keepWeakWet ? 0 :
+      clamp(brush.wetEdgesAmount === undefined ? (brush.wetEdgesOn ? 1 : 0) : brush.wetEdgesAmount, 0, 1);
     props['blend-properties']['smudge-amount'] = clamp(brush.smudgeOn === false ? 0 : (brush.smudgeAmount === undefined ? 0 : brush.smudgeAmount), 0, 1);
     props['jitter-properties']['size'] = clamp((brush.sizeJitterPct || 0) / 100, 0, 1);
-    props['jitter-properties']['angle'] = clamp(brush.angleJitterDeg || 0, 0, 360);
+    props['jitter-properties']['angle'] = clamp(
+      brush.source === 'abr' ? (brush.angleJitterDeg || 0) * 3.6
+      : brush.source === 'sai2' ? (brush.angleJitterDeg || 0) / 2
+      : (brush.angleJitterDeg || 0), 0, 360);
     props['jitter-properties']['scatter'] = clamp(brush.scatterOn === false ? 0 : (brush.scatterPct || 0) / 100, 0, 1);
+    // 非原生 .prbr 或显式改动时写入极性 100% 明确的原生扩展键；未改动的原生 .prbr 由 overlayUnknown 保持逐字节不变
+    const srcHead = (src && src['head-properties']) || {};
+    const srcStroke = (src && src['stroke-properties']) || {};
+    const srcJitter = (src && src['jitter-properties']) || {};
+    const srcDynObj = (src && src['dynamics-properties']) || {};
+    const followsDir = !brush._bruModernRotationOff && (brush.bruRotationMode === 1 || brush.dynamicsControlAngle === 6 ||
+      (brush.angleFollowStroke === true && brush.bruRotationMode !== 0 && brush.dynamicsControlAngle !== 0));
+    const explicitDirOff = brush.angleFollowStroke === false || brush.bruRotationMode === 0 || brush.dynamicsControlAngle === 0;
+    if (!src) {
+      props['head-properties']['use-trajectory'] = !!followsDir;
+    } else if (followsDir && !srcHead['use-trajectory']) {
+      props['head-properties']['use-trajectory'] = true;
+    } else if (explicitDirOff && srcHead['use-trajectory']) {
+      props['head-properties']['use-trajectory'] = false;
+    }
+    if (Number.isFinite(brush.smoothingStrength)) {
+      const nextLazy = clamp(brush.smoothingStrength, 0, 1);
+      if (!src || Math.abs(nextLazy - num(srcStroke, ['lazy-stroke'], 0)) > 1e-6) {
+        props['stroke-properties']['lazy-stroke'] = nextLazy;
+      }
+    }
+    const flowJit = brush.flowJitterPct !== undefined
+      ? clamp(Number(brush.flowJitterPct) / 100, 0, 1)
+      : (!src && opts?.fidelity !== false && Number.isFinite(brush.opacityJitterPct) && brush.opacityJitterPct > 0
+          ? clamp(brush.opacityJitterPct / 100, 0, 1) : undefined);
+    if (flowJit !== undefined && (!src || Math.abs(flowJit - num(srcJitter, ['flow'], 0)) > 1e-6)) {
+      props['jitter-properties']['flow'] = flowJit;
+    }
+    if (!src && brush.colorDynamicsOn) {
+      const perTip = brush.colorPerTip !== false;
+      const h = clamp(Number(brush.colorJitterHue) || 0, 0, 1);
+      const s = clamp(Number(brush.colorJitterSat) || 0, 0, 1);
+      const v = clamp(Number(brush.colorJitterVal) || 0, 0, 1);
+      if (perTip) {
+        props['jitter-properties']['color-hue'] = h;
+        props['jitter-properties']['color-saturation'] = s;
+        props['jitter-properties']['color-brightness'] = v;
+      } else {
+        props['jitter-properties']['color-start hue'] = h;
+        props['jitter-properties']['color-start saturation'] = s;
+        props['jitter-properties']['color-start brightness'] = v;
+      }
+    } else if (src && brush.colorDynamicsOn === false) {
+      for (const k of ['color-hue', 'color-saturation', 'color-brightness', 'color-start hue', 'color-start saturation', 'color-start brightness']) {
+        props['jitter-properties'][k] = 0;
+      }
+    }
+    if (!src) {
+      if (Number.isFinite(brush.bruTexRandOffsetPct) && brush.bruTexRandOffsetPct > 0) {
+        props['jitter-properties']['texture-position'] = clamp(brush.bruTexRandOffsetPct / 100, 0, 1);
+      } else if (brush.textureOffsetJitter === true) {
+        props['jitter-properties']['texture-position'] = 1;
+      }
+      if (brush.hasTexture) {
+        if (brush.textureInverted !== undefined) props['texture-properties']['invert'] = !!brush.textureInverted;
+        if (Number.isFinite(brush.textureRotation) && !brush.grainRotationFollow) props['texture-properties']['angle'] = brush.textureRotation;
+        if (Number.isFinite(brush.textureScale) && brush.textureScale > 0) props['texture-properties']['scale'] = brush.textureScale;
+      }
+    }
+    if (Number.isFinite(brush.tiltGradationDyn) && brush.tiltGradationDyn > 0) {
+      const nextGrad = clamp(brush.tiltGradationDyn, 0, 1);
+      if (!src || Math.abs(nextGrad - num(srcDynObj, ['tilt - gradation'], 0)) > 1e-6) {
+        props['dynamics-properties']['tilt - gradation'] = nextGrad;
+      }
+    } else if (src && brush.tiltGradationDyn === 0 && num(srcDynObj, ['tilt - gradation'], 0) > 0) {
+      props['dynamics-properties']['tilt - gradation'] = 0;
+    }
     /* 压力曲线：源的形状（中间控制点、点数）优先，只把端点缩放到新的下限；
        源没有曲线时才写过去的两点直线。开关关闭时曲线原样保留源值。 */
     const srcDyn = (src && src['dynamics-properties']) || {};
@@ -420,14 +541,42 @@
       if (!on) return Array.isArray(source) ? source.slice() : props['dynamics-properties'][key];
       return rescaleProfile(source, min) || [0, 1, 0.5, (1 + min) / 2, 1, min];
     }
-    const pressureSize = !!brush.pressureSize;
+    const pressureOff = !!(opts && (opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off')));
+    const pressureSize = pressureOff ? false : !!brush.pressureSize;
     props['dynamics-properties']['pressure - effects size'] = pressureSize;
     props['dynamics-properties']['pressure profile - size'] = profileFor('pressure profile - size',
       pressureSize, Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.3 : brush.minSizeRatio)));
-    const pressureFlow = !!brush.pressureOpacity;
+    // The native flow channel is also used for an opacity approximation.
+    // Prefer an actual flow response when converting a foreign brush.
+    const response = !pressureOff && !src && (isNode ? require('./ir.js') : root.BC.ir)?.flowResponse(brush);
+    const pressureFlow = !pressureOff && !!(response?.gain || brush.pressureOpacity);
     props['dynamics-properties']['pressure - effects flow'] = pressureFlow;
     props['dynamics-properties']['pressure profile - flow'] = profileFor('pressure profile - flow',
-      pressureFlow, Math.max(0, Math.min(1, brush.minOpacityRatio === undefined ? 0.3 : brush.minOpacityRatio)));
+      pressureFlow, response?.gain ? 1 - response.gain : Math.max(0, Math.min(1, brush.minOpacityRatio === undefined ? 0.3 : brush.minOpacityRatio)));
+    if (pressureOff) {
+      for (const k of ['pressure - effects dilution', 'pressure - effects head depth',
+          'pressure - effects scatter', 'pressure - effects texture']) {
+        props['dynamics-properties'][k] = false;
+      }
+    }
+    if (src) {
+      for (const [key, profile] of Object.entries(brush.painterProfiles || {})) {
+        const m = /^(tilt|velocity) profile - (size|flow|scatter|texture|head depth|dilution)$/.exec(key);
+        if (!m || !Array.isArray(srcDyn[key])) continue;
+        const axis = m[1] + ' - effects ' + m[2];
+        if (typeof profile?.enabled === 'boolean' && profile.enabled !== (srcDyn[axis] === true))
+          props['dynamics-properties'][axis] = profile.enabled;
+        const points = profile?.points;
+        if (!Array.isArray(points) || JSON.stringify(points) === JSON.stringify(srcDyn[key])) continue;
+        if (points.length < 4 || points.length > 512 || points.length % 2 ||
+            !points.every((v,i) => Number.isFinite(v) && v >= 0 && v <= 1 && (i % 2 || i < 2 || points[i-2] <= v)))
+          throw new Error('Infinite Painter 曲线须由横坐标递增的 0 到 1 坐标对组成');
+        props['dynamics-properties'][key] = points.slice();
+      }
+      const target = props['stroke-properties'];
+      if (Number.isInteger(brush.painterBlendMode)) target.blendmode = brush.painterBlendMode;
+      if (Number.isFinite(brush.painterGlazeStrokes)) target['glaze-strokes'] = brush.painterGlazeStrokes;
+    }
     // preview: 源自带缩略图就原样带回去（Infinite Painter 列表直接显示它），
     // 只有跨格式转进来的笔刷（没有源预览）才用笔尖渲染一张。
     const tip = brush.tip;

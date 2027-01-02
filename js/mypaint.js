@@ -118,6 +118,392 @@
   const MIN_SIZE_RATIO_REPR = 1e-7;
   const MIN_SIZE_RATIO_ZERO_READ = 1e-6;
 
+  // Only a pure blender can be a no-pigment Smudge Tool. A MYB brush
+  // can paint even at smudge=1 when an input subtracts from that value.
+  function pureSmudge(settings) {
+    if (settings.smudge?.base_value !== 1) return false;
+    for (const key of ['eraser','lock_alpha','colorize','paint_mode','posterize']) {
+      const s = settings[key];
+      if (s != null && (num(settings, key, NaN) !== 0 || Object.keys(s.inputs || {}).length)) return false;
+    }
+    const inputs = settings.smudge.inputs || {};
+    return Object.entries(inputs).every(([axis, points]) =>
+      ['pressure','stroke','random'].includes(axis) && Array.isArray(points) &&
+      points.length >= 2 && points[0]?.[0] === 0 && points[points.length-1]?.[0] === 1 &&
+      points.every((pt, i) => Array.isArray(pt) && Number.isFinite(pt[0]) && Number.isFinite(pt[1]) &&
+        pt[1] >= 0 && (!i || pt[0] >= points[i-1][0])));
+  }
+
+  // libmypaint measures travel in the rotated ellipse's local frame. A
+  // direction curve of +1 degree/degree keeps that relative angle fixed.
+  // Photoshop spaces the square sample by diameter, regardless of Rndn.
+  function ellipseMotion(settings, angle, roundness, spacingPct) {
+    if (!(roundness > 0 && roundness < 100)) return;
+    // Photoshop paint strokes cannot alternate erasing and laying down
+    // pigment. Packing these dabs closer together only increases coverage.
+    if (num(settings, 'eraser', 0) || Object.keys(settings.eraser?.inputs || {}).length) return;
+    const inputs = settings.elliptical_dab_angle?.inputs || {};
+    const ratioInputs = settings.elliptical_dab_ratio?.inputs || {};
+    const wet = num(settings, 'smudge', 0);
+    const washes = wet > 0 && wet < 1 && !Object.keys(settings.smudge?.inputs || {}).length &&
+      !num(settings, 'offset_by_random', 0) && !Object.keys(settings.offset_by_random?.inputs || {}).length &&
+      !inputs.direction && inputs.random?.[0]?.[1] === -180 && num(settings, 'opaque_linearize', 0) > 0;
+    if (Object.keys(inputs).some(key => key !== 'direction' && key !== 'random') ||
+        Object.keys(ratioInputs).some(key => key !== 'random' && !(washes && key === 'speed1'))) return;
+    const direction = inputs.direction, random = inputs.random;
+    function linear(points, end, offset, slope) {
+      return Array.isArray(points) && points.length >= 2 &&
+        points[0]?.[0] === 0 && points[points.length-1]?.[0] === end &&
+        points.every((p, i) => Array.isArray(p) && Number.isFinite(p[0]) &&
+          Number.isFinite(p[1]) && (!i || p[0] > points[i-1][0]) &&
+          Math.abs(p[1] - (offset + slope * p[0])) < 1e-5);
+    }
+    if (direction && !linear(direction, 180, 0, 1)) return;
+    const range = Math.abs(random?.[0]?.[1]);
+    if (random && (!(range > 0 && range <= 180) || !linear(random, 1, -range, 2 * range))) return;
+    const ratio = 100 / roundness, radians = angle * Math.PI / 180;
+    // For an unknown heading choose the geometric mean step over all
+    // directions. This balances relative oversampling and undersampling.
+    const factor = direction && !random
+      ? 1 / Math.hypot(Math.cos(radians), ratio * Math.sin(radians))
+      : 2 / (1 + ratio);
+    return { angle, roundness, spacingPct, factor, follows: !!direction,
+      jitterPct: random ? range / 3.6 : 0, washes };
+  }
+
+  // Static reference for an Adobe preset without a velocity channel.
+  // libmypaint 1.6.1 speed probes cross 0.5 at 45 px/s, slope .015.
+  // Use the midpoint of a 384 px stroke at 400 px/s, 4 px input steps.
+  function speedInput(settings, axis, travel) {
+    const gamma = num(settings, axis + '_gamma', NaN);
+    const tau = num(settings, axis + '_slowness', NaN);
+    if (!(gamma >= 0 && gamma <= 8 && tau >= 0 && tau <= 2)) return NaN;
+    const velocity = 400 * travel * (tau ? 1 - Math.exp(-.48 / tau) : 1);
+    const g = 45 + Math.exp(gamma);
+    return .5 + .015 * g * Math.log1p((velocity - 45) / g);
+  }
+
+  function validRadiusPoints(points) {
+    return Array.isArray(points) && points.length >= 2 && points.every((p,i) =>
+      Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]) && (!i || p[0] > points[i-1][0]));
+  }
+
+  // Centered log jitter with equal rates: for every radius ratio u the
+  // reciprocal pair of step lengths B*u/(a*(1+u)), B/(a*(1+u)) sums to
+  // B/a. Splitting opacity into independent dabs avoids a stroke-wide cap.
+  function balancedSpray(settings, b, axes, a, d, hi, lo) {
+    if (a !== d || !(a > 0 && a <= 200) || hi !== -lo ||
+        Object.keys(axes).length !== 1 || b.roundness !== 100 ||
+        !b.scatterOn || !(b.opacity > 0 && b.opacity < 1) || b.flowPct !== undefined ||
+        ['dabs_per_second','tracking_noise','opaque_linearize','offset_by_speed'].some(k =>
+          num(settings, k, 0) !== 0 || Object.keys(settings[k]?.inputs || {}).length) ||
+        Object.keys(settings.elliptical_dab_ratio?.inputs || {}).length ||
+        Object.keys(settings.opaque?.inputs || {}).length ||
+        Object.keys(settings.opaque_multiply?.inputs || {}).some(k => k !== 'pressure')) return;
+    const pressure = settings.opaque_multiply?.inputs?.pressure;
+    if (!pressure || !validRadiusPoints(pressure) || pressure[pressure.length-1][0] !== 1 ||
+        pressure.some(p => p[1] > pressure[pressure.length-1][1])) return;
+    let offset = num(settings, 'offset_by_random', NaN);
+    for (const [axis, pts] of Object.entries(settings.offset_by_random?.inputs || {})) {
+      if (!validRadiusPoints(pts)) return;
+      if (pts.every(p => p[1] === pts[0][1])) offset += pts[0][1];
+      else if (axis === 'direction' && pts.length === 2 && pts[0][0] === 0 && pts[1][0] === 180) {
+        offset += (pts[0][1] + pts[1][1]) / 2;
+      } else if ((axis === 'speed1' || axis === 'speed2') && pts.length === 2 &&
+          !Object.keys(settings[axis + '_gamma']?.inputs || {}).length &&
+          !Object.keys(settings[axis + '_slowness']?.inputs || {}).length) {
+        const x = speedInput(settings, axis, 1);
+        offset += pts[0][1] + (x - pts[0][0]) * (pts[1][1] - pts[0][1]) / (pts[1][0] - pts[0][0]);
+      } else return;
+    }
+    if (!(offset > 0 && offset <= 10)) return;
+    const scale = Math.exp(hi);
+    return { scale, floor: Math.exp(lo - hi), step: 50 / ((a + d) * scale),
+      spread: Math.min(1000, 100 * Math.sqrt(3) * offset / scale),
+      flow: b.opacity, ceiling: 1, opacity: b.opacity, size: b.sizePx, pitch: b.spacingPct,
+      originalAngle: b.angle, originalRoundness: b.roundness, roundness: b.roundness,
+      scatter: b.scatterPct, minimum: b.minSizeRatio, pressure: b.pressureSize };
+  }
+
+  function speedRadius(settings, b, axes, a, d, hi, lo) {
+    if ((!axes.speed1 && !axes.speed2) || !(b.opacity > 0)) return;
+    const fixed = ['speed1_gamma','speed2_gamma','speed1_slowness','speed2_slowness',
+      'tracking_noise','opaque_linearize','dabs_per_second'];
+    if (fixed.some(k => Object.keys(settings[k]?.inputs || {}).length ||
+        (settings[k] != null && !Number.isFinite(num(settings, k, NaN))))) return;
+    if (axes.pressure && (!validRadiusPoints(axes.pressure) || axes.pressure[0][0] !== 0 ||
+        axes.pressure[axes.pressure.length-1][0] !== 1)) return;
+    for (const k of ['offset_by_random','elliptical_dab_ratio','opaque','opaque_multiply']) {
+      if (Object.entries(settings[k]?.inputs || {}).some(([axis,pts]) =>
+        axis !== 'pressure' || !validRadiusPoints(pts) || pts[pts.length-1][0] !== 1)) return;
+    }
+    const base = Math.exp(num(settings, 'radius_logarithmic', NaN));
+    const noise = num(settings, 'tracking_noise', 0);
+    // Approximate extra path length from independent lateral tracking noise.
+    const travel = Math.hypot(1, Math.SQRT2 * noise * base / 4);
+    if (!(base > 0 && travel <= 2 && noise >= 0)) return;
+    let logRadius = atPressure(settings, 'radius_logarithmic', 1, NaN);
+    for (const axis of ['speed1','speed2']) {
+      const pts = axes[axis];
+      if (!pts) continue;
+      const x = speedInput(settings, axis, travel);
+      if (!validRadiusPoints(pts) || !Number.isFinite(x)) return;
+      let i = 1;
+      while (i < pts.length-1 && x > pts[i][0]) i++;
+      // The native mapping extrapolates the terminal segment.
+      const p = pts[i-1], q = pts[i];
+      logRadius += p[1] + (q[1] - p[1]) * (x - p[0]) / (q[0] - p[0]);
+    }
+    if (!(logRadius + lo >= -2 && logRadius + hi <= 6)) return;
+    const floor = Math.exp(lo - hi);
+    // Equal second moments for log-uniform MYB and uniform PS radii.
+    const area = Math.expm1(2 * (lo - hi)) / (2 * (lo - hi));
+    const radius = Math.exp(logRadius + hi) * Math.sqrt(3 * area / (1 + floor + floor * floor));
+    const ratio = atPressure(settings, 'elliptical_dab_ratio', 1, 1);
+    const angles = settings.elliptical_dab_angle?.inputs || {};
+    // Treat random rotation as free only if the sampled directions can
+    // cover a full turn. Retain the previous projection for narrow arcs.
+    if (Object.entries(angles).some(([axis, pts]) =>
+        !['random','direction','speed1','speed2','stroke'].includes(axis) || !validRadiusPoints(pts))) return;
+    const span = pts => pts.reduce((max, p) => Math.max(max, p[1]), -Infinity) -
+      pts.reduce((min, p) => Math.min(min, p[1]), Infinity);
+    const rotating = angles.random && span(angles.random) > 0 &&
+      Object.values(angles).reduce((sum, pts) => sum + span(pts), 0) >= 360;
+    if (!(ratio >= 1 && ratio <= 20) || (ratio > 1 && !rotating)) return;
+    const density = a * 2 / (1 + floor) + d * radius / base;
+    const rate = num(settings, 'dabs_per_second', 0);
+    if (rate < 0 || rate > 200 || a > 200 || d > 200) return;
+    const step = 50 / (density * travel * (ratio + 1) / 2 + rate * radius / 400);
+    const offset = Math.max(0, atPressure(settings, 'offset_by_random', 1, 0));
+    // Native lateral tracking variance at 400 px/s with 4 px events.
+    // Filtered speed is correlated with the random input displacement.
+    let tracking = noise;
+    const lag = num(settings, 'offset_by_speed_slowness', NaN);
+    const velocityOffset = atPressure(settings, 'offset_by_speed', 1, 0);
+    if (lag === 1 && noise > 0 && Math.abs(velocityOffset) <= 1 &&
+        !Object.keys(settings.offset_by_speed_slowness?.inputs || {}).length &&
+        Object.entries(settings.offset_by_speed?.inputs || {}).every(([axis, pts]) =>
+          axis === 'pressure' && validRadiusPoints(pts) && pts[pts.length-1][0] === 1)) {
+      tracking *= Math.sqrt(.37 + (.595 + 6.11 * velocityOffset) ** 2);
+    }
+    const spread = clamp(100 * Math.sqrt(3) * Math.hypot(offset, tracking) * base / radius, 0, 1000);
+    const linear = num(settings, 'opaque_linearize', 0);
+    const n = 1 + linear * Math.max(0, 2 * (a + d) - 1);
+    // Independent scattered dabs can accumulate beyond a single stamp.
+    const uncapped = spread > .01 && (n > 1 || b.opacity < 1);
+    const flow = n > 1 ? 1 - Math.pow(1 - b.opacity, 1 / n) : (uncapped ? b.opacity : undefined);
+    // Without lateral scatter the line stays continuous. A two-pass
+    // opacity ceiling approximates the overlap of large and small dots
+    // without applying the original opacity twice (flow and whole stroke).
+    const ceiling = uncapped ? 1 : n > 1 && b.opacity < 1 ? 1 - (1 - b.opacity) ** 2 : undefined;
+    return { scale: 2 * radius / b.sizePx, spread, step, floor, flow, ceiling,
+      roundness: 100 / ratio, angleJitterPct: rotating ? 50 : undefined,
+      originalAngle: b.angle, originalRoundness: b.roundness,
+      size: b.sizePx, pitch: b.spacingPct, opacity: b.opacity, scatter: b.scatterPct,
+      minimum: b.minSizeRatio, pressure: b.pressureSize };
+  }
+
+  // PS scales both scatter and spacing by the jittered diameter. With
+  // uniform size u, area-weighted displacement scales by sqrt(E[u⁴]/E[u²]).
+  function uniformScatterScale(u) {
+    return u >= 1 ? 1 : Math.sqrt(5 * (1 - u ** 3) / (3 * (1 - u ** 5)));
+  }
+
+  function scatterProjection(dab, b, area) {
+    if (!(dab.spread > .01)) return dab;
+    const factor = uniformScatterScale(dab.floor);
+    dab.spread = Math.min(1000, dab.spread * factor);
+    const pitch = b.sizePx * dab.scale * dab.step / 100;
+    if (pitch >= 1) dab.step *= factor;
+    else if (pitch > 0 && dab.flow > 0 && dab.flow < 1 && b.hardness > 0) {
+      // PS 27.2 under-deposits subpixel scatter. One group per pixel,
+      // adjusted for the integrated native and smoothstep mask areas.
+      const h = b.hardness;
+      const load = area * h / ((h + .3 * (1 - h) ** 2) * pitch);
+      if (load >= 1.5 && load <= 16) {
+        dab.count = Math.round(load);
+        dab.groupFlow = Math.min(1, dab.flow * load / dab.count);
+        dab.hardness = h;
+      }
+    }
+    return dab;
+  }
+
+  // A linear random *log* radius gives a log-uniform diameter. Adobe
+  // size jitter only shrinks a dab, so start at the upper endpoint.
+  function randomRadius(settings, b) {
+    const axes = settings.radius_logarithmic?.inputs || {};
+    const r = axes.random;
+    if (!Array.isArray(r) || r.length !== 2 || r[0]?.[0] !== 0 || r[1]?.[0] !== 1 ||
+        !r.every(p => Number.isFinite(p[1])) ||
+        Object.keys(axes).some(k => !['random','pressure','speed1','speed2'].includes(k)) ||
+        b._mybEllipse || b.smudgeOn || b.eraser || b.sizeJitterPct ||
+        ['eraser','smudge','radius_by_random','dabs_per_basic_radius','dabs_per_actual_radius']
+          .some(k => Object.keys(settings[k]?.inputs || {}).length)) return;
+    const hi = Math.max(r[0][1], r[1][1]), lo = Math.min(r[0][1], r[1][1]);
+    const a = num(settings, 'dabs_per_actual_radius', 0);
+    const d = num(settings, 'dabs_per_basic_radius', 0);
+    if (!(hi > 0 && hi <= 2 && hi > lo && lo >= -2 && a >= 0 && d >= 0 && a + d > 0)) return;
+    const dynamic = speedRadius(settings, b, axes, a, d, hi, lo);
+    if (dynamic) return scatterProjection(dynamic, b, 1);
+    const spray = balancedSpray(settings, b, axes, a, d, hi, lo);
+    if (spray) {
+      const u = spray.floor;
+      const area = 3 * (1 - u * u) / (2 * (hi - lo) * (1 + u + u * u));
+      return scatterProjection(spray, b, area);
+    }
+    const scale = Math.exp(hi), floor = Math.exp(lo - hi);
+    const step = 50 / (a + d * scale);
+    // Add only constant offsets. Neither direction nor speed can be
+    // inferred from a single static Photoshop slider.
+    let offset = b.scatterPct;
+    for (const points of Object.values(settings.offset_by_random?.inputs || {})) {
+      const value = points?.[0]?.[1];
+      if (Array.isArray(points) && points.length >= 2 && Number.isFinite(value) &&
+          points.every(p => p?.[1] === value)) offset += 100 * value;
+    }
+    let spread = clamp(offset * Math.sqrt(3) / scale, 0, 1000);
+    let flow;
+    const linear = num(settings, 'opaque_linearize', 0);
+    if (!a && d >= .5 && linear > 0 && linear <= 1 && b.opacity > 0 &&
+        ['opaque', 'opaque_multiply', 'opaque_linearize'].every(k =>
+          Object.keys(settings[k]?.inputs || {}).every(axis => axis === 'pressure'))) {
+      // Fixed dab count: match the second moment of the log-uniform
+      // radius to PS's uniform size jitter, after opacity linearization.
+      const area = (1 - floor * floor) / (2 * (hi - lo));
+      const alpha = 1 - Math.pow(1 - b.opacity, 1 / (1 + linear * (2 * d - 1)));
+      flow = alpha * area * 3 / (1 + floor + floor * floor);
+      if (!Object.keys(axes).some(k => k !== 'random') &&
+          !Object.keys(settings.offset_by_random?.inputs || {}).length)
+        spread = Math.min(1000, spread * uniformScatterScale(floor));
+    }
+    return { scale, step, spread, floor, flow, opacity: b.opacity, size: b.sizePx, pitch: b.spacingPct,
+      scatter: b.scatterPct, minimum: b.minSizeRatio, pressure: b.pressureSize };
+  }
+
+  // A uniform random opacity is added BEFORE saturation and linearization.
+  // Integrate the per-dab opacity, including both clipped tails.
+  function randomDabOpacity(settings, n, step) {
+    const r = settings.opaque?.inputs?.random;
+    if (!Array.isArray(r) || r.length !== 2 || r[0]?.[0] !== 0 || r[1]?.[0] !== 1 ||
+        !Number.isFinite(r[0][1]) || !Number.isFinite(r[1][1]) ||
+        Object.keys(settings.opaque.inputs).some(k => k !== 'pressure' && k !== 'random') ||
+        Object.keys(settings.opaque_multiply?.inputs || {}).some(k => k !== 'pressure') ||
+        atPressure(settings, 'opaque_multiply', 1, 1) !== 1) return;
+    const value = atPressure(settings, 'opaque', 1, 1);
+    const lo = value + Math.min(r[0][1], r[1][1]);
+    const hi = value + Math.max(r[0][1], r[1][1]);
+    if (!(hi - lo > 1e-6 && hi > 0 && lo < 1)) return;
+    function meanAlpha(power) {
+      const integral = x => Math.max(0, x) + Math.pow(clamp(1 - x, 0, 1), power) / power;
+      return (integral(hi) - integral(lo)) / (hi - lo);
+    }
+    const mean = meanAlpha(1 + 1 / n);
+    if (hi <= 1 || n <= 1 || mean < .01) return { flow: mean, ceiling: Math.min(1, hi) };
+    // Fully saturated outliers make a sparse dark pattern. Match both
+    // moments with fewer, stronger dabs: p*f=E[a], p*f²=E[a²].
+    const second = 2 * mean - meanAlpha(1 + 2 / n);
+    const flow = clamp(second / mean, mean, 1);
+    let ceiling = 1;
+    const pickup = settings.smudge?.inputs?.speed1;
+    if (validRadiusPoints(pickup) && pickup.length === 2 && pickup[0][0] === 0 && pickup[0][1] === 0 &&
+        Object.keys(settings.smudge.inputs).length === 1 && num(settings, 'smudge', 0) === 0 &&
+        !Object.keys(settings.speed1_gamma?.inputs || {}).length &&
+        !Object.keys(settings.speed1_slowness?.inputs || {}).length) {
+      const v = speedInput(settings, 'speed1', 1);
+      const wet = pickup[1][1] * v / pickup[1][0];
+      if (v <= pickup[1][0] && wet > 0 && wet < 1) ceiling = 1 - wet;
+    }
+    return { flow, ceiling, step: step * flow / mean };
+  }
+
+  // White-paper estimate for dense, freely rotating, fully loaded wet
+  // nibs. With pickup fraction k the steady darkness is (1-s)/(1-s*k).
+  // Approximate the painted:fresh area ratio from the native hardness
+  // sweep. Keep the simpler deposit estimate outside this calibration.
+  function wetDab(settings, b, density) {
+    if (b.opacity !== 1 || b.smudgeRadiusLog !== 0 || b.smudgeLength !== .5 ||
+        density < 8 || density > 25 || b.roundness > 20 || b.smudgeAmount < .5 ||
+        ['smudge_radius_log','smudge_length'].some(k => Object.keys(settings[k]?.inputs || {}).length) ||
+        Object.keys(settings.hardness?.inputs || {}).some(k => k !== 'pressure')) return;
+    const hard = atPressure(settings, 'hardness', 1, .5);
+    if (!(hard >= .25 && hard <= 1)) return;
+    const overlap = density * Math.pow(hard, 1.5) / 2;
+    const fresh = 1 - b.smudgeAmount;
+    return fresh * (1 + overlap) / (1 + fresh * overlap);
+  }
+
+  // Project a full-pressure dab onto Photoshop's fixed spacing and flow.
+  // Keep the MYB model and its original curves intact for other writers.
+  function adobeDabs(settings, b) {
+    const e = b._mybEllipse;
+    const radius = settings.radius_logarithmic?.inputs || {};
+    const actual = num(settings, 'dabs_per_actual_radius', 0);
+    const basic = num(settings, 'dabs_per_basic_radius', 0);
+    if (!e || actual < 0 || basic < 0 || actual + basic <= 0 ||
+        Object.keys(radius).some(k => k !== 'pressure') ||
+        ['dabs_per_actual_radius','dabs_per_basic_radius','opaque_linearize','radius_by_random']
+          .some(k => Object.keys(settings[k]?.inputs || {}).length) || b.sizeJitterPct) return;
+    const peak = curveRange(settings, 'radius_logarithmic')?.hi ?? 0;
+    if (!Number.isFinite(peak) || peak < 0 || peak > 6 ||
+        (radius.pressure && peak !== radius.pressure[radius.pressure.length - 1]?.[1])) return;
+    const scale = Math.exp(peak);
+    // Basic dabs are counted per base radius, actual dabs per current radius.
+    const step = (actual + basic) / (actual + basic * scale);
+    const result = { step, pressureSize: b.pressureSize, opacity: b.opacity,
+      scatter: b.scatterPct, wet: b.smudgeAmount, hardness: b.hardness,
+      smudgeLength: b.smudgeLength, smudgeRadiusLog: b.smudgeRadiusLog };
+    // A full-pressure bar that follows the stroke can have a projected
+    // step below the 1% PS limit. Recover the pressure end of its fringe.
+    if (e.follows && !e.jitterPct && !b.smudgeOn && !b.scatterOn && b.opacity === 1 &&
+        b.flowPct === undefined && e.spacingPct * e.factor * step < 1 &&
+        !num(settings, 'opaque_linearize', 0) && Object.keys(settings.hardness?.inputs || {}).every(k => k === 'pressure')) {
+      const h = atPressure(settings, 'hardness', 1, .5);
+      if (h >= 0 && h <= 1) result.peakHardness = h;
+    }
+    if (e.jitterPct !== 50 || e.follows || b.flowPct !== undefined) return result;
+    const linear = num(settings, 'opaque_linearize', 0);
+    if (!(linear > 0 && linear <= 1 && b.opacity > 0)) return result;
+    if (b.scatterOn && !b.smudgeOn && !Object.keys(settings.offset_by_random?.inputs || {}).length) {
+      // Native offset sigma is relative to base radius. A uniform PS
+      // interval needs sqrt(3) times that half-width for the same variance.
+      result.spread = Math.min(1000, b.scatterPct * Math.sqrt(3) / scale);
+    } else if (!e.washes) return result;
+    const n = 1 + linear * (Math.max(1, 2 * (actual + basic)) - 1);
+    if (['opaque', 'opaque_multiply'].some(k =>
+        Object.keys(settings[k]?.inputs || {}).some(axis => axis !== 'pressure'))) {
+      if (b.scatterOn && !b.smudgeOn)
+        Object.assign(result, randomDabOpacity(settings, n, step));
+      return result;
+    }
+    // An ellipse with a uniformly varying aspect ratio covers more area
+    // than one at its mean ratio. Integrate 1/ratio for the fixed PS nib.
+    let area = 1;
+    const r = settings.elliptical_dab_ratio?.inputs?.random;
+    if (r?.length === 2 && r[0]?.[0] === 0 && r[1]?.[0] === 1 && r[0][1] === -r[1][1]) {
+      const d = Math.abs(r[0][1]) * b.roundness / 100;
+      if (d > 0 && d < 1) area = Math.atanh(d) / d;
+    }
+    // A translucent ellipse that varies all the way to a circle can
+    // exchange its flow correction for an equivalent short-axis area.
+    // Fully opaque dabs have no flow correction to give up.
+    if (result.spread && b.opacity < 1 && area > 1 && 100 / b.roundness - Math.abs(r[0][1]) === 1) {
+      result.roundness = b.roundness * area;
+      area = 1;
+    }
+    result.flow = 1 - Math.pow(1 - b.opacity, area / n);
+    // A paint tool cannot pick up color. Approximate three successive
+    // pigment deposits on white, keeping a stroke-wide opacity ceiling.
+    if (e.washes) {
+      const ceiling = wetDab(settings, b, actual + basic * scale);
+      result.ceiling = ceiling ?? b.opacity * (1 - b.smudgeAmount ** 3);
+      if (ceiling !== undefined) result.peakHardness = b.hardness;
+      if (result.flow > 0 && result.flow < 1 && b.roundness <= 20)
+        result.softWash = true;
+    }
+    return result;
+  }
+
   function parseMyb(bytes, fileName) {
     const warnings = [];
     let doc;
@@ -172,19 +558,148 @@
     const parentRaw = doc.parent_brush_name ? String(doc.parent_brush_name) : '';
     // 只剥本工具的前缀 'brushconv/'；不能 split('/').pop()，否则名字本身含 '/'（如「勾线/草稿」）会被截成后半截（#281）
     const parentName = parentRaw.replace(/^brushconv\//, '');
-    const name = (/^brushconv\//.test(parentRaw) ? parentName : (fileName || parentName || 'mypaint'))
-      .replace(/\.[^.]+$/, '');
+    // The embedded brush name is already a display name. Treat a period
+    // as an extension separator only on the input file (e.g. "Ink 1.5.myb").
+    const name = /^brushconv\//.test(parentRaw) ? parentName :
+      (fileName ? fileName.replace(/\.myb$/i, '') : parentName || 'mypaint');
     if (smudge > 0) warnings.push('MyPaint 混色比例已读取；跨引擎混色效果仍需验证');
     if (eraser > 0) warnings.push('MyPaint 橡皮模式已读取；不支持该模式的目标需手动切换橡皮工具');
     if(num(settings,'dabs_per_second',0)>0)warnings.push('该 MyPaint 笔刷含按时间喷点，静态间距只按基础/实际半径采样密度估算');
     const offsetRandom = Math.max(0, num(settings, 'offset_by_random', 0));
     const scatterPct = clamp(offsetRandom * 100, 0, 1000);
     const sizeJitterPct = clamp(Math.max(0, num(settings, 'radius_by_random', 0)) * 100, 0, 100);
-    const colorJitterHue = clamp(Math.abs(num(settings, 'change_color_h', 0)), 0, 1);
-    const colorJitterSat = clamp(Math.max(Math.abs(num(settings, 'change_color_hsl_s', 0)), Math.abs(num(settings, 'change_color_hsv_s', 0))), 0, 1);
-    const colorJitterVal = clamp(Math.max(Math.abs(num(settings, 'change_color_v', 0)), Math.abs(num(settings, 'change_color_l', 0))), 0, 1);
+    const randHalf = key => {
+      const arr = settings[key]?.inputs?.random;
+      if (!Array.isArray(arr) || arr.length < 2) return 0;
+      let lo = Infinity, hi = -Infinity;
+      for (const p of arr) {
+        if (Array.isArray(p) && p.length >= 2 && Number.isFinite(p[1])) {
+          if (p[1] < lo) lo = p[1];
+          if (p[1] > hi) hi = p[1];
+        }
+      }
+      return hi > lo ? (hi - lo) / 2 : 0;
+    };
+    const colorAmt = keys => {
+      const base = Math.max(...keys.map(k => Math.abs(num(settings, k, 0))));
+      if (base > 1e-6) return clamp(base, 0, 1);
+      return clamp(Math.max(...keys.map(randHalf)), 0, 1);
+    };
+    const colorJitterHue = colorAmt(['change_color_h']);
+    const colorJitterSat = colorAmt(['change_color_hsl_s', 'change_color_hsv_s']);
+    const colorJitterVal = colorAmt(['change_color_v', 'change_color_l']);
     const colorDynamicsOn = colorJitterHue > 0.001 || colorJitterSat > 0.001 || colorJitterVal > 0.001;
     const smoothingStrength = clamp(Math.max(0, num(settings, 'slow_tracking', 0)) / 2, 0, 1);
+    const inputPts = (key, axis) => {
+      const arr = settings[key]?.inputs?.[axis];
+      if (!Array.isArray(arr) || arr.length < 2) return null;
+      const pts = [];
+      for (const p of arr) {
+        if (Array.isArray(p) && p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1])) pts.push([p[0], p[1]]);
+      }
+      return pts.length >= 2 ? pts : null;
+    };
+    const evalInput = (pts, x) => {
+      if (!pts || !pts.length) return 0;
+      const sorted = pts.slice().sort((a, b) => a[0] - b[0]);
+      if (x <= sorted[0][0]) return sorted[0][1];
+      if (x >= sorted[sorted.length - 1][0]) return sorted[sorted.length - 1][1];
+      for (let i = 1; i < sorted.length; i++) {
+        if (x <= sorted[i][0]) {
+          const [x0, y0] = sorted[i - 1], [x1, y1] = sorted[i];
+          const t = x1 === x0 ? 0 : (x - x0) / (x1 - x0);
+          return y0 + (y1 - y0) * t;
+        }
+      }
+      return sorted[sorted.length - 1][1];
+    };
+    const extraDyn = {};
+    // 角度：仅严格 1:1 线性 0..180° 方向曲线视为跟随笔迹方向（非线性曲线不可当作方向跟随）
+    const angDir = inputPts('elliptical_dab_angle', 'direction');
+    const angAz = inputPts('elliptical_dab_angle', 'tilt_ascension');
+    const angRand = inputPts('elliptical_dab_angle', 'random');
+    const isLinearDirection = pts => pts && pts.length >= 2 &&
+      Math.abs(evalInput(pts, 0)) <= 1 && Math.abs(evalInput(pts, 180) - 180) <= 1 &&
+      pts.every(([x, y]) => Math.abs(y - x) <= 1.5);
+    if (isLinearDirection(angDir)) {
+      extraDyn.angleFollowStroke = true;
+      extraDyn.dynamicsControlAngle = 6;
+      extraDyn.bruRotationMode = 1;
+    } else if (angAz && curveVaries(angAz)) {
+      extraDyn.shapeAzimuth = true;
+      extraDyn.bruRotationMode = 5;
+    }
+    if (angRand && curveVaries(angRand)) {
+      const ys = angRand.map(p => p[1]);
+      const halfDeg = (Math.max(...ys) - Math.min(...ys)) / 2;
+      if (halfDeg > 0.5) extraDyn.angleJitterDeg = clamp(halfDeg, 0, 180);
+    }
+    // 圆度：随机与压感
+    const ratioRand = inputPts('elliptical_dab_ratio', 'random');
+    if (ratioRand && curveVaries(ratioRand)) {
+      const ys = ratioRand.map(p => p[1]);
+      const delta = Math.max(...ys) - Math.min(...ys);
+      if (delta > 0.01) {
+        const minRound = 100 / Math.max(1, ratio + delta);
+        extraDyn.roundnessJitterPct = clamp((1 - minRound / roundness) * 100, 0, 100);
+      }
+    }
+    const ratioPress = inputPts('elliptical_dab_ratio', 'pressure');
+    if (ratioPress && curveVaries(ratioPress)) {
+      const delta = evalInput(ratioPress, 0) - evalInput(ratioPress, 1);
+      if (delta > 0.01) {
+        const minRound = 100 / Math.max(1, ratio + delta);
+        extraDyn.dynamicsControlRoundness = 2;
+        extraDyn.minRoundnessRatio = clamp(minRound / roundness, 0.05, 1);
+      }
+    }
+    // 不透明度随机
+    const opRand = inputPts('opaque', 'random');
+    if (opRand && curveVaries(opRand) && opacity > 0) {
+      const ys = opRand.map(p => p[1]);
+      const span = Math.max(...ys) - Math.min(...ys);
+      if (span > 0.005) extraDyn.opacityJitterPct = clamp((span / opacity) * 100, 0, 100);
+    }
+    // 倾斜（libmypaint v1.6.1：90°=直立、0°=平放）
+    const tiltSz = inputPts('radius_logarithmic', 'tilt_declination');
+    if (tiltSz && curveVaries(tiltSz)) {
+      const delta = evalInput(tiltSz, 0) - evalInput(tiltSz, 90);
+      if (delta > 0.01) {
+        extraDyn.tiltSizeDyn = clamp((Math.exp(delta) - 1) / 1.5, 0, 1);
+        const knee = tiltSz.find(p => p[0] > 0 && p[0] < 90 && Math.abs(p[1]) < 1e-4);
+        if (knee) extraDyn.tiltAngleDeg = clamp(knee[0], 0, 90);
+      }
+    }
+    const tiltOp = inputPts('opaque', 'tilt_declination');
+    if (tiltOp && curveVaries(tiltOp) && opacity > 0) {
+      const delta = evalInput(tiltOp, 90) - evalInput(tiltOp, 0);
+      if (delta > 0.005) {
+        extraDyn.tiltOpacityDyn = clamp(delta / opacity, 0, 1);
+        if (extraDyn.tiltAngleDeg === undefined) {
+          const knee = tiltOp.find(p => p[0] > 0 && p[0] < 90 && Math.abs(p[1]) < 1e-4);
+          if (knee) extraDyn.tiltAngleDeg = clamp(knee[0], 0, 90);
+        }
+      }
+    }
+    // 速度（speed1，高速相对静止偏移）
+    const spdSz = inputPts('radius_logarithmic', 'speed1');
+    if (spdSz && curveVaries(spdSz)) {
+      const delta = evalInput(spdSz, 4) - evalInput(spdSz, 0);
+      if (Math.abs(delta) > 0.01) {
+        const amt = clamp((Math.exp(delta) - 1) / 0.8, -1, 1);
+        extraDyn.speedSizePct = Math.round(amt * 100);
+        if (amt >= 0) extraDyn.speedSizeDyn = amt;
+      }
+    }
+    const spdOp = inputPts('opaque', 'speed1');
+    if (spdOp && curveVaries(spdOp) && opacity > 0) {
+      const delta = evalInput(spdOp, 4) - evalInput(spdOp, 0);
+      if (Math.abs(delta) > 0.005) {
+        const amt = clamp(delta / opacity, -1, 1);
+        extraDyn.speedOpacityPct = Math.round(amt * 100);
+        if (amt >= 0) extraDyn.speedOpacityDyn = amt;
+      }
+    }
     const result = {
       brushes: [{
         name: name,
@@ -204,6 +719,7 @@
         scatterOn: scatterPct > 0.01,
         scatterPct: scatterPct,
         sizeJitterPct: sizeJitterPct,
+        ...extraDyn,
         colorDynamicsOn: colorDynamicsOn,
         colorJitterHue: colorJitterHue,
         colorJitterSat: colorJitterSat,
@@ -220,11 +736,18 @@
         eraser: eraser > 0,
         eraserAmount: eraser > 0 ? clamp(eraser, 0, 1) : undefined,
         _mybFlowEditable: flowPct !== undefined || unityGate(settings, pressurePoints(settings, 'opaque_multiply')),
+        _mybPureSmudge: pureSmudge(settings),
+        _mybEllipse: ellipseMotion(settings, angle, roundness, spacingPct),
+        ...(Object.keys(extraDyn).length ? { _mybParsedDyn: Object.assign({}, extraDyn) } : {}),
         _rawMyb: bytes,
         source: 'mypaint'
       }],
       warnings: warnings
     };
+    result.brushes[0]._mybAdobeDabs = adobeDabs(settings, result.brushes[0]);
+    result.brushes[0]._mybRandomRadius = randomRadius(settings, result.brushes[0]);
+    if (Object.keys(settings.radius_logarithmic?.inputs || {}).some(k => k !== 'pressure'))
+      warnings.push('MyPaint 含随机、速度或其他动态半径。跨格式只能近似笔径范围，实际粗细会随运笔方式变化。');
     result.brushes[0]._rawBrushState = util.brushFingerprint(result.brushes[0]);
     return result;
   }
@@ -274,6 +797,24 @@
       .sort(function (a, b) { return a[0] - b[0]; });
     return out.length >= 2 ? out : null;
   }
+  function globalPressureCurve(brush) {
+    const raw = (Array.isArray(brush && brush.pressureCurve) && brush.pressureCurve.length >= 2) ? brush.pressureCurve
+      : (Array.isArray(brush && brush.gopaintPressureCurve) && brush.gopaintPressureCurve.length >= 2
+          ? brush.gopaintPressureCurve.map(function (p) { return { x: Number(p.x) / 255, y: Number(p.y) / 255 }; })
+          : procreateCurve(brush, 'dynamicsPressureOverall'));
+    if (!raw || raw.length < 2) return null;
+    const out = [];
+    for (const p of raw) {
+      const x = Array.isArray(p) ? Number(p[0]) : Number(p && p.x);
+      const y = Array.isArray(p) ? Number(p[1]) : Number(p && p.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+      out.push([clamp(x, 0, 1), clamp(y, 0, 1)]);
+    }
+    out.sort(function (a, b) { return a[0] - b[0]; });
+    const linear = out.length === 2 && Math.abs(out[0][0]) < 1e-5 && Math.abs(out[0][1]) < 1e-5 &&
+      Math.abs(out[1][0] - 1) < 1e-5 && Math.abs(out[1][1] - 1) < 1e-5;
+    return linear ? null : out;
+  }
   function curveAt(pts, x) {
     if (x <= pts[0][0]) return pts[0][1];
     for (let i = 1; i < pts.length; i++) {
@@ -293,6 +834,30 @@
       xs = keep.filter(function (x, i) { return keep.indexOf(x) === i; });
     }
     return xs;
+  }
+
+  // libmypaint interpolates in log space. Keep source knots and spend the
+  // remaining input slots where straight log segments shrink the radius most.
+  function logSizeCurve(curve, floor) {
+    const radius = x => floor + (1 - floor) * curveAt(curve, x);
+    const points = curveXs(curve, 8).map(x => [x, Math.log(radius(x))]);
+    while (points.length < 8) {
+      let worst = 0.001, insert = 0, extra;
+      for (let i = 1; i < points.length; i++) {
+        const [x0, y0] = points[i - 1], [x1, y1] = points[i];
+        const x = (x0 + x1) / 2;
+        const target = radius(x);
+        const error = target - Math.exp((y0 + y1) / 2);
+        if (error > worst && x > x0 && x < x1) {
+          worst = error;
+          insert = i;
+          extra = [x, Math.log(target)];
+        }
+      }
+      if (!extra) break;
+      points.splice(insert, 0, extra);
+    }
+    return points;
   }
 
   function dropCurve(settings, key) {
@@ -523,13 +1088,14 @@
     /* 压感开关：pressureSize/pressureOpacity=false 表示「这次导出不要压感」，
        必须真把源曲线摘掉（否则强制关压感的导出会原样留下源曲线）。
        摘曲线时把曲线带来的偏移折进 base，否则尺寸/不透明度会跟着曲线一起飞。 */
-    const sizePress = brush.pressureSize === undefined ? brush.pressure : brush.pressureSize;
+    const pressureOff = !!(opts && (opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off')));
+    const sizePress = pressureOff ? false : (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize);
     /* 不透明度这里只认「导出时明确要求关压感」：
        MyPaint 的 opaque_multiply 很多笔刷自带一个落笔门控曲线（0→1 立刻拉满），
        读侧算出来 pressureOpacity=false（因为整条笔刷不透明度不随压感变），
        拿它当「用户关掉了压感」去摘曲线，会把门控一起摘掉——落笔会多一个圆点。
        明确关压感只有一条可靠信号：调用方传了 opts.pressure === false。 */
-    const opPress = (opts && opts.pressure === false) || (src.pressureOpacity === true && brush.pressureOpacity === false) ? false : true;
+    const opPress = pressureOff || (src.pressureOpacity === true && brush.pressureOpacity === false) ? false : true;
 
     /* 半径：保留源曲线形状，只平移/缩放让顶部落在目标尺寸 */
     const sizePx = clamp(brush.sizePx === undefined ? src.sizePx : brush.sizePx, 1, 4000);
@@ -593,14 +1159,29 @@
     if (opPress === false) {
       const mult = settings.opaque_multiply;
       const mp = mult && mult.inputs && Array.isArray(mult.inputs.pressure) ? mult.inputs.pressure : null;
-      if (!writeFlow && src.flowPct === undefined && curveVaries(mp)) {
+      const splitFlow = writeFlow || src.flowPct !== undefined;
+      const dropMultiplier = !splitFlow && curveVaries(mp);
+      if (dropMultiplier) {
         dropCurve(settings, 'opaque_multiply');
         if (!near(num(settings, 'opaque_multiply', 1), 1, 1e-9)) setBase(settings, 'opaque_multiply', 1);
       }
       const op = settings.opaque;
       const opPts = op && op.inputs && Array.isArray(op.inputs.pressure) ? op.inputs.pressure : null;
-      if (curveVaries(opPts)) dropCurve(settings, 'opaque');
-      if (!near(num(settings, 'opaque', 1), opacity, 1e-9)) setBase(settings, 'opaque', opacity);
+      const dropOpacity = curveVaries(opPts);
+      if (dropOpacity) dropCurve(settings, 'opaque');
+      if (dropMultiplier || dropOpacity || changed('opacity')) {
+        // The imported peak already contains any static opaque_multiply
+        // and constant input offsets. Do not apply them a second time.
+        let factor = splitFlow ? 1 : atPressure(settings, 'opaque_multiply', 1, 1);
+        if (factor <= 0 && opacity > 0) {
+          setBase(settings, 'opaque_multiply', num(settings, 'opaque_multiply', 1) + 1 - factor);
+          factor = 1;
+        }
+        const base = num(settings, 'opaque', 1);
+        const offset = atPressure(settings, 'opaque', 1, 1) - base;
+        if (factor > 0 && !near((base + offset) * factor, opacity, 1e-9))
+          setBase(settings, 'opaque', opacity / factor - offset);
+      }
     } else {
       /* 先按源响应曲线的实际最大端缩放整条 opaque 响应，把最大不透明度落到目标；
          再在最小端重映射承担变化的曲线，使最小/最大比等于目标。只动 base 或在
@@ -636,17 +1217,30 @@
     /* 散布：MyPaint 的 offset_by_random 是「半径倍数」，可以 >1（样本里 1.54），
        不能按百分比钳到 100 —— 那是重写路径的老 bug。 */
     const scatter = brush.scatterOn ? Math.max(0, Math.min(10, (brush.scatterPct || 0) / 100)) : 0;
-    if ((changed('scatterOn') || changed('scatterPct')) && !near(scatter, num(settings, 'offset_by_random', 0), 1e-9))
+    if (changed('scatterOn') && brush.scatterOn === false) {
+      setBase(settings, 'offset_by_random', 0);
+      settings.offset_by_random.inputs = {};
+    } else if ((changed('scatterOn') || changed('scatterPct')) && !near(scatter, num(settings, 'offset_by_random', 0), 1e-9))
       setBase(settings, 'offset_by_random', scatter);
     const jitter = clamp(Math.max(0, brush.sizeJitterPct || 0) / 100, 0, 1);
     if (changed('sizeJitterPct') && !near(jitter, num(settings, 'radius_by_random', 0), 1e-9))
       setBase(settings, 'radius_by_random', jitter);
 
     const colorChanged = changed('colorDynamicsOn');
-    for (const [key, settingName] of [
-      ['colorJitterHue', 'change_color_h'], ['colorJitterSat', 'change_color_hsl_s'], ['colorJitterVal', 'change_color_v']
-    ]) {
-      if (colorChanged || changed(key)) setBase(settings, settingName, brush.colorDynamicsOn ? clamp(brush[key] || 0, 0, 1) : 0);
+    if (colorChanged && brush.colorDynamicsOn === false) {
+      // Both HSV and HSL can contribute at once, including through
+      // speed and random inputs even when a channel's base is zero.
+      for (const key of ['change_color_h','change_color_hsl_s','change_color_hsv_s','change_color_v','change_color_l']) {
+        if (settings[key] === undefined) continue;
+        setBase(settings, key, 0);
+        settings[key].inputs = {};
+      }
+    } else {
+      for (const [key, settingName] of [
+        ['colorJitterHue', 'change_color_h'], ['colorJitterSat', 'change_color_hsl_s'], ['colorJitterVal', 'change_color_v']
+      ]) {
+        if (colorChanged || changed(key)) setBase(settings, settingName, brush.colorDynamicsOn ? clamp(brush[key] || 0, 0, 1) : 0);
+      }
     }
     if (changed('smoothingStrength')) {
       setBase(settings, 'slow_tracking', clamp(brush.smoothingStrength * 2, 0, 10));
@@ -700,7 +1294,7 @@
     // These native inputs add to the existing base value. "All pressure off"
     // removes the variable pressure response, not the static setting or any
     // independent speed, direction, or stroke-state input.
-    if (opts && opts.pressure === false) {
+    if (pressureOff) {
       for (const key of ['hardness', 'smudge', 'offset_by_random']) {
         const points = settings[key]?.inputs?.pressure;
         if (validSmudgePoints(points) && points.every(p => p.length === 2 &&
@@ -781,7 +1375,8 @@
     };
     const smudgeExplicitOff = !!srcSmudge && ((brush.smudgeOn === false && smudgeFieldChanged('smudgeOn')) ||
       (brush.smudgeOn === false && Number(brush.smudgeAmount) === 0 && smudgeFieldChanged('smudgeAmount')));
-    const rawSmudgePts = validSmudgePoints(brush.smudgePressurePointsRaw) || [];
+    const pressureOff = !!(opts && (opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off')));
+    const rawSmudgePts = pressureOff ? [] : (validSmudgePoints(brush.smudgePressurePointsRaw) || []);
     const smudgeBase = smudgeExplicitOff ? 0.0
       : (brush.smudgeOn ? Math.max(0, Math.min(1, brush.smudgeAmount === undefined ? 0.4 : brush.smudgeAmount)) : 0.0);
     const smudgeSetting = setting(smudgeBase, rawSmudgePts.length && !smudgeExplicitOff ? { pressure: rawSmudgePts } : undefined);
@@ -792,13 +1387,17 @@
     const rates = dabRates(brush.spacingPct, 0);
     const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 0.7 : brush.hardness));
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
+    const colorRand = v => {
+      const amt = brush.colorDynamicsOn ? clamp(v || 0, 0, 1) : 0;
+      return amt > 0 ? setting(0.0, { random: [[0, -amt], [1, amt]] }) : setting(0.0);
+    };
     const settings = {
       anti_aliasing: setting(1.0),
-      change_color_h: setting(brush.colorDynamicsOn ? Math.max(0, Math.min(1, brush.colorJitterHue || 0)) : 0.0),
-      change_color_hsl_s: setting(brush.colorDynamicsOn ? Math.max(0, Math.min(1, brush.colorJitterSat || 0)) : 0.0),
+      change_color_h: colorRand(brush.colorJitterHue),
+      change_color_hsl_s: colorRand(brush.colorJitterSat),
       change_color_hsv_s: setting(0.0),
       change_color_l: setting(0.0),
-      change_color_v: setting(brush.colorDynamicsOn ? Math.max(0, Math.min(1, brush.colorJitterVal || 0)) : 0.0),
+      change_color_v: colorRand(brush.colorJitterVal),
       color_h: setting(0.0),
       color_s: setting(0.0),
       color_v: setting(0.0),
@@ -839,27 +1438,32 @@
     };
     // pressure mapping for size / opacity
     /* 【第302轮（作者：Claude）R302-04】源是 Procreate 且带自定义「压力 → 尺寸/不透明度」曲线时，
-       按曲线形状取点（最多 8 点，MyPaint 每条输入的上限），否则保持原来的直线。
-       语义按「最小值 + (1 - 最小值) × 曲线」近似，Procreate 曲线本身是平滑样条，这里按折线取样。 */
-    const sizeCurve = procreateCurve(brush, 'dynamicsPressureSizeCurve');
-    const opacityCurve = procreateCurve(brush, 'dynamicsPressureOpacityCurve');
-    const weakNativeRatio = weakNativePencilSizeRatio(brush, opts);
+       按曲线形状取点（最多 8 点，MyPaint 每条输入的上限），否则回退全局压感曲线（画世界 f163 /
+       天生会画全局曲线 / Procreate dynamicsPressureOverall），再无则保持直线。
+       语义按「最小值 + (1 - 最小值) × 曲线」近似。 */
+    const globalCurve = globalPressureCurve(brush);
+    const sizeCurve = procreateCurve(brush, 'dynamicsPressureSizeCurve') || globalCurve;
+    const opacityCurve = procreateCurve(brush, 'dynamicsPressureOpacityCurve') || globalCurve;
+    const weakNativeRatio = pressureOff ? null : weakNativePencilSizeRatio(brush, opts);
     if (weakNativeRatio !== null) {
       // MyPaint stores additive log-radius. Keep both native diameter
       // endpoints and sample the small linear change between them.
       settings.radius_logarithmic.inputs = {pressure:[0, 0.25, 0.5, 0.75, 1].map(x =>
         [x, Math.log(weakNativeRatio + (1 - weakNativeRatio) * x)])};
-    } else if (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize) {
+    } else if (!pressureOff && (brush.pressureSize === undefined ? brush.pressure : brush.pressureSize)) {
       const rawMinR = Math.max(0, Math.min(1, brush.minSizeRatio === undefined ? 0.3 : brush.minSizeRatio));
       const minR = encodeMinSizeRatio(rawMinR);
       const lo = Math.log(radius * minR);
       const hi = Math.log(radius);
       if (sizeCurve && hi > lo) {
-        const floor = Math.exp(lo - hi);
+        settings.radius_logarithmic.inputs = { pressure: logSizeCurve(sizeCurve, minR) };
+      } else if (hi > lo && brush.source === 'ibispaint' && opts?.fidelity !== false &&
+          opts?.referenceFrame !== 'legacy') {
+        // A two-point log-radius ramp collapses a zero minimum at half
+        // pressure. Sample the linear diameter response before taking logs.
         settings.radius_logarithmic.inputs = {
-          pressure: curveXs(sizeCurve, 8).map(function (x) {
-            return [x, Math.log(Math.max(floor, minR + (1 - minR) * curveAt(sizeCurve, x)))];
-          })
+          pressure: [0, 1/64, 1/16, 1/8, 1/4, 1/2, 3/4, 1].map(x =>
+            [x, x === 0 ? lo - hi : Math.log(rawMinR + (1 - rawMinR) * x)])
         };
       } else if (hi > lo) {
         settings.radius_logarithmic.inputs = {
@@ -867,11 +1471,12 @@
         };
       }
     }
-    if (brush.pressureOpacity) {
+    if (!pressureOff && brush.pressureOpacity) {
       const lo = Math.max(0, Math.min(1, brush.minOpacityRatio === undefined ? 0.3 : brush.minOpacityRatio));
       if (opacityCurve) {
-        /* 第一个点 (0,0) 是落笔门控（压力为 0 不出墨），保留 */
-        const xs = curveXs(opacityCurve, 7).map(function (x) { return x <= 0 ? 0.0001 : x; });
+        /* 第一个点 (0,0) 是落笔门控（压力为 0 不出墨），保留并去重 x=0.0001 */
+        const xs = curveXs(opacityCurve, 7).map(function (x) { return x <= 0 ? 0.0001 : x; })
+          .filter(function (x, i, a) { return a.indexOf(x) === i; });
         settings.opaque_multiply.inputs.pressure = [[0, 0]].concat(xs.map(function (x) {
           return [x, Math.max(0, Math.min(1, lo + (1 - lo) * curveAt(opacityCurve, x)))];
         }));
@@ -880,13 +1485,92 @@
       }
     }
     if (Number.isFinite(brush.flowPct)) {
-      if (brush.pressureOpacity) {
+      if (!pressureOff && brush.pressureOpacity) {
         const response = settings.opaque_multiply.inputs.pressure.slice(1)
           .map(([x, y]) => [x, opacity * (y - 1)]);
         response.unshift([0, response[0][1]]);
         settings.opaque.inputs.pressure = response;
       }
       settings.opaque_multiply = flowGate(clamp(brush.flowPct, 0, 1));
+    }
+    // 跨格式原生动态近似映射（直立/静止零偏移，不干扰无倾斜无速度的基准压感笔迹）：
+    // 1. 不透明度随机（或源无不透明度随机但带流量随机时近似投影）→ opaque.inputs.random
+    const opJitSrc = brush.opacityJitterPct === undefined ? brush.flowJitterPct : brush.opacityJitterPct;
+    if (Number.isFinite(opJitSrc) && opJitSrc > 0 && opacity > 0) {
+      const jitAmt = clamp(opJitSrc / 100, 0, 1);
+      settings.opaque.inputs.random = [[0, -opacity * jitAmt], [1, 0]];
+    }
+    // 2. 角度随机 / 跟随笔迹方向 / 手写笔方位角 → elliptical_dab_angle.inputs
+    const halfAngleDeg = Number.isFinite(brush.angleJitterDeg) && brush.angleJitterDeg > 0
+      ? clamp(brush.source === 'abr' ? brush.angleJitterDeg * 3.6
+        : brush.source === 'sai2' ? brush.angleJitterDeg / 2 : brush.angleJitterDeg, 0, 180)
+      : 0;
+    if (halfAngleDeg > 0.5) {
+      settings.elliptical_dab_angle.inputs.random = [[0, -halfAngleDeg], [1, halfAngleDeg]];
+    }
+    const followsDir = !brush._bruModernRotationOff && (brush.bruRotationMode === 1 || brush.dynamicsControlAngle === 6 ||
+      (brush.angleFollowStroke === true && brush.bruRotationMode !== 0 && brush.dynamicsControlAngle !== 0));
+    if (followsDir) {
+      settings.elliptical_dab_angle.inputs.direction = [[0, 0], [180, 180]];
+    } else if (brush.bruRotationMode === 5 || brush.shapeAzimuth === true) {
+      settings.elliptical_dab_angle.inputs.tilt_ascension = [[-180, -180], [180, 180]];
+    }
+    // 3. 圆度随机 / 圆度压感 → elliptical_dab_ratio.inputs
+    if (Number.isFinite(brush.roundnessJitterPct) && brush.roundnessJitterPct > 0) {
+      const baseRound = Math.max(5, Math.min(100, brush.roundness === undefined ? 100 : brush.roundness));
+      const baseRatio = 100 / baseRound;
+      const minRound = Math.max(5, baseRound * (1 - clamp(brush.roundnessJitterPct / 100, 0, 0.95)));
+      const ratioDelta = Math.max(0, Math.min(9, 100 / minRound - baseRatio));
+      if (ratioDelta > 0.01) settings.elliptical_dab_ratio.inputs.random = [[0, 0], [1, ratioDelta]];
+    }
+    if (!pressureOff && brush.dynamicsControlRoundness === 2 &&
+        Number.isFinite(brush.minRoundnessRatio) && brush.minRoundnessRatio >= 0 && brush.minRoundnessRatio < 1) {
+      const baseRound = Math.max(5, Math.min(100, brush.roundness === undefined ? 100 : brush.roundness));
+      const baseRatio = 100 / baseRound;
+      const minRound = Math.max(5, baseRound * brush.minRoundnessRatio);
+      const ratioDelta = Math.max(0, Math.min(9, 100 / minRound - baseRatio));
+      if (ratioDelta > 0.01) settings.elliptical_dab_ratio.inputs.pressure = [[0, ratioDelta], [1, 0]];
+    }
+    // Krita 喷枪速率（_kritaAirbrush.rate / PaintOpSettings/rate）→ dabs_per_second
+    if (brush.source === 'krita') {
+      const airRate = Number(brush._kritaAirbrush?.rate ?? brush._rawParsedFlags?.pixelAirbrushTiming);
+      if (Number.isFinite(airRate) && airRate > 0) {
+        settings.dabs_per_second = setting(clamp(airRate, 0, 100));
+      }
+    }
+    // 4. 倾斜大小 / 不透明度 → tilt_declination（MyPaint 90°=直立、0°=平放，直立处恒 0 偏移）
+    const tiltSizeAmt = Number.isFinite(brush.tiltSizeDyn) && brush.tiltSizeDyn > 0
+      ? clamp(brush.tiltSizeDyn, 0, 1)
+      : (brush.dynamicsControlSize === 3 && Number.isFinite(brush.minSizeRatio) && brush.minSizeRatio < 1
+          ? clamp(1 - brush.minSizeRatio, 0, 1) : 0);
+    const tiltOpAmt = Number.isFinite(brush.tiltOpacityDyn) && brush.tiltOpacityDyn > 0
+      ? clamp(brush.tiltOpacityDyn, 0, 1)
+      : (brush.dynamicsControlOpacity === 3 && Number.isFinite(brush.minOpacityRatio) && brush.minOpacityRatio < 1
+          ? clamp(1 - brush.minOpacityRatio, 0, 1) : 0);
+    // libmypaint v1.6.1: 90 - 60 * hypot(xtilt, ytilt). Keep the neutral
+    // segment above the source elevation. A zero threshold has no active span.
+    const elevation = Number.isFinite(brush.tiltAngleDeg) ? clamp(brush.tiltAngleDeg, 0, 90) : 60;
+    function tiltCurve(amount) {
+      return elevation < 90 ? [[0, amount], [elevation, 0], [90, 0]] : [[0, amount], [90, 0]];
+    }
+    if (tiltSizeAmt > 0 && elevation > 0) {
+      settings.radius_logarithmic.inputs.tilt_declination = tiltCurve(Math.log(1 + tiltSizeAmt * 1.5));
+    }
+    if (tiltOpAmt > 0 && opacity > 0 && elevation > 0) {
+      settings.opaque.inputs.tilt_declination = tiltCurve(-opacity * tiltOpAmt);
+    }
+    // speed1 is logarithmic and can be negative at low speeds. libmypaint
+    // extrapolates both end segments, so keep each end flat.
+    const ir = isNode ? require('./ir.js') : root.BC.ir;
+    const speedSzAmt = clamp(ir.signedSpeed(brush, 'size'), -1, 1);
+    const speedOpAmt = clamp(ir.signedSpeed(brush, 'opacity'), -1, 1);
+    const speedCurve = delta => [[-2, 0], [0, 0], [4, delta], [5, delta]];
+    if (Math.abs(speedSzAmt) > 1e-3) {
+      settings.radius_logarithmic.inputs.speed1 = speedCurve(Math.log(1 + speedSzAmt * 0.8));
+    }
+    if (Math.abs(speedOpAmt) > 1e-3 && opacity > 0) {
+      const delta = clamp(opacity * speedOpAmt, -opacity, 1 - opacity);
+      if (delta) settings.opaque.inputs.speed1 = speedCurve(delta);
     }
     const doc = {
       comment: 'BrushConv exported MyPaint brush',

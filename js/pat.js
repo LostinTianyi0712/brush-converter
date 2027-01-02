@@ -72,12 +72,26 @@
     return out;
   }
 
+  function validatePatternArgs(w, h, id) {
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || w > 65535 || h > 65535) {
+      throw new Error('PAT 尺寸非法: ' + w + 'x' + h);
+    }
+    if (typeof id !== 'string' || id.length > 255 || !/^[\x00-\x7f]*$/.test(id)) {
+      throw new Error('PAT ID 非法（须为 <=255 字节 ASCII）');
+    }
+  }
+
+  function emptySlotBytes(channelCount) {
+    return new Uint8Array(Math.max(0, CHANNEL_SLOTS + 2 - channelCount) * 4);
+  }
+
   function rlePlane(plane, w, h) {
     const counts = new Uint8Array(h * 2);
     const body = [];
     for (let y = 0; y < h; y++) {
       const row = plane.subarray(y * w, (y + 1) * w);
       const enc = packbitsRow(row);
+      if (enc.length > 65535) return null;
       counts[y * 2] = (enc.length >> 8) & 255;
       counts[y * 2 + 1] = enc.length & 255;
       for (const v of enc) body.push(v);
@@ -86,19 +100,29 @@
   }
 
   function channelSlot(w, h, plane, useRle) {
-    const data = useRle ? rlePlane(plane, w, h) : plane;
+    const need = w * h;
+    if (!plane || plane.length < need) throw new Error('PAT 通道像素缓冲长度不足');
+    const exact = plane.length === need ? plane : plane.subarray(0, need);
+    let comp = 0;
+    let data = exact;
+    if (useRle) {
+      const rle = rlePlane(exact, w, h);
+      if (rle) { data = rle; comp = 1; }
+    }
     const body = concat([
       u32(8),
       u32(0), u32(0), u32(h), u32(w),
       u16(8),
-      new Uint8Array([useRle ? 1 : 0]),
+      new Uint8Array([comp]),
       data
     ]);
     return concat([u32(1), u32(body.length), body]);
   }
 
   function buildPattern(name, w, h, planes, uuid, useRle) {
-    const id = uuid || randomUuid();
+    const id = uuid === undefined ? randomUuid() : uuid;
+    validatePatternArgs(w, h, id);
+    if (!Array.isArray(planes) || !planes.length) throw new Error('PAT 缺少通道数据');
     const nameBytes = utf16be(name || 'pattern');
     const nameUnits = nameBytes.length / 2;
 
@@ -107,8 +131,8 @@
     const rect = concat([u32(0), u32(0), u32(h), u32(w)]);
     const listParts = [rect, u32(CHANNEL_SLOTS)];
     for (const s of slots) listParts.push(s);
-    // PS 的 .pat 在通道槽之后固定还有 92 个零字节（样本 64/1/red256 均一致）
-    listParts.push(new Uint8Array(92));
+    // PS 的 .pat 共有 24 个色彩槽 + 2 个附加槽，未使用的空槽各写 4 字节零（RGB 为 92B）
+    listParts.push(emptySlotBytes(planes.length));
     const list = concat(listParts);
 
     const record = concat([
@@ -128,16 +152,20 @@
 
   /* 索引色图案（模式 2）：768B 灰度调色板 + 1 字节/像素，体积约为 RGB 的 1/3 */
   function buildPatternIndexed(name, w, h, gray, uuid) {
-    const id = uuid || randomUuid();
+    const id = uuid === undefined ? randomUuid() : uuid;
+    validatePatternArgs(w, h, id);
+    const need = w * h;
+    if (!gray || gray.length < need) throw new Error('PAT 索引色像素缓冲长度不足');
+    const exact = gray.length === need ? gray : gray.subarray(0, need);
     const nameBytes = utf16be(name || 'pattern');
     const nameUnits = nameBytes.length / 2;
     const palette = new Uint8Array(768);
     for (let i = 0; i < 256; i++) { palette[i * 3] = i; palette[i * 3 + 1] = i; palette[i * 3 + 2] = i; }
 
-    const body = concat([u32(8), u32(0), u32(0), u32(h), u32(w), u16(8), new Uint8Array([0]), gray]);
+    const body = concat([u32(8), u32(0), u32(0), u32(h), u32(w), u16(8), new Uint8Array([0]), exact]);
     const slot = concat([u32(1), u32(body.length), body]);
     const rect = concat([u32(0), u32(0), u32(h), u32(w)]);
-    const list = concat([rect, u32(CHANNEL_SLOTS), slot, new Uint8Array(92)]);
+    const list = concat([rect, u32(CHANNEL_SLOTS), slot, emptySlotBytes(1)]);
 
     const record = concat([
       u32(VERSION), u32(2), u16(h), u16(w),

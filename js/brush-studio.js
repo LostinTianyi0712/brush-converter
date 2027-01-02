@@ -168,8 +168,11 @@
         ['混色与颜色动态', 'smudgeOn smudgeAmount wetEdgesOn wetEdgesAmount colorDynamicsOn colorPerTip colorJitterHue colorJitterSat colorJitterVal colorJitterFgBg']
       ] }
     };
+    const MAX_OPEN_GROUPS = 2;
     const drafts = [];
+    const openGroups = [];
     let current = -1, material, tip, activeStroke, previewId = 0, exporting = false;
+    let trialSeed = (Date.now() ^ 0x9e3779b9) >>> 0;
     let sidebarOpen = false;
 
     for (const option of $('#optTarget').options) {
@@ -202,11 +205,12 @@
     });
     scrim.addEventListener('click', closeMenu);
     document.addEventListener('keydown', event => {
-      if (event.key === 'Escape' && sidebarOpen && !event.defaultPrevented &&
-          !(event.target instanceof Element && event.target.closest('.modal-backdrop, #compareModal'))) {
-        event.preventDefault();
-        closeMenu();
-      }
+      if (event.key !== 'Escape' || !sidebarOpen || event.defaultPrevented) return;
+      const compareModal = $('#compareModal');
+      if (document.querySelector('.modal-backdrop') || (compareModal && compareModal.style.display === 'flex')) return;
+      if (typeof Element !== 'undefined' && event.target instanceof Element && event.target.closest('.modal-backdrop, #compareModal')) return;
+      event.preventDefault();
+      closeMenu();
     });
     if (narrowScreen.addEventListener) narrowScreen.addEventListener('change', syncDrawer);
     else narrowScreen.addListener(syncDrawer);
@@ -234,8 +238,10 @@
     studioTab.addEventListener('click', () => switchWorkspace(true));
 
     function setStatus(message, error) {
-      status.textContent = message;
-      status.dataset.error = String(!!error);
+      const show = !!error && !!message;
+      status.textContent = show ? message : '';
+      status.dataset.error = String(show);
+      status.hidden = !show;
     }
 
     function clearTrial() {
@@ -268,19 +274,24 @@
       if (brush.bruRotationMode !== undefined && brush.dynamicsControlAngle === undefined) {
         brush.dynamicsControlAngle = ({ 0: 0, 1: 6, 2: 5, 3: 2, 4: 0 })[brush.bruRotationMode] || 0;
       }
+      if (brush.bruRotationMode === 1 && brush.angleFollowStroke === undefined) {
+        brush.angleFollowStroke = true;
+      }
       return brush;
     }
 
-    function newStroke(ctx, x, y, canvasScale, pressureValue) {
+    function newStroke(ctx, x, y, canvasScale, pressureValue, initialSeed) {
       const brush = makeBrush(drafts[current], tip, formats[format.value]);
       const scale = brush.sizePx * canvasScale / Math.max(tipCanvas.width, tipCanvas.height);
       const w = tipCanvas.width * scale, h = tipCanvas.height * scale * (brush.roundness || 100) / 100;
       const step = Math.max(1, brush.sizePx * brush.spacingPct / 100) * canvasScale;
-      let seed = 12345;
+      let seed = initialSeed === undefined ? 12345 : (initialSeed >>> 0);
       const random = () => (seed = (Math.imul(1664525, seed) + 1013904223) >>> 0) / 0x100000000;
       const jitter = (amount, rand) => 1 - (amount || 0) / 100 * rand;
       const minOpacity = format.value === 'bru'
         ? Math.min(brush.opacity, brush.minOpacityRatio || 0) : brush.opacity * (brush.minOpacityRatio || 0);
+      const minRound = Number.isFinite(brush.minRoundnessRatio) ? Math.max(0.05, Math.min(1, brush.minRoundnessRatio)) : 0.05;
+      const useEraser = ctx === trialCtx && !!brush.eraser;
       const dab = (px, py, force, dirDeg) => {
         const pressureScale = brush.pressureSize ? brush.minSizeRatio + (1 - brush.minSizeRatio) * force : 1;
         const opacity = brush.pressureOpacity ? minOpacity + (brush.opacity - minOpacity) * force : brush.opacity;
@@ -291,11 +302,12 @@
           if (factor === 0) continue;
           const baseAngle = brush.angle + (brush.bruRotationMode === 1 ? (dirDeg || 0) : 0);
           const angle = baseAngle + (2 * random() - 1) * (brush.angleJitterDeg || 0);
-          const roundFactor = Math.max(0.05, jitter(brush.roundnessJitterPct, random()));
+          const roundFactor = Math.max(minRound, jitter(brush.roundnessJitterPct, random()));
           const flipX = brush.flipXJitter && random() < 0.5 ? -1 : 1;
           const flipY = brush.flipYJitter && random() < 0.5 ? -1 : 1;
           const flow = (brush.flowPct === undefined ? 1 : brush.flowPct) * jitter(brush.flowJitterPct, random());
           ctx.save();
+          if (useEraser) ctx.globalCompositeOperation = 'destination-out';
           ctx.globalAlpha = Math.max(0, Math.min(1, opacity * flow * jitter(brush.opacityJitterPct, random())));
           ctx.translate(px + (brush.scatterBothAxes === false ? 0 : (random() - 0.5) * spread),
             py + (random() - 0.5) * spread);
@@ -324,7 +336,7 @@
       sampleCtx.clearRect(0, 0, sample.width, sample.height);
       if (!tip) return;
       const scale = Math.min(1, 60 / parameterValue(drafts[current], 'sizePx'));
-      const draw = newStroke(sampleCtx, 34, sample.height / 2, scale, 0.25);
+      const draw = newStroke(sampleCtx, 34, sample.height / 2, scale, 0.25, 12345);
       for (let x = 35; x <= sample.width - 34; x++) {
         const t = (x - 34) / (sample.width - 68);
         draw(x, sample.height / 2 + 17 * Math.sin(t * Math.PI * 2), 0.25 + 0.75 * Math.sin(t * Math.PI));
@@ -351,11 +363,26 @@
     function updateFormat() {
       const profile = formats[format.value];
       parameterGroups.replaceChildren();
+      openGroups.length = 0;
       profile.groups.forEach(([title, keys], index) => {
         const group = document.createElement('details');
         const summary = document.createElement('summary');
         const fields = document.createElement('div');
         group.open = index === 0;
+        if (group.open) openGroups.push(group);
+        group.addEventListener('toggle', () => {
+          const pos = openGroups.indexOf(group);
+          if (group.open) {
+            if (pos >= 0) openGroups.splice(pos, 1);
+            openGroups.push(group);
+            while (openGroups.length > MAX_OPEN_GROUPS) {
+              const oldest = openGroups.shift();
+              if (oldest && oldest !== group && oldest.open) oldest.open = false;
+            }
+          } else if (pos >= 0) {
+            openGroups.splice(pos, 1);
+          }
+        });
         summary.textContent = title;
         fields.className = 'studio-parameter-fields';
         for (const key of keys.split(' ')) {
@@ -392,7 +419,6 @@
         group.append(summary, fields);
         parameterGroups.appendChild(group);
       });
-      $('#studioFormatHint').textContent = '导出一个 .' + profile.ext + ' 笔刷组';
       syncParameters();
       updateSample();
     }
@@ -436,15 +462,9 @@
       activeStroke = null;
       tip = makeTip(material, mask.value);
       if (tip) {
-        const scale = Math.min(1, 256 / Math.max(tip.w, tip.h));
-        const w = Math.max(1, Math.round(tip.w * scale)), h = Math.max(1, Math.round(tip.h * scale));
-        const rgba = BC.convert.tipToRGBA({ tip: tip }).rgba;
-        tipToCanvas({ tip: { w: w, h: h, rgba: BC.png.resize(rgba, tip.w, tip.h, w, h) } }, tipCanvas);
+        tipToCanvas({ tip: tip }, tipCanvas, { maxPreviewPx: 256 });
       } else tipCanvas.width = tipCanvas.height = 1;
-      const useAlpha = mask.value === 'alpha' || (mask.value === 'auto' && material.transparent);
-      setStatus(drafts[current].file.name + (tip
-        ? ' · ' + tip.w + ' × ' + tip.h + ' px · ' + (useAlpha ? '按透明度' : '提取深色')
-        : ' · 没有可用的笔尖像素，请切换提取方式或更换图片'), !tip);
+      setStatus(tip ? '' : drafts[current].file.name + ' · 没有可用的笔尖像素，请切换提取方式或更换图片', !tip);
       syncControls();
       updateSample();
     }
@@ -455,6 +475,7 @@
 
     async function readMaterial(file, limit) {
       const url = URL.createObjectURL(file);
+      let cv = null;
       try {
         const img = new Image();
         await new Promise((resolve, reject) => {
@@ -465,23 +486,28 @@
         const side = Math.max(img.naturalWidth, img.naturalHeight);
         if (!side) throw new Error('空图片');
         const scale = Math.min(1, limit / side);
-        const cv = document.createElement('canvas');
+        cv = document.createElement('canvas');
         cv.width = Math.max(1, Math.round(img.naturalWidth * scale));
         cv.height = Math.max(1, Math.round(img.naturalHeight * scale));
         const ctx = cv.getContext('2d');
+        if (!ctx) throw new Error('无法初始化画布');
         ctx.drawImage(img, 0, 0, cv.width, cv.height);
         const pixels = ctx.getImageData(0, 0, cv.width, cv.height);
         let transparent = false;
         for (let i = 3; i < pixels.data.length; i += 4) {
-          if (pixels.data[i] < 255) { transparent = true; break; }
+          if (pixels.data[i] <= 240) { transparent = true; break; }
         }
         return { pixels: pixels, transparent: transparent };
-      } finally { URL.revokeObjectURL(url); }
+      } finally {
+        if (cv) { cv.width = 0; cv.height = 0; }
+        URL.revokeObjectURL(url);
+      }
     }
 
     function syncControls() {
       pick.disabled = exporting;
-      queue.disabled = remove.disabled = exporting || !drafts.length;
+      queue.disabled = exporting || !drafts.length;
+      remove.disabled = exporting || current < 0 || !drafts.length;
       format.disabled = tipLimit.disabled = packName.disabled = exporting;
       settings.disabled = exporting || current < 0;
       add.disabled = exporting || !tip;
@@ -510,14 +536,14 @@
       syncParameters();
       if (!draft) {
         name.value = '';
-        setStatus('导入图片开始制作');
+        setStatus('', false);
         updateSample();
         return;
       }
       name.value = draft.name;
       mask.value = draft.mask;
       updateSample();
-      setStatus('正在读取 ' + draft.file.name);
+      setStatus('', false);
       try {
         const image = await readMaterial(draft.file, Number(tipLimit.value));
         if (id !== previewId) return;
@@ -549,6 +575,7 @@
     queue.addEventListener('change', () => selectDraft(queue.selectedIndex));
     tipLimit.addEventListener('change', () => { if (current >= 0) selectDraft(current); });
     remove.addEventListener('click', () => {
+      if (exporting || current < 0 || current >= drafts.length) return;
       drafts.splice(current, 1);
       current = Math.min(current, drafts.length - 1);
       renderQueue();
@@ -560,8 +587,21 @@
       input.value = '';
     });
     ['dragover', 'dragleave', 'drop'].forEach(type => drop.addEventListener(type, e => {
-      if (type !== 'dragleave' && !isExternalFileDrag(e)) return;
-      if (type !== 'dragleave') e.preventDefault();
+      if (type === 'dragleave') {
+        if (e.relatedTarget && drop.contains(e.relatedTarget)) return;
+        drop.classList.remove('over');
+        return;
+      }
+      if (!isExternalFileDrag(e)) return;
+      e.preventDefault();
+      if (exporting) {
+        drop.classList.remove('over');
+        if (type === 'drop') {
+          e.stopPropagation();
+          toast('正在导出笔刷，请等待完成后再导入素材');
+        }
+        return;
+      }
       drop.classList.toggle('over', type === 'dragover');
       if (type !== 'drop') return;
       e.stopPropagation();
@@ -575,10 +615,13 @@
     }
     trial.addEventListener('pointerdown', e => {
       if (!tip || activeStroke || e.button !== 0) return;
-      trial.setPointerCapture(e.pointerId);
+      try {
+        if (typeof trial.setPointerCapture === 'function') trial.setPointerCapture(e.pointerId);
+      } catch (err) { /* ignore synthetic/detached pointer capture failure */ }
       const { x, y, scale } = trialPoint(e);
       const force = e.pointerType === 'pen' ? e.pressure : 1;
-      activeStroke = { id: e.pointerId, draw: newStroke(trialCtx, x, y, scale, force) };
+      trialSeed = (trialSeed + 0x9e3779b9) >>> 0;
+      activeStroke = { id: e.pointerId, draw: newStroke(trialCtx, x, y, scale, force, trialSeed) };
       clear.disabled = false;
     });
     trial.addEventListener('pointermove', e => {
@@ -594,19 +637,39 @@
       if (!tip || exporting) return;
       if (isBusy() || isImporting()) { toast('请等待当前任务完成后再加入笔刷'); return; }
       const draft = drafts[current];
+      if (!draft) return;
+      const clonedTip = { w: tip.w, h: tip.h, data: tip.data.slice() };
+      const brush = makeBrush(draft, clonedTip, formats[format.value]);
       const rec = makeRecord(draft.file.name, null, '');
       rec.kind = 'image';
       rec.kindLabel = '素材制笔';
-      rec.brushes = [makeBrush(draft, tip, formats[format.value])];
+      rec.baseName = brush.name || draft.base;
+      rec.pkgId = (BC && BC.util && typeof BC.util.uid === 'function')
+        ? BC.util.uid() : ('studio-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
+      rec.sizeBytes = (draft.file && Number.isFinite(draft.file.size) && draft.file.size > 0)
+        ? draft.file.size : clonedTip.data.length;
+      rec.brushes = [brush];
       const search = $('#brushSearch');
-      search.value = '';
-      search.dispatchEvent(new Event('input'));
+      if (search) {
+        search.value = '';
+        if (typeof search.dispatchEvent === 'function') {
+          search.dispatchEvent(typeof Event === 'function' ? new Event('input') : { type: 'input' });
+        }
+      }
       state.searchQuery = '';
-      $('#previewToolbar [data-filter="all"]').click();
       switchWorkspace(false);
+      let rendered = false;
+      const allFilter = $('#previewToolbar [data-filter="all"]');
+      if (state.filterKind && state.filterKind !== 'all') {
+        if (allFilter && typeof allFilter.click === 'function') {
+          allFilter.click();
+          if (state.filterKind === 'all') rendered = true;
+        }
+        state.filterKind = 'all';
+      }
       (sidebarOpen ? convertTab : menu).focus();
-      render();
-      toast('已加入「' + rec.brushes[0].name + '」，可选择目标格式后转换');
+      if (!rendered) render();
+      toast('已加入「' + brush.name + '」，可选择目标格式后转换');
     });
 
     cancel.addEventListener('click', () => {
@@ -621,6 +684,7 @@
       const limit = Number(tipLimit.value);
       const base = packName.value.trim() || '自制笔刷';
       const brushes = [], warnings = [];
+      ++previewId;
       exporting = state.studioPreparing = true;
       state.cancelRequested = false;
       cancel.disabled = false;
@@ -632,8 +696,16 @@
           setProgress(index / drafts.length, '正在制作 ' + (index + 1) + '/' + drafts.length + '：' + draft.file.name);
           try {
             const image = index === current && material ? material : await readMaterial(draft.file, limit);
+            if (state.cancelRequested) { toast('已取消制作'); return; }
             const brushTip = makeTip(image, draft.mask);
-            if (brushTip) brushes.push(makeBrush(draft, brushTip, profile));
+            if (brushTip) {
+              const built = makeBrush(draft, brushTip, profile);
+              // Studio slider is 0..180° while ABR/TPL treats source:'image' angleJitterDeg as 0..100%.
+              if ((target === 'abr' || target === 'tpl') && Number.isFinite(built.angleJitterDeg)) {
+                built.angleJitterDeg = Math.max(0, Math.min(100, built.angleJitterDeg / 1.8));
+              }
+              brushes.push(built);
+            }
             else warnings.push(draft.file.name + '：没有可用的笔尖像素，已跳过');
           } catch (e) {
             warnings.push(draft.file.name + '：无法读取图片，已跳过');
@@ -644,7 +716,7 @@
         }
         if (!brushes.length) {
           state.lastWarnings = warnings;
-          renderWarnings();
+          renderWarnings(false);
           toast('没有可导出的笔刷，请检查列表里的图片和提取方式');
           return;
         }
@@ -662,6 +734,7 @@
       }
     });
     updateFormat();
+    syncControls();
   }
 
   const api = { initBrushStudio };

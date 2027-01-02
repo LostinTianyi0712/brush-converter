@@ -165,8 +165,11 @@
       for (let i = 0; i < 64; i++) _md5K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
     }
     // 完整分组直接读原视图，只为最后一至两个分组分配填充空间。
-    // @ts-ignore -- ArrayBuffer.isView 会收窄为 ArrayBufferView；DataView.BYTES_PER_ELEMENT 为 undefined，不等 1 时走新 Uint8Array 视图
-    if (!ArrayBuffer.isView(bytes) || bytes.BYTES_PER_ELEMENT !== 1) bytes = new Uint8Array(bytes);
+    if (ArrayBuffer.isView(bytes)) {
+      if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    } else {
+      bytes = new Uint8Array(bytes);
+    }
     const msgLen = bytes.length, full = msgLen - msgLen % 64;
     const tail = new Uint8Array(msgLen - full < 56 ? 64 : 128);
     tail.set(bytes.subarray(full));
@@ -347,7 +350,7 @@
      Windows 上这些名字拿到手就不是「文件名」而是设备：CON/PRN/AUX/NUL、COM1-9、LPT1-9
      （含上标变体 COM¹/COM²/COM³、LPT¹-LPT³），以及 CONIN$/CONOUT$/CLOCK$。
      带扩展名一样无效（CON.txt、CON.tar.gz 都打不开）。 */
-  u.WIN_RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(\..*)?$/i;
+  u.WIN_RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])(\s*(?:\..*)?)?$/i;
 
   /**
    * UTF-16 安全截断：不留孤立代理。emoji 名字按码元直接 slice 会切出半个代理对，
@@ -358,7 +361,8 @@
    */
   u.cutUtf16 = function (s, max) {
     s = String(s == null ? '' : s);
-    if (!(max > 0) || s.length <= max) return s;
+    if (!(max > 0)) return '';
+    if (s.length <= max) return s;
     let out = s.slice(0, max);
     const last = out.charCodeAt(out.length - 1);
     if (last >= 0xD800 && last <= 0xDBFF) out = out.slice(0, -1);
@@ -484,6 +488,30 @@
     return out;
   };
 
+  // Photoshop PAT and embedded ABR patterns use the same big-endian
+  // channel samples as 16-bit tips. Decide the range once for the RGB
+  // planes together. Preserve the legacy high byte on a full-range
+  // texture, palette indices, and any auxiliary (non-colour) planes.
+  u.patternPlanes8 = function (planes, count, mode) {
+    const colors = mode === 3 ? 3 : mode === 1 ? 1 : 0;
+    const wide = data => data.length === 2 * count;
+    let nativeRange = true;
+    for (let i=0; i<Math.min(planes.length,colors) && nativeRange; i++) {
+      const data = planes[i];
+      if (!wide(data)) continue;
+      for (let p=0; p<data.length; p+=2) {
+        if (data[p] > 128 || (data[p] === 128 && data[p+1])) { nativeRange = false; break; }
+      }
+    }
+    return planes.map((data,index) => {
+      if (!wide(data)) return data;
+      if (index < colors && nativeRange) return u.decode16BitGray(data,count);
+      const out = new Uint8Array(count);
+      for (let i=0;i<count;i++) out[i]=data[2*i];
+      return out;
+    });
+  };
+
   /**
    * 将任意位深笔尖图像规范化为 8-bit 灰度缓冲区。
    * @param {import('./types').BrushImage | null | undefined} tip
@@ -492,16 +520,60 @@
   u.tipGray8 = function (tip) {
     if (!tip || !tip.data || !(tip.w > 0) || !(tip.h > 0)) return null;
     const n = tip.w * tip.h, bpp = tip.bpp || 1;
-    if (bpp === 1 && tip.data.length >= n) return tip.data;
-    if (bpp === 2 && tip.data.length >= n * 2) return u.decode16BitGray(tip.data, n);
-    if (bpp >= 3 && tip.data.length >= n * bpp) {
+    if (tip.data.length < n * bpp) return null;
+    if (bpp === 1) return tip.data;
+    if (bpp === 2) return u.decode16BitGray(tip.data, n);
+    if (bpp === 4) {
+      const out = new Uint8Array(n);
+      for (let i = 0; i < n; i++) out[i] = tip.data[i * 4 + 3];
+      return out;
+    }
+    if (bpp === 3) {
       const out = new Uint8Array(n);
       for (let i = 0; i < n; i++) {
-        out[i] = Math.round((tip.data[i * bpp] + tip.data[i * bpp + 1] + tip.data[i * bpp + 2]) / 3);
+        out[i] = Math.round((tip.data[i * 3] + tip.data[i * 3 + 1] + tip.data[i * 3 + 2]) / 3);
       }
       return out;
     }
-    return tip.data;
+    return null;
+  };
+
+  // Integrate pixel coverage over each output cell. Coordinates are in
+  // units of 1/dw and 1/dh source pixels so repeated patterns stay in phase.
+  // For a square canvas the uncovered margins remain transparent.
+  u.resizeMaskArea = function (src, sw, sh, dw, dh, {rgba = false, square = false, invert = false, carryFaint = false} = {}) {
+    const w = square ? Math.max(sw, sh) : sw, h = square ? w : sh;
+    const ox = (w - sw) * dw / 2, oy = (h - sh) * dh / 2;
+    const out = new Uint8Array(dw * dh);
+    let carry = 0, peak = 0, best = 0;
+    for (let y = 0; y < dh; y++) {
+      const top = Math.max(0, y * h - oy), bottom = Math.min(sh * dh, (y + 1) * h - oy);
+      if (top >= bottom) continue;
+      for (let x = 0; x < dw; x++) {
+        const left = Math.max(0, x * w - ox), right = Math.min(sw * dw, (x + 1) * w - ox);
+        if (left >= right) continue;
+        let sum = 0;
+        for (let sy = Math.floor(top / dh); sy * dh < bottom; sy++) {
+          const wy = Math.min((sy + 1) * dh, bottom) - Math.max(sy * dh, top);
+          for (let sx = Math.floor(left / dw); sx * dw < right; sx++) {
+            const wx = Math.min((sx + 1) * dw, right) - Math.max(sx * dw, left);
+            const i = sy * sw + sx;
+            const alpha = src[rgba ? i * 4 + 3 : i];
+            sum += (invert ? 255 - alpha : alpha) * wx * wy;
+          }
+        }
+        const at = y * dw + x;
+        out[at] = Math.round((sum + carry) / (w * h));
+        if (carryFaint) {
+          // Only used when every cell independently rounded to zero.
+          // Carry fractional ink along the occupied cells of the mark.
+          carry += sum - out[at] * w * h;
+          if (sum > peak) { peak = sum; best = at; }
+        }
+      }
+    }
+    if (peak > 0 && !out.some(Boolean)) out[best] = 1;
+    return out;
   };
 
   /**

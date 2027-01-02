@@ -26,13 +26,30 @@
     return Array.prototype.map.call(bytes, function (c) { return String.fromCharCode(c); }).join('');
   }
 
+  function normRawPath(rawName) {
+    return String(rawName || '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+  }
+
+  function normEntryPath(rawName) {
+    return normRawPath(rawName).replace(/^(?:.*\/)?settings\//i, '');
+  }
+
+  function isNativeExportPack(entries) {
+    return entries.some(function (e) {
+      if (e.dir) return false;
+      const n = normRawPath(e.name);
+      return /^(?:登记新组|原索引备份)\/_0\.saitset$/i.test(n) || /^新增文件\/settings\//i.test(n);
+    });
+  }
+
   /** 是否是设置包 ZIP（有 custool/<family>/*.saitdat 即算）。 */
   function isSettingsPack(bytes) {
     if (!bytes || !zip) return false;
     let entries;
     try { entries = zip.read(bytes); } catch (e) { return false; }
     if (!entries || !entries.length) return false;
-    return entries.some(function (e) { return TOOL_RE.test(e.name || ''); });
+    if (isNativeExportPack(entries)) return false;
+    return entries.some(function (e) { return !e.dir && TOOL_RE.test(normEntryPath(e.name)); });
   }
 
   /**
@@ -55,9 +72,10 @@
 
     for (const e of entries) {
       if (e.dir) continue;
-      const name = e.name || '';
-      if (name === 'settings2.ssd') { layout = true; continue; }
-      const top = name.split('/')[0];
+      const rawNorm = normRawPath(e.name);
+      if (/(?:^|\/)settings2\.ssd$/i.test(rawNorm)) { layout = true; continue; }
+      const name = normEntryPath(rawNorm);
+      const top = name.split('/')[0].toLowerCase();
       if (Object.prototype.hasOwnProperty.call(MATERIAL_ROOTS, top)) { materials[top]++; continue; }
 
       let m;

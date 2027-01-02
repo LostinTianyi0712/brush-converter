@@ -18,6 +18,7 @@
     const toast = deps.toast || (() => {});
     const pushLog = deps.pushLog || (() => {});
     const render = deps.render;
+    const schedulePrecheck = deps.schedulePrecheck || (() => {});
     const isBusy = deps.isBusy || (() => false);
     const ShapeLibStore = deps.ShapeLibStore;
     const parallelRangeBlob = deps.parallelRangeBlob || (async () => null);
@@ -41,6 +42,9 @@
     };
   }
   function renderHsjLibState(msg) {
+    const wasLoading = !!state.hsjShapesLoading;
+    const nowLoading = hsjLibState === 'loading';
+    state.hsjShapesLoading = nowLoading;
     const el = hsjLibElements();
     const label = '下载笔尖库（14MB）';
     if (el.btn) {
@@ -55,6 +59,7 @@
       else if (hsjLibState === 'missing') el.text.textContent = '未安装：画世界 BRU 缺内置笔尖时只能留空，点右侧按钮下载（14MB，仅一次）';
       else el.text.textContent = '可选：画世界 BRU 的内置笔尖（ps*）需要它来回填原图';
     }
+    if (wasLoading !== nowLoading && Array.isArray(state.files) && state.files.length) schedulePrecheck();
   }
   /* 本地优先：网页版是 js/hsj-shapes.js，安卓/桌面壳是同包内的 ../core/hsj-shapes.js
      （安装包不内置该文件，缺库时按需联网下载）。 */
@@ -121,15 +126,34 @@
        以前载入完无条件提交，取消后仍写一次 IndexedDB 并把状态从 unknown 改回 ready。
        每次提交前都确认仍是同一批次且未取消；手动导入图库里的 hsj-shapes.js 不带批次号，行为不变。 */
     if (hsjInstallCancelled(signal, runToken)) return false;
+    const bcRef = typeof BC !== 'undefined' && BC ? BC : null;
+    const hadPrev = !!(bcRef && Object.prototype.hasOwnProperty.call(bcRef, 'hsjShapes'));
+    const prevShapes = bcRef ? bcRef.hsjShapes : undefined;
+    const winRef = typeof window !== 'undefined' && window ? window : null;
+    const winBC = winRef && winRef.BC && winRef.BC !== bcRef ? winRef.BC : null;
+    const hadWinPrev = !!(winBC && Object.prototype.hasOwnProperty.call(winBC, 'hsjShapes'));
+    const prevWinShapes = winBC ? winBC.hsjShapes : undefined;
+    function rollbackShapes() {
+      if (hsjLibState === 'ready') return;
+      if (bcRef) {
+        if (hadPrev) bcRef.hsjShapes = prevShapes;
+        else delete bcRef.hsjShapes;
+      }
+      if (winBC) {
+        if (hadWinPrev) winBC.hsjShapes = prevWinShapes;
+        else delete winBC.hsjShapes;
+      }
+    }
     if (await loadHsjFromBlob(bytes)) {
-      if (hsjInstallCancelled(signal, runToken)) return false;
+      if (hsjInstallCancelled(signal, runToken)) { rollbackShapes(); return false; }
       await ShapeLibStore.put(bytes, HSJ_LIB_KEY);
-      if (hsjInstallCancelled(signal, runToken)) return false;
+      if (hsjInstallCancelled(signal, runToken)) { rollbackShapes(); return false; }
       hsjLibState = 'ready'; renderHsjLibState();
       const fixed = typeof backfillHsjShapesInFiles === 'function' ? backfillHsjShapesInFiles() : 0;
       toast('画世界内置笔尖库已就绪（14MB，已缓存）' + (fixed ? '，已补回 ' + fixed + ' 支笔尖' : ''), 3500);
       return true;
     }
+    if (hsjInstallCancelled(signal, runToken)) { rollbackShapes(); return false; }
     throw new Error('脚本载入后没有注册 hsjShapes');
   }
   let hsjAbort = null;
@@ -241,6 +265,9 @@
     };
   }
   function renderHsjTexState(msg) {
+    const wasLoading = !!state.hsjTexLoading;
+    const nowLoading = hsjTexState === 'loading';
+    state.hsjTexLoading = nowLoading;
     const el = hsjTexElements();
     const label = '下载纹理库（' + HSJ_TEX_MB + 'MB）';
     if (el.btn) {
@@ -254,6 +281,7 @@
       else if (hsjTexState === 'missing') el.text.textContent = '未安装：BRU 带纹理引用却没有像素时纹理只能留空，点右侧按钮下载（' + HSJ_TEX_MB + 'MB，仅一次）';
       else el.text.textContent = '画世界内置纹理库（可选）：BRU 的纹理（pt*，156 张）需要它补上纹理像素';
     }
+    if (wasLoading !== nowLoading && Array.isArray(state.files) && state.files.length) schedulePrecheck();
   }
   function hsjTexLocalSrc() {
     const scripts = Array.prototype.slice.call(document.scripts || []);
@@ -281,14 +309,22 @@
       if (cached) {
         try {
           await loadScriptFromBytes(cached);
-          if (hsjTexReady()) { hsjTexState = 'ready'; renderHsjTexState(); return true; }
+          if (hsjTexReady()) {
+            hsjTexState = 'ready'; renderHsjTexState();
+            if (typeof render === 'function') render();
+            return true;
+          }
         } catch (e) { hsjTexFailed.cache = true; }
       }
     } catch (e) { /* 缓存不可用：继续在线 */ }
     const urls = hsjTexCandidates().filter(function (u) { return !hsjTexFailed[u]; });
     for (const u of urls) {
       try { await loadHsjScript(u); } catch (e) { hsjTexFailed[u] = true; continue; }
-      if (hsjTexReady()) { hsjTexState = 'ready'; renderHsjTexState(); return true; }
+      if (hsjTexReady()) {
+        hsjTexState = 'ready'; renderHsjTexState();
+        if (typeof render === 'function') render();
+        return true;
+      }
       hsjTexFailed[u] = true;
     }
     hsjTexState = 'missing'; renderHsjTexState();
@@ -297,20 +333,40 @@
   async function installHsjTexBytes(bytes, signal, runToken) {
     if (!bytes || !bytes.length) throw new Error('空文件');
     // AUDIT-20261111-01：先载入、确认注册了 hsjTextures 再写缓存
-    /* R202-03：与笔尖库同一处竞态——载入脚本期间取消后，旧任务不得写缓存/把状态改回 ready。 */
+    /* R202-03：与笔尖库同一处竞态——载入脚本期间取消后，旧任务不得写缓存/把状态改回 ready，也不得污染全局 BC.hsjTextures。 */
     function stale() {
       return (runToken !== undefined && runToken !== hsjTexRunToken) || hsjCancelled(signal, hsjTexFailed);
     }
     if (stale()) return false;
+    const bcRef = typeof BC !== 'undefined' && BC ? BC : null;
+    const hadPrev = !!(bcRef && Object.prototype.hasOwnProperty.call(bcRef, 'hsjTextures'));
+    const prevTex = bcRef ? bcRef.hsjTextures : undefined;
+    const winRef = typeof window !== 'undefined' && window ? window : null;
+    const winBC = winRef && winRef.BC && winRef.BC !== bcRef ? winRef.BC : null;
+    const hadWinPrev = !!(winBC && Object.prototype.hasOwnProperty.call(winBC, 'hsjTextures'));
+    const prevWinTex = winBC ? winBC.hsjTextures : undefined;
+    function rollbackTex() {
+      if (hsjTexState === 'ready') return;
+      if (bcRef) {
+        if (hadPrev) bcRef.hsjTextures = prevTex;
+        else delete bcRef.hsjTextures;
+      }
+      if (winBC) {
+        if (hadWinPrev) winBC.hsjTextures = prevWinTex;
+        else delete winBC.hsjTextures;
+      }
+    }
     await loadScriptFromBytes(bytes);
     if (hsjTexReady()) {
-      if (stale()) return false;
+      if (stale()) { rollbackTex(); return false; }
       await ShapeLibStore.put(bytes, HSJ_TEX_KEY);
-      if (stale()) return false;
+      if (stale()) { rollbackTex(); return false; }
       hsjTexState = 'ready'; renderHsjTexState();
+      if (typeof render === 'function') render();
       toast('画世界内置纹理库已就绪（' + HSJ_TEX_MB + 'MB，已缓存，156 张纹理可用）', 3500);
       return true;
     }
+    if (stale()) { rollbackTex(); return false; }
     throw new Error('脚本载入后没有注册 hsjTextures');
   }
   function cancelHsjTexDownload() {
@@ -386,6 +442,7 @@
   }
 
   let hsjShapesLoading = null;
+  let hsjShapesLoadingStock = false;
   function needsHsjShape(b, wanted) {
     if (!b || b.source !== 'bru') return false;
     const matches = function (layer) {
@@ -444,10 +501,34 @@
     });
     try {
       if (!BC.hsjShapes || (stockPen && !hasHsjStockPen())) {
-        if (!hsjShapesLoading) hsjShapesLoading = ensureHsjShapes(stockPen);
-        const ok = await hsjShapesLoading;
-        hsjShapesLoading = null;
-        if (!ok && !hsjTipNotified) {
+        let ok = false;
+        if (hsjShapesLoading) {
+          const hadStock = hsjShapesLoadingStock;
+          ok = await hsjShapesLoading;
+          // 并发时若前序请求未拉取 stockPen，而后到请求需要 stockPen 且仍未就绪，则自动补齐
+          if (stockPen && !hadStock && !hasHsjStockPen()) {
+            if (!hsjShapesLoading || !hsjShapesLoadingStock) {
+              const p = ensureHsjShapes(true);
+              hsjShapesLoading = p;
+              hsjShapesLoadingStock = true;
+              try { ok = await p; }
+              finally {
+                if (hsjShapesLoading === p) { hsjShapesLoading = null; hsjShapesLoadingStock = false; }
+              }
+            } else {
+              ok = await hsjShapesLoading;
+            }
+          }
+        } else {
+          const p = ensureHsjShapes(stockPen);
+          hsjShapesLoading = p;
+          hsjShapesLoadingStock = !!stockPen;
+          try { ok = await p; }
+          finally {
+            if (hsjShapesLoading === p) { hsjShapesLoading = null; hsjShapesLoadingStock = false; }
+          }
+        }
+        if (!ok && (!BC.hsjShapes || (stockPen && !hasHsjStockPen())) && !hsjTipNotified && !state.hsjShapesLoading && !state.shapeLibLoading) {
           hsjTipNotified = true;
           toast('有笔刷缺画世界内置笔尖：可在「设置」里点「下载笔尖库（14MB）」补回', 6500);
         }
@@ -459,8 +540,12 @@
 
   let hsjTexturesLoading = null;
   function needsHsjTexture(brush) {
-    return brush && brush.source === 'bru' && brush.hasTexture && !brush._grainRgba && !brush._patternPixels &&
-      /^pt[1-9][0-9]*$/.test(brush.texAssetId || '');
+    if (!brush || brush.source !== 'bru') return false;
+    const matches = function (layer) {
+      return !!(layer && layer.hasTexture && !layer._grainRgba && !layer._patternPixels &&
+        /^pt[1-9][0-9]*$/.test(layer.texAssetId || ''));
+    };
+    return matches(brush) || !!(brush.dualSubBrush && matches(brush.dualSubBrush));
   }
   async function restoreHsjResources(parsed) {
     await restoreHsjShapes(parsed);
@@ -478,6 +563,8 @@
     /* 已内置的包直接置 ready，省得用户白点 */
     if (BC.hsjShapes) { hsjLibState = 'ready'; renderHsjLibState(); return; }
     if (typeof ShapeLibStore !== 'undefined' && ShapeLibStore && typeof ShapeLibStore.get === 'function') {
+      hsjLibState = 'loading';
+      renderHsjLibState('正在加载画世界笔尖库…');
       ShapeLibStore.get(HSJ_LIB_KEY).then(function (cached) {
         if (!cached || BC.hsjShapes) return;
         return loadHsjFromBlob(cached).then(function (ok) {
@@ -487,7 +574,12 @@
             if (typeof backfillHsjShapesInFiles === 'function') backfillHsjShapesInFiles();
           }
         });
-      }).catch(function () { /* 忽略缓存读取异常 */ });
+      }).catch(function () { /* 忽略缓存读取异常 */ }).finally(function () {
+        if (hsjLibState === 'loading') {
+          hsjLibState = BC.hsjShapes ? 'ready' : 'unknown';
+          renderHsjLibState();
+        }
+      });
     }
   }
 
@@ -499,12 +591,23 @@
     btn.addEventListener('click', function () { downloadHsjTexLib(btn); });
     if (BC.hsjTextures) { hsjTexState = 'ready'; renderHsjTexState(); return; }
     if (typeof ShapeLibStore !== 'undefined' && ShapeLibStore && typeof ShapeLibStore.get === 'function') {
+      hsjTexState = 'loading';
+      renderHsjTexState('正在加载画世界纹理库…');
       ShapeLibStore.get(HSJ_TEX_KEY).then(function (cached) {
         if (!cached || BC.hsjTextures) return;
         return loadScriptFromBytes(cached).then(function () {
-          if (BC.hsjTextures) { hsjTexState = 'ready'; renderHsjTexState(); }
+          if (BC.hsjTextures) {
+            hsjTexState = 'ready';
+            renderHsjTexState();
+            if (typeof render === 'function') render();
+          }
         });
-      }).catch(function () { /* 忽略缓存读取异常 */ });
+      }).catch(function () { /* 忽略缓存读取异常 */ }).finally(function () {
+        if (hsjTexState === 'loading') {
+          hsjTexState = BC.hsjTextures ? 'ready' : 'unknown';
+          renderHsjTexState();
+        }
+      });
     }
   }
 
@@ -536,12 +639,13 @@
     let shapesBytes = null;
     let texturesBytes = null;
     let zipFailed = false;
-    function takeCandidate(name, bytes) {
+    function takeCandidate(name, bytes, bucket) {
       const kind = detectHsjScriptKind(bytes, name);
-      if (kind === 'shapes') shapesBytes = bytes;
-      else if (kind === 'textures') texturesBytes = bytes;
+      if (kind === 'shapes') bucket.shapes = bytes;
+      else if (kind === 'textures') bucket.textures = bytes;
       return kind;
     }
+    const collected = { shapes: null, textures: null };
     for (let i = 0; i < list.length; i++) {
       const f = list[i];
       if (!f) continue;
@@ -554,17 +658,25 @@
         if (isZip) {
           if (!BC || !BC.zip || typeof BC.zip.read !== 'function') throw new Error('ZIP 读取模块未就绪');
           const entries = BC.zip.read(bytes);
+          // 先收集到 ZIP 局部缓存，确认整包无 CRC/解压失败后再合并提交，绝不让损坏 ZIP 的半包覆盖旧缓存
+          const zipBucket = { shapes: null, textures: null };
           let foundInZip = false;
           for (let j = 0; j < entries.length; j++) {
             const e = entries[j];
             if (e.dir) continue;
+            const entryData = e.data();
             const base = String(e.name || '').split(/[\\/]/).pop().toLowerCase();
             if (!/\.js$/i.test(base)) continue;
-            if (takeCandidate(base, e.data())) foundInZip = true;
+            if (takeCandidate(base, entryData, zipBucket)) foundInZip = true;
           }
-          if (!foundInZip) res.errors.push(fname + '：未找到画世界笔尖库或纹理库脚本');
+          if (!foundInZip) {
+            res.errors.push(fname + '：未找到画世界笔尖库或纹理库脚本');
+          } else {
+            if (zipBucket.shapes) collected.shapes = zipBucket.shapes;
+            if (zipBucket.textures) collected.textures = zipBucket.textures;
+          }
         } else {
-          if (!takeCandidate(fname, bytes)) res.errors.push(fname + '：不是有效的画世界笔尖库或纹理库文件');
+          if (!takeCandidate(fname, bytes, collected)) res.errors.push(fname + '：不是有效的画世界笔尖库或纹理库文件');
         }
       } catch (e) {
         if (isZip) zipFailed = true;
@@ -573,6 +685,8 @@
         pushLog('画世界素材库读取失败 ' + fname + '：' + msg);
       }
     }
+    shapesBytes = collected.shapes;
+    texturesBytes = collected.textures;
     if (zipFailed && !shapesBytes && !texturesBytes) {
       toast('压缩包读取失败，已忽略这批文件；原有画世界素材库保持不变', 6000);
       return res;
@@ -597,7 +711,6 @@
       const token = ++hsjTexRunToken;
       try {
         res.textures = !!(await installHsjTexBytes(texturesBytes, undefined, token));
-        if (res.textures && typeof render === 'function') render();
       } catch (e) {
         const msg = (e && e.message) || String(e);
         res.errors.push('纹理库安装失败：' + msg);

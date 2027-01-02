@@ -71,6 +71,21 @@
 
     const matchesFilter = (deps && deps.matchesBrushFilter) || matchesBrushFilter;
 
+    function isFiltering() {
+      return (state.filterKind && state.filterKind !== 'all') || String(state.searchQuery || '').trim().length > 0;
+    }
+
+    function visibleBrushes() {
+      const filtering = isFiltering();
+      const list = [];
+      (state.files || []).forEach(function (rec) {
+        (rec.brushes || []).forEach(function (b) {
+          if (!filtering || matchesFilter(b)) list.push(b);
+        });
+      });
+      return list;
+    }
+
     function updatePreviewToolbar(totalCount, selectedCount) {
       const tb = $ && $('#previewToolbar');
       const sum = $ && $('#previewSummary');
@@ -97,18 +112,28 @@
         previewObserver = new IO(function (entries, observer) {
           if (observer !== previewObserver) return;
           for (const en of entries) {
-            if (!en.isIntersecting) continue;
             const t = en.target;
-            previewObserver.unobserve(t);
-            if (t._brush) schedulePreview(t, t._brush);
+            if (!t) continue;
+            if (en.isIntersecting) {
+              t._inViewport = true;
+              if (!t._previewDone && t._brush) schedulePreview(t, t._brush);
+            } else {
+              t._inViewport = false;
+            }
           }
         }, { rootMargin: '300px 0px' });
       }
       cv._brush = brush;
+      cv._usesIO = true;
+      cv._inViewport = false;
+      cv._previewDone = false;
+      cv._previewQueued = false;
       previewObserver.observe(cv);
     }
 
     function schedulePreview(cv, brush) {
+      if (!cv || cv._previewDone || cv._previewQueued) return;
+      cv._previewQueued = true;
       previewQueue.push({ cv: cv, brush: brush });
       if (!previewScheduled) {
         previewScheduled = true;
@@ -117,6 +142,14 @@
           let n = 0;
           while (previewQueue.length && n < 3 && (nowMs() - t0 < 8)) {
             const it = previewQueue.shift();
+            if (!it || !it.cv) continue;
+            it.cv._previewQueued = false;
+            if (it.cv._previewDone || it.cv.isConnected === false) continue;
+            if (it.cv._usesIO && !it.cv._inViewport) continue;
+            it.cv._previewDone = true;
+            if (previewObserver && typeof previewObserver.unobserve === 'function') {
+              try { previewObserver.unobserve(it.cv); } catch (e) { /* ignore */ }
+            }
             try { strokePreview(it.brush, it.cv); } catch (e) { /* 忽略单支失败 */ }
             n++;
           }
@@ -173,8 +206,8 @@
         tags.unshift('<span class="tag gray" title="' + esc(trail) + '">目录：' + esc(label) + '</span>');
       }
       info.innerHTML = '<div class="bname" title="' + esc(trail ? trail + ' / ' + b.name : b.name) + '">' + (esc(b.name) || '未命名') + '</div>' +
-        '<div class="bparams">尺寸 ' + Math.round(b.sizePx || 0) + 'px · 间距 ' + (b.spacingPct || 0).toFixed(1) + '% · 不透明度 ' +
-        Math.round((b.opacity === undefined ? 1 : b.opacity) * 100) + '% ' + tags.join(' ') + '</div>';
+        '<div class="bparams">尺寸 ' + Math.round(Number(b.sizePx) || 0) + 'px · 间距 ' + (Number(b.spacingPct) || 0).toFixed(1) + '% · 不透明度 ' +
+        Math.round((b.opacity === undefined ? 1 : Number(b.opacity) || 0) * 100) + '% ' + tags.join(' ') + '</div>';
       const toggle = document.createElement('label');
       toggle.className = 'tog';
       toggle.innerHTML = '<input type="checkbox" ' + (b.enabled === false ? '' : 'checked') + '><span>转换</span>';
@@ -197,6 +230,7 @@
       item.appendChild(info);
       item.appendChild(toggle);
       const uiKey = (rec.pkgId || ('f' + fi)) + ':' + bi;
+      if (!state.__brushUI) state.__brushUI = new Map();
       state.__brushUI.set(uiKey, { item: item, input: inputEl, brush: b });
       return item;
     }
@@ -205,10 +239,14 @@
 
     function appendBrushItems(grid, rec, fi, start, count, indices) {
       const end = Math.min(indices ? indices.length : rec.brushes.length, start + count);
+      const frag = document && typeof document.createDocumentFragment === 'function'
+        ? document.createDocumentFragment() : null;
+      const target = frag || grid;
       for (let i = start; i < end; i++) {
         const bi = indices ? indices[i] : i;
-        grid.appendChild(makeItem(rec, rec.brushes[bi], bi, fi));
+        target.appendChild(makeItem(rec, rec.brushes[bi], bi, fi));
       }
+      if (frag) grid.appendChild(frag);
     }
 
     // 只跟踪尚未生成预览的占位卡。筛选、删除等全量刷新也会重新登记它们。
@@ -359,15 +397,34 @@
         card.appendChild(err);
       }
       if (rec.warnings && rec.warnings.length) {
+        const shapeLibLoading = !!(state.shapeLibLoading && !(state.shapeLib && state.shapeLib.size));
+        const hasPendingBundled = shapeLibLoading && rec.brushes && rec.brushes.some(function (b) {
+          if (!b || b.source !== 'procreate') return false;
+          const sub = b.dualOn && b.dualBrush?.enabled !== false && b.dualSubBrush;
+          return !!((!b.tip && b.bundledShapePath && b.bundledShapePath !== '$null') ||
+            (b.bundledGrainPath && b.bundledGrainPath !== '$null' && !b._grainRgba) ||
+            (sub && !sub.tip && sub.bundledShapePath && sub.bundledShapePath !== '$null') ||
+            (sub && sub.bundledGrainPath && sub.bundledGrainPath !== '$null' && !sub._grainRgba));
+        });
+        const visibleWarnings = hasPendingBundled ? rec.warnings.filter(function (w) {
+          const text = String(w || '');
+          return text.indexOf('缺少内置笔尖原图 ') < 0 &&
+            text.indexOf('缺少副笔形状原图 ') < 0 &&
+            text.indexOf('缺少内置颗粒 ') < 0 &&
+            text.indexOf('请导入 Procreate 素材库') < 0;
+        }) : rec.warnings;
+        const missingShape = !state.shapeLib && !state.shapeLibLoading && rec.brushes && rec.brushes.some(function (b) { return b && !b.tip && b.bundledShapePath; });
+        const loadedStillMissing = !!(state.shapeLib && state.shapeLib.size && rec.brushes &&
+          rec.brushes.some(function (b) { return b && !b.tip && b.bundledShapePath; }));
+        if (visibleWarnings.length || missingShape || loadedStillMissing) {
         const wr = document.createElement('div');
         wr.className = 'warn';
-        wr.innerHTML = '<b>提示：</b>' + rec.warnings.slice(0, 6).map(esc).join('；') +
-          (rec.warnings.length > 6 ? ' …' : '');
+        wr.innerHTML = '<b>提示：</b>' + visibleWarnings.slice(0, 6).map(esc).join('；') +
+          (visibleWarnings.length > 6 ? ' …' : '');
         // #282：把「加载图库」直接放到提示里——用户看到「缺少内置笔尖原图」时就在这一行。
         // v2.5.66：桌面/安卓用随 App 自带的图库（一次点击就好）。
         // #302：网页版没有内置图库，缺图时直接给「一键下载图库包并自动导入」指引按钮，
         //       下载失败再提示去高级选项手动选；不再让用户自己摸索找入口。
-        const missingShape = !state.shapeLib && rec.brushes && rec.brushes.some(function (b) { return b && !b.tip && b.bundledShapePath; });
         if (missingShape) {
           const isApp = !!(window.BrushDesktop || window.BrushNative);
           const libBtn = document.createElement('button');
@@ -465,6 +522,7 @@
           wr.appendChild(fixBtn);
         }
         card.appendChild(wr);
+        }
       }
       if (rec.brushes && rec.brushes.length) {
         const visibleCount = filtering ? matchedIndices.length : rec.brushes.length;
@@ -534,7 +592,14 @@
     /* ---------------- 全选 / 取消全选 ---------------- */
     function refreshSelAllLabel(count, selected) {
       const btnSelAll = document && document.getElementById ? document.getElementById('btnSelectAll') : null;
-      if (btnSelAll) btnSelAll.textContent = count && count === selected ? '取消全选' : '全选笔刷';
+      if (!btnSelAll) return;
+      if (isFiltering()) {
+        const vis = visibleBrushes();
+        const visSel = vis.filter(function (b) { return b.enabled !== false; }).length;
+        btnSelAll.textContent = vis.length && vis.length === visSel ? '取消全选' : '全选笔刷';
+        return;
+      }
+      btnSelAll.textContent = count && count === selected ? '取消全选' : '全选笔刷';
     }
 
     /* ---------------- 笔刷预览搜索 / 特征筛选 / 反选 / 分组 ---------------- */
@@ -542,12 +607,15 @@
       const btnSelAll = document && document.getElementById ? document.getElementById('btnSelectAll') : null;
       if (btnSelAll) {
         btnSelAll.onclick = () => {
-          const all = state.files.flatMap(r => r.brushes || []);
-          if (!all.length) { toast('还没有可选的笔刷'); return; }
-          const anyOff = all.some(b => b.enabled === false);
-          all.forEach(b => { b.enabled = anyOff ? true : false; });
+          const filtering = isFiltering();
+          const list = visibleBrushes();
+          if (!list.length) { toast(filtering ? '当前筛选下没有可选的笔刷' : '还没有可选的笔刷'); return; }
+          const anyOff = list.some(b => b.enabled === false);
+          list.forEach(b => { b.enabled = anyOff ? true : false; });
           syncSelectionUI();
-          toast(anyOff ? ('已全选 ' + all.length + ' 支笔刷') : '已取消全选');
+          toast(anyOff
+            ? ((filtering ? '已全选当前筛选的 ' : '已全选 ') + list.length + ' 支笔刷')
+            : (filtering ? '已取消当前筛选笔刷的勾选' : '已取消全选'));
         };
       }
       const searchEl = $ && $('#brushSearch');
@@ -605,7 +673,7 @@
           });
           if (!selected.length) { toast('请先勾选至少一支笔刷'); return; }
           const old = document.querySelector('.modal-backdrop');
-          if (old) old.remove();
+          if (old) { if (typeof old._closeModal === 'function') old._closeModal(); else old.remove(); }
           const back = document.createElement('div');
           back.className = 'modal-backdrop';
           const card = document.createElement('div');
@@ -630,7 +698,22 @@
           inp.value = defName;
           inp.focus();
           inp.select();
-          const close = function () { back.remove(); };
+          let closed = false;
+          const onKey = function (e) {
+            if (back.isConnected === false) { close(); return; }
+            if (e && e.key === 'Escape') {
+              if (typeof e.preventDefault === 'function') e.preventDefault();
+              close();
+            }
+          };
+          const close = function () {
+            if (closed) return;
+            closed = true;
+            if (document && typeof document.removeEventListener === 'function') document.removeEventListener('keydown', onKey);
+            back.remove();
+          };
+          back._closeModal = close;
+          if (document && typeof document.addEventListener === 'function') document.addEventListener('keydown', onKey);
           const submit = function () {
             const title = String(inp.value || '').trim();
             if (!title) { toast('请输入分组名称'); inp.focus(); return; }
@@ -640,6 +723,9 @@
             if (moveOut) {
               state.files.forEach(function (rec) {
                 if (!Array.isArray(rec.brushes)) return;
+                rec.brushes.forEach(function (b, bi) {
+                  if (b && !Number.isInteger(b._sourceBrushIndex)) b._sourceBrushIndex = bi;
+                });
                 rec.brushes = rec.brushes.filter(function (b) { return !pickedSet.has(b); });
               });
               state.files = state.files.filter(function (rec) {
@@ -650,7 +736,7 @@
             rec.baseName = title;
             rec.kind = picked[0] && picked[0].source ? picked[0].source : 'custom';
             rec.kindLabel = '自定义分组';
-            rec.brushes = picked.slice();
+            rec.brushes = moveOut ? picked.slice() : picked.map(function (b) { return Object.assign({}, b); });
             rec.warnings = [];
             close();
             render();
@@ -671,7 +757,7 @@
           const valid = state.files.filter(function (r) { return r && Array.isArray(r.brushes) && r.brushes.length; });
           if (!valid.length) { toast('当前没有可改名的笔刷分组'); return; }
           const old = document.querySelector('.modal-backdrop');
-          if (old) old.remove();
+          if (old) { if (typeof old._closeModal === 'function') old._closeModal(); else old.remove(); }
           const back = document.createElement('div');
           back.className = 'modal-backdrop';
           const card = document.createElement('div');
@@ -704,7 +790,22 @@
           back.appendChild(card);
           document.body.appendChild(back);
           if (inputs[0]) { inputs[0].inp.focus(); inputs[0].inp.select(); }
-          const close = function () { back.remove(); };
+          let closed = false;
+          const onKey = function (e) {
+            if (back.isConnected === false) { close(); return; }
+            if (e && e.key === 'Escape') {
+              if (typeof e.preventDefault === 'function') e.preventDefault();
+              close();
+            }
+          };
+          const close = function () {
+            if (closed) return;
+            closed = true;
+            if (document && typeof document.removeEventListener === 'function') document.removeEventListener('keydown', onKey);
+            back.remove();
+          };
+          back._closeModal = close;
+          if (document && typeof document.addEventListener === 'function') document.addEventListener('keydown', onKey);
           const submit = function () {
             let changed = 0;
             inputs.forEach(function (pair) {
@@ -722,6 +823,14 @@
               toast('已重命名 ' + changed + ' 个分组', 3000);
             }
           };
+          inputs.forEach(function (pair) {
+            pair.inp.addEventListener('keydown', function (e) {
+              if (e && e.key === 'Enter') {
+                if (typeof e.preventDefault === 'function') e.preventDefault();
+                submit();
+              }
+            });
+          });
           card.querySelector('#gmConfirmRename').addEventListener('click', submit);
           back.addEventListener('click', function (e) {
             if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) close();

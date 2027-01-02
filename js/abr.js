@@ -214,6 +214,7 @@
     }
     if (!(version >= 1)) throw new Error('不是有效的 ABR 文件');
     if (version === 1 || version === 2) {
+      // Legacy ABR v1/v2: stream entry by entry without loading whole file
       const count = subversion;
       const brushes = [];
       let p = start;
@@ -249,6 +250,7 @@
       return { version, brushes, warnings: [] };
     }
 
+    // ABR v6/v9/v10: scan 8BIM block headers without loading huge samp payloads
     const blockMetas = [];
     let p = start;
     while (p + 12 <= fileSize) {
@@ -301,6 +303,7 @@
         if (len === 0 || at + 4 + len > range.dataEnd) break;
         const body = await util.readBlobSlice(blob, at + 4, at + 4 + len);
         const entry = parseSampEntryBody(body, documented);
+        // 大文件流式模式下立即释放原始压缩采样体，保留解码后的笔尖即可大幅降低峰值内存
         entry.body = null;
         if (entry.tip && onSampleReady) entry.tip = onSampleReady(entry.tip) || entry.tip;
         sampEntries.push(entry);
@@ -638,6 +641,10 @@
           bothAxes: useScatter2 ? desc.getItem(d, 'bothAxes') === true : undefined,
           scatterPct: useScatter2 && sctVr ? jit(sctVr) : undefined,
           countJitterPct: useScatter2 && cntVr ? jit(cntVr) : undefined,
+          // A fixed scatter amount cannot represent a secondary driven by
+          // pressure, tilt or fade. Keep this distinct from the fade length.
+          ...(useScatter2 && [sctVr, cntVr].some(v => v && desc.getItem(v, 'bVTy') > 0)
+            ? {_abrScatterControl:true} : {}),
           _abrScatterFadeSteps: fadeSteps(sctVr),
           _abrCountFadeSteps: fadeSteps(cntVr),
           scatterSpacing: useScatter2 ? desc.unitValue(desc.getItem(d, 'Spcn')) : undefined,
@@ -675,6 +682,13 @@
       const jitterOf = (v) => {
         const j = v && desc.getItem(v, 'jitter');
         return j && j.type === 'unit' ? j.value : 0;
+      };
+      // Missing or malformed jitter is not an explicit zero. Preserve that
+      // distinction for targets that must select one of the two sliders.
+      const hasJitter = v => {
+        const j = v && desc.getItem(v, 'jitter');
+        return j?.type === 'unit' && j.unit === '#Prc' && Number.isFinite(j.value) &&
+          j.value >= 0 && j.value <= 100;
       };
       let controlSize = null, controlOpacity = null, controlAngle = null, controlRoundness = null;
       const controlRaw = {};
@@ -728,6 +742,9 @@
         const value = typeof raw === 'number' ? raw : desc.unitValue(raw);
         return value === undefined ? undefined : Math.max(0, Math.min(1, value / 100));
       };
+      const toolBlendRaw = desc.getItem(toolOptions, 'Md  ');
+      const toolBlendCode = toolBlendRaw && toolBlendRaw.type === 'enum' && typeof toolBlendRaw.value === 'string' ? toolBlendRaw.value : undefined;
+      const toolCanvasBlend = toolBlendCode && ir && ir.CANVAS_BLEND ? ir.CANVAS_BLEND.fromAny(toolBlendCode, 'abr') : undefined;
       if (!diameter && tip) diameter = Math.max(tip.w, tip.h);
       const pressureSize = !!(useTipDynamics && controlSize === 2);
       const pressureOpacity = controlOpacity === 2;
@@ -763,6 +780,7 @@
         spacingPct: spacing === undefined ? 25 : spacing,
         flowPct: toolRatio('flow'),
         opacity: toolRatio('Opct'),
+        ...(toolCanvasBlend && toolCanvasBlend !== 'normal' ? { canvasBlendMode: toolCanvasBlend } : {}),
         smoothingStrength: toolRatio('Smoo'),
         _abrToolSmoothing: nativeSmoothing,
         _abrNativeProjection: nativeProjection,
@@ -791,6 +809,7 @@
         _abrOpacityFloor: variationFloor(opVr),
         _abrSizeFloor: Number.isFinite(minDiam) && minDiam >= 0 && minDiam <= 100 ? minDiam / 100 : undefined,
         _abrPaintOff: usePaintDynamics === false,
+        _abrTransferJitters: usePaintDynamics === true && hasJitter(flowVr) && hasJitter(opVr),
         dynamicsFadeSteps: (function () {
           const steps = {};
           const vars = {size:szVr,opacity:opVr,angle:angleVr,roundness:roundVr,
@@ -1326,7 +1345,9 @@
         } else return undefined;
       }
     }
-    return {raw:data.subarray(span[0], span[1]), transfer:desc.getItem(preset, 'usePaintDynamics') === true};
+    const pure = desc.getItem(tool, 'SmdF') === false && desc.getItem(tool, 'SmdS') === false;
+    return {raw:data.subarray(span[0], span[1]), transfer:desc.getItem(preset, 'usePaintDynamics') === true,
+      dragStrength:pure ? strength / 100 : undefined};
   }
   function nativeSmudgeOutput(snapshot, pressure, sizeControl) {
     if (!snapshot) return null;
@@ -1414,10 +1435,11 @@
     const blend = ir.DUAL_BLEND.toAbrEnum(o.blend, 'hMix', o._abrNativeBlendMode, o.adobeDualBlendCodes);
     const computed = o.computedDual;
     // 原生采样副尖的 #Pxl 可带小数；修改间距时不能顺带改变直径。
-    const nativeDiameter = o._abrNativeSampledDiameter === true && Number.isFinite(o.diameter) &&
-      o.diameter > 0 && o.diameter <= 5000;
+    const exactDiameter = (o._abrNativeSampledDiameter === true ||
+      (o.fixedSampledDiameter === true && o.diameter >= 1)) &&
+      Number.isFinite(o.diameter) && o.diameter > 0 && o.diameter <= 5000;
     const diameter = computed ? Math.min(5000, o.diameter)
-      : nativeDiameter ? o.diameter : Math.max(1, Math.round(o.diameter || 100));
+      : exactDiameter ? o.diameter : Math.max(1, Math.round(o.diameter || 100));
     const tip = [
       _descItem('Dmtr', 'UntF', _descUntF('#Pxl', diameter)),
       _descItem('Angl', 'UntF', _descUntF('#Ang', o.angle || 0)),
@@ -1601,27 +1623,29 @@
         const depth2 = util.u16(data, p + 20), comp = data[p + 22];
         if ((depth2 !== 8 && depth2 !== 16) || (comp !== 0 && comp !== 1) || pw !== w || ph !== h) return null;
         const bytes = depth2 === 16 ? 2 : 1, n = w * h;
-        const gray = new Uint8Array(n);
+        let gray;
         p += 23;
         if (comp === 0) {
           if (p + n * bytes > dataEnd) return null;
-          if (bytes === 1) gray.set(data.subarray(p, p + n));
-          else for (let i = 0; i < n; i++) gray[i] = data[p + i * bytes];
+          gray = bytes === 1 ? new Uint8Array(data.subarray(p, p+n)) : data.subarray(p, p+n*bytes);
         } else {
           // All row lengths precede all PackBits row payloads.
-          const row = bytes === 1 ? gray : new Uint8Array(w * bytes);
           const counts = p; p += h * 2;
           if (p > dataEnd) return null;
+          gray = new Uint8Array(n * bytes);
           for (let y = 0; y < h; y++) {
             const rowLen = util.u16(data, counts + y * 2);
             if (p + rowLen > dataEnd) return null;
-            if (!packbitsDecode(data.subarray(p, p + rowLen), row, bytes === 1 ? y * w : 0, w * bytes)) return null;
-            if (bytes === 2) for (let x = 0; x < w; x++) gray[y * w + x] = row[x * bytes];
+            if (!packbitsDecode(data.subarray(p, p + rowLen), gray, y * w * bytes, w * bytes)) return null;
             p += rowLen;
           }
         }
         planes.push({ depth: depth2, compression: comp, gray: gray });
         p = dataEnd;
+      }
+      if (planes.some(plane => plane.depth === 16)) {
+        const decoded = util.patternPlanes8(planes.map(plane => plane.gray),w*h,mode);
+        planes.forEach((plane,i) => { plane.gray = decoded[i]; });
       }
       let out = null;
       if (mode === 2 && palette && planes[0]) {
@@ -1996,13 +2020,15 @@
         _descItem('bVTy', 'long', _u32be(bVTy)),
         _descItem('fStp', 'long', _u32be(it.dynamicsFadeSteps && it.dynamicsFadeSteps[parameter] !== undefined
           ? Math.max(0, Math.min(2147483647, Math.round(it.dynamicsFadeSteps[parameter]))) : 25)),
-        _descItem('jitter', 'UntF', _descUntF('#Prc', Math.round(jitter || 0))),
+        // Photoshop 用双精度百分比。跨格式时过早取整会关掉低于 0.5% 的抖动。
+        _descItem('jitter', 'UntF', _descUntF('#Prc', Number.isFinite(jitter) ? jitter : 0)),
         _descItem('Mnm ', 'UntF', _descUntF('#Prc', Math.round(mnm || 0)))
       ]);
       const sizeJitter = Math.max(0, Math.min(100, it.sizeJitterPct || 0));
       const sizeControl = it.dynamicsControlSize == null ? (it.pressureSize ? 2 : 0) : ctlNum(it.dynamicsControlSize);
-      const opacityControl = it.dynamicsControlOpacity == null ? (it.pressureOpacity ? 2 : 0) : ctlNum(it.dynamicsControlOpacity);
-      const flowControl = ctlNum(it.dynamicsControlFlow);
+      const paintControl = it.dynamicsControlOpacity == null ? (it.pressureOpacity ? 2 : 0) : ctlNum(it.dynamicsControlOpacity);
+      const opacityControl = it.adobeMyPaintSmudge ? 0 : paintControl;
+      const flowControl = it.adobeMyPaintSmudge && paintControl === 2 ? 2 : ctlNum(it.dynamicsControlFlow);
       {
         const minD = Math.round(Math.max(0, Math.min(100, (it.minSizeRatio === undefined ? 0.1 : it.minSizeRatio) * 100)));
         presetItems.push(_descItem('minimumDiameter', 'UntF', _descUntF('#Prc', minD)));
@@ -2156,6 +2182,24 @@
       const nativeSmudge = nativeSmudgeOutput(it.nativeAbrSmudgeTool, it.nativeAbrSmudgePressure, sizeControl);
       if (nativeSmudge) presetItems.push(_descItem('toolOptions', 'Objc', nativeSmudge.data));
       else if (it.nativeAbrEraserTool) presetItems.push(_descItem('toolOptions', 'Objc', it.nativeAbrEraserTool));
+      else if (it.adobeMyPaintSmudge) {
+        // The native SmTl descriptor uses strength and does not save a
+        // paintbrush opacity or flow. Approximate strength by peak coverage.
+        const strength = Math.round(opct100 * flowPct100 / 100);
+        presetItems.push(_descItem('toolOptions', 'Objc', _descObjc('', 'SmTl', [
+          _descItem('brushPreset', 'bool', _descBool(true)),
+          _descItem('Md  ', 'enum', _descEnum('BlnM', 'Nrml')),
+          _descItem('Prs ', 'long', _u32be(strength)),
+          _descItem('SmdF', 'bool', _descBool(false)),
+          _descItem('SmdS', 'bool', _descBool(false)),
+          _descItem('szVr', 'Objc', brv(sizeControl, sizeJitter, 0, 'size')),
+          _descItem('prVr', 'Objc', brv(flowControl, it.flowJitterPct, 0, 'flow')),
+          _descItem('smoothing', 'bool', _descBool(it.smoothingStrength > 0)),
+          _descItem('usePressureOverridesSize', 'bool', _descBool(false)),
+          _descItem('usePressureOverridesOpacity', 'bool', _descBool(false)),
+          _descItem('useLegacy', 'bool', _descBool(false))
+        ])));
+      }
       // Explicit 100% also matters for a paintbrush: otherwise selecting this
       // preset inherits the user's previous tool flow/opacity in Photoshop.
       else {
@@ -2164,12 +2208,13 @@
         // Photoshop 原档可同时保存两个不同刻度，且现代开关独立于两份数值。
         const smoothPct = Math.round(Math.max(0, Math.min(1, it.smoothingStrength === undefined ? 0 : it.smoothingStrength)) * 100);
         const nativeSmoothing = it.nativeAbrToolSmoothing?.legacy === smoothPct ? it.nativeAbrToolSmoothing : undefined;
+        const toolMdCode = (!nativeEraser && typeof it.abrCanvasBlend === 'string' && it.abrCanvasBlend) ? it.abrCanvasBlend : 'Nrml';
         const toolItems = [
           _descItem('brushPreset', 'bool', _descBool(true)),
           // 'flow' is a four-letter stringID, not a legacy charID.
           _descItem('flow', 'long', new Uint8Array([0, 0, 0, flowPct100]), true),
           _descItem('Smoo', 'long', new Uint8Array([0, 0, 0, smoothPct])),
-          _descItem('Md  ', 'enum', _descEnum('BlnM', 'Nrml')),
+          _descItem('Md  ', 'enum', _descEnum('BlnM', toolMdCode)),
           _descItem('Opct', 'long', new Uint8Array([0, 0, 0, opct100]))
         ];
         if (nativeSmoothing || smoothPct > 0) {
@@ -2291,7 +2336,10 @@
         const rec = buildPatternRecord(11);
         if (rec) pattData = rec;
       }
-      const pattBlock = (pattData && pattData.length) ? _block8('patt', pattData) : new Uint8Array(0);
+      // Procreate on iPad requires this section even for an untextured
+      // sampled ABR. A zero length matches Adobe's empty pattern table
+      // without adding records or enabling any texture.
+      const pattBlock = _block8('patt', pattData || new Uint8Array(0));
 
       // Keep descriptor order. Close just the changed suffix before
       // starting a sibling, returning to an ancestor or reaching the root.

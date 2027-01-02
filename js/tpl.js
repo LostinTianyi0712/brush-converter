@@ -23,8 +23,15 @@
       if(p+12>b.length||u.ascii(b,p,4)!=='8BIM')throw Error('TPL 资源结构不完整');
       const key=u.ascii(b,p+4,4),n=u.u32(b,p+8);p+=12;
       if(n>b.length-p)throw Error('TPL 资源数据不完整');
-      out.push({key,data:b.subarray(p,p+n)});p+=n+(4-n%4)%4;
-      if(p>b.length)throw Error('TPL 资源对齐不完整');
+      out.push({key,data:b.subarray(p,p+n)});
+      const pad=(4-n%4)%4;
+      p+=n;
+      if(i+1<count){
+        if(p+pad>b.length)throw Error('TPL 资源对齐不完整');
+        p+=pad;
+      }else if(p+pad<=b.length){
+        p+=pad;
+      }
     }
     return out;
   }
@@ -81,8 +88,14 @@
       const source=brushes[i];
       const nativeEraser=adobeErasers?.[i]===true&&
         options?.classId==='ErTl'&&d.getItem(options,'MgcE')===false&&d.getItem(options,'ErsB')===1;
+      // A TPL converted through ABR keeps the full original tool,
+      // including its own Brsh descriptor, in toolOptions. Preserve
+      // only known drawing tools. Smudge and Eraser have separate rules.
+      const linkedTool=source?.source==='abr' && source._rawPreset &&
+        ['PcTl','pencilTool','paintbrushTool'].includes(options?.classId) &&
+        d.getItem(options,'Brsh')?.type==='descriptor' ? options.classId : undefined;
       const combined=new Map();
-      if(!opts&&!nativeEraser){
+      if(!opts&&!nativeEraser&&!linkedTool){
         if(!fallbackToolItems){
           // Keep the native template schema, not the captured brush's 63/72 settings.
           const raw=d.patchDescriptor(template.getBytes(),['flow','Opct'].map(key=>({path:[key],tag:'long',data:be(100)})));
@@ -101,11 +114,11 @@
       for(const key of ['brushPreset','brushGroup','useBrushSize'])combined.delete(key);
       const tx=d.getItem(preset,'Txtr');
       if(!tx||!tx.items||!tx.items.length)combined.delete('Txtr');
-      const cls=source?._tplTool||(nativeEraser?'ErTl':'PbTl');
+      const cls=source?._tplTool||linkedTool||(nativeEraser?'ErTl':'PbTl');
       return cat([uni((d.getItem(preset,'Nm  ')||'Brush')+'\0'),be(16),descriptor(cls,Array.from(combined.values()))]);
     });
     const resourcesOut=[];
-    let patterns=blocks.filter(b=>b.key==='patt').map(b=>b.data);
+    const patterns=blocks.filter(b=>b.key==='patt' && b.data.length).map(b=>b.data);
     if(patBytes){
       const reader=node?require('./patRead'):root.BC.patRead,pat=node?require('./pat'):root.BC.pat;
       for(const p of reader.readPat(patBytes)){

@@ -4,7 +4,7 @@
 
   function create(deps) {
     const {
-      util, ir, zip, plist, bplist, procreate, krita, convertReportMod,
+      util, ir, zip, plist, bplist, procreate, krita, hsjModel, convertReportMod, canvasPaperScale,
       bruFieldNumberSet, bruSubFieldNumberSet, attachBruFieldSets, pbScan,
       dualBridgeState, libraryBridgeState, eligibleNativeArchive, matchesProcreateMaximum,
       allowNativeProcreateRestore, unchangedProcreateGrain, archiveLayerPrefix,
@@ -13,8 +13,8 @@
       restoreRenderSettings, restoreNativeLayerSettings, editedBruCanvas, validNativePreview,
       changedPressureHSV, promotedSubPaper, independentGrainEdit, prepareBruForCrossFormat,
       stampTipSignature, samePlotControls, procreateModeFromBru, bruCanvasMode, builtinTipKey,
-      tipToRGBA, isKritaSpikedTip, synthTip, textureGray, usesBruDabTexture, projectedScatterPct,
-      withExportSettings, abrTransferWarnings, kritaFlowWarnings, bruPcPressureWarnings,
+      tipToRGBA, isKritaSpikedTip, synthTip, textureGray, bruDabMask, usesBruDabTexture, fixedBruTexture, fixedBruMask, bruBurnPaper, bruBurnProfiles, bruBurnFleckPaper, bruBurnFleckProfiles, projectedScatterPct,
+      withExportSettings, abrTransferWarnings, kritaFlowWarnings, cspPcFlowWarnings, bruPcPressureWarnings,
       toolArchiveMatches, sameNativeGeometry, sanitizeName, yieldTick, packDisplayName, brushGroupPath
     } = deps;
 
@@ -313,9 +313,921 @@
       return {...brush, _grainRgba:{w:g.w, h:g.h, rgba}};
     }
 
+    // Assume original tile percentages only for raw Adobe patterns and
+    // BRU f24 applied to an independent canvas layer (r366). A moving mask
+    // or a carried Procreate grain has different units.
+    function fixedCanvasPattern(brush, opts, secondary, source) {
+      const scale = brush.textureScale;
+      if (typeof canvasPaperScale !== 'function' || !brush.hasTexture || !(brush.textureDepth > 0) || opts.noTextureBake ||
+          brush._carriedProcreateGrain || !(scale >= .01 && scale <= 4)) return brush;
+      if (brush.source === 'gopaint' && brush.textureCanvasSpace === true &&
+          brush.gopaintProps?.grainMode === 1 && brush.gopaintProps.grainUsingPaperScale === 0) {
+        // The fixed GoPaint tile spans slider² pixels. Its decoded scale
+        // is already divided by width. Keep the original image and adjust
+        // only the physical scale for Procreate's diagonal convention.
+        const image = brush._grainRgba || brush.grain;
+        if (!image || !(image.w > 0 && image.w === image.h) ||
+            image.rgba?.length !== image.w * image.h * 4 || opts.grainMode === 'tip') return brush;
+        const side = Math.min(2048, image.w);
+        // Parsed scales are rounded to four decimal places. Invert the
+        // original integer slider only when it still describes this tile.
+        // Edited scales and replacement textures keep their own values.
+        const s = brush.gopaintGrainScale;
+        const native = Number.isInteger(s) && s > 0 && s === brush.gopaintProps.grainScale &&
+          scale === brush.gopaintPropBase?.textureScale &&
+          scale === Math.round(s*s*10000/image.w)/10000;
+        const period = native ? s*s : scale*image.w;
+        return {...brush, textureScale:Math.min(4, period * Math.SQRT2 / side)};
+      }
+      let p;
+      if (brush.source === 'abr') {
+        p = brush._patternPixels;
+        if (brush.abrTextureCoverage !== false || brush._grainRgba || brush.grain?.rgba ||
+            !p || !(p.w > 0 && p.h > 0) || p.data?.length !== p.w * p.h * (p.mode === 3 ? 3 : 1)) return brush;
+      } else if (brush.source === 'bru') {
+        // BRU f99=1 samples the original image at f24 document pixels
+        // per texel. Invert Procreate's diagonal convention for full-depth
+        // neutral Multiply paper only. Leave edited tiles and washes alone.
+        const raw = brush._rawState, image = brush._grainRgba;
+        if (!secondary && opts.referenceFrame !== 'legacy' && opts.fidelity !== false &&
+            !opts.forceRebuild && opts.grainMode !== 'tip' && opts.textureScale === undefined &&
+            raw?._bruFixedPaperPixels && brush.textureCanvasSpace && brush.textureDepth === 1 &&
+            !brush.textureInverted && !brush.textureOffsetJitter && !brush.grainDepthJitter &&
+            brush.textureBrightness === ir.NEUTRAL.brightness && brush.textureContrast === ir.NEUTRAL.contrast &&
+            !brush.dualOn && !brush.dualSubBrush && !brush.bruDualRefUuid && !brush.scatterOn &&
+            !brush.textureRotation && !brush._patternPixels && !brush._pcScalar && !brush._nativeArchiveBackup &&
+            !brush._procreateGrainChunk && !brush._procreateDualBridge && !brush._rawArchive &&
+            image?.w >= 64 && image.w === image.h && image.w <= 2048 && scale * Math.SQRT2 <= 4 &&
+            ['texAssetId','textureScale','textureInverted','textureBrightness','textureContrast',
+              'textureOffsetJitter','bruTextureBlendMode','bruTexturePerTip'].every(k => raw[k] === brush[k]) &&
+            brush._rawBruTexture?.length && util.md5(brush._rawBruTexture) === brush.texAssetId?.toLowerCase() &&
+            raw._bruFixedPaperPixels === util.brushFingerprint({paper:image}))
+          return {...brush, textureScale:scale * Math.SQRT2};
+        // Invert the 900 px canvas reference for scattered high-resolution
+        // multiply patterns. Keep the separately calibrated dense washes,
+        // builtin textures, native backups and user edits on their own paths.
+        p = brush._grainRgba;
+        const spacing = opts.spacingOverride || brush.spacingPct;
+        if (!hsjModel || !(scale >= hsjModel.GRAIN_LAYER_MIN_SCALE) ||
+            !(spacing > 0 && spacing <= hsjModel.GRAIN_LAYER_MAX_SPACING) ||
+            secondary || !brush._rawBruTexture?.length || !p || p.w !== p.h || p.w < 1024 ||
+            brush._rawState?.textureScale !== scale || brush._rawState.texAssetId !== brush.texAssetId ||
+            !brush.textureCanvasSpace || brush.textureOffsetJitter ||
+            brush.bruTexturePerTip !== false || brush.bruTextureBlendMode !== 0 ||
+            !brush.scatterOn || !(brush.scatterPct > 0) || !(brush.sizePx >= 40) ||
+            brush.wetEdgesOn || brush.smudgeOn || brush.dualOn || brush.dualSubBrush || brush.bruDualRefUuid ||
+            brush._pcScalar || brush._nativeArchiveBackup || brush._procreateGrainChunk ||
+            brush._procreateDualBridge || brush._rawArchive || brush.textureRotation) return brush;
+      } else return brush;
+      // Grain.png is square. Only change the scale when the D15/D16 pitch
+      // (period * scale / sqrt(2)) approaches BOTH original axes.
+      const side = Math.max(p.w, p.h);
+      if (side < 64 || side > 2048) return brush;
+      const imported = brush.source === 'abr' ? procreate.originalAbrPaperScale(brush, p, opts) : undefined;
+      const adjusted = imported ?? (scale / canvasPaperScale(side, 1));
+      if (!(adjusted >= .05 && adjusted <= 4)) return brush;
+      // Direct imports of this verified pair apply the fixed diagonal
+      // factor to the full native tile, including a rectangular pattern.
+      if (imported && !secondary && abrFixedPair(source, brush, opts))
+        return {...brush, textureScale:adjusted, _abrPairTransfer:true,
+          dualBrush:{...brush.dualBrush, _abrPairTransfer:true}};
+      const current = side * scale / Math.SQRT2;
+      const next = side * adjusted / Math.SQRT2;
+      const closer = length => Math.abs(next - length * scale) < Math.abs(current - length * scale);
+      if (!closer(p.w) || !closer(p.h)) return brush;
+      const out = {...brush, textureScale:adjusted};
+      if (imported && brush.textureBlendMode === 'Mltp') out._abrFixedPaperScale = scale;
+      return out;
+    }
+
+    // Matching only the secondary or only the primary rendered roughly
+    // half the ink of an iPad direct import for a sampled burn pair.
+    // Restrict transfer matching to known controls on unedited samples.
+    function originalAbrPair(b, brush, opts) {
+      const child = b?.dualBrush, baseline = b?._rawNormalized;
+      if (!brush._abrPcDualFlip || !baseline || !b._rawSample?.length ||
+          !b._rawDualObjc?.length || !child?._abrNativeSampledDiameter ||
+          b.source !== 'abr' || b.dualSubBrush || !b.dualOn || b.wetEdgesOn ||
+          !b.pressureOpacity || b.dynamicsControlOpacity !== 2 || b.dynamicsControlFlow !== 2 ||
+          opts.spacingOverride > 0 || opts.grainMode === 'tip' || opts.noTextureBake || opts.noDualBake ||
+          b._rawArchive || b._pcScalarRestore || b._nativeArchiveRestore) return false;
+      for (const key of ['renderingMaxTransfer','renderingModulatedTransfer','renderingRecursiveMixing'])
+        if (b[key] !== undefined || child[key] !== undefined) return false;
+      if (['dualOn','dualSizeRatio','buildUp','pressureOpacity','dynamicsControlOpacity','dynamicsControlFlow',
+           'spacingPct','angle','sizePx','angleJitterDeg','scatterOn','opacity','flowPct','textureDepth','textureScale',
+           'textureBlendMode','abrTextureCoverage','scatterBothAxes','scatterPct','scatterCount','roundness',
+           'sizeJitterPct','dynamicsControlAngle'].some(k => b[k] !== baseline[k])) return false;
+      return b._rawDualState === util.brushFingerprint({dualBrush:child, dualOn:b.dualOn, dualBlendMode:b.dualBlendMode}) &&
+        b._rawDualTipState === util.brushFingerprint({tip:b.dualTip}) &&
+        b._rawTipState === util.brushFingerprint({tip:b.tip});
+    }
+
+    // The iPad's direct 16-bit PAT import has incorrect pixels. The
+    // transfer controls were tested separately with a corrected tile.
+    // Compare nominal diameters; pixel dimensions only describe sampling.
+    function denseHighDepthPair(b, opts) {
+      const tip = b.dualTip;
+      if (b._patternDepth !== 16 || tip?.bpp !== 2 || !tip.data ||
+          opts.referenceFrame === 'legacy' || opts.fidelity === false || opts.forceRebuild ||
+          opts.pressure !== undefined || opts.textureScale !== undefined ||
+          opts.scatter !== undefined || opts.scatterScale !== undefined ||
+          (opts.sizeScale !== undefined && opts.sizeScale !== 1) ||
+          b.angle || b.roundness !== 100 || b.roundnessJitterPct || b.sizeJitterPct ||
+          b.dynamicsControlAngle || b.dynamicsControlRoundness || b.dynamicsControlScatter ||
+          b._rawBrushState !== util.brushFingerprint({...b, name:b._rawNormalized.name}, new WeakMap())) return false;
+      return ir.denseAbrSecondary(b, util.tipGray8(tip));
+    }
+
+    function abrFixedPair(b, brush, opts) {
+      const child = b?.dualBrush;
+      return child?.blend === 'CBrn' && ['LBrn','linearBurn'].includes(b.textureBlendMode) &&
+        b.abrTextureCoverage === false && b.hasTexture && b.buildUp && !b.scatterOn &&
+        b.angleJitterDeg >= 90 && b.spacingPct > 0 && b.spacingPct <= 10 &&
+        child.spacing > 0 && child.spacing <= b.spacingPct && child.useScatter && child.bothAxes &&
+        child.scatterPct >= 100 && child.count > 1 && originalAbrPair(b, brush, opts) &&
+        ((b._patternDepth === 8 && b.dualTip?.w < b.tip?.w && b.dualTip?.h < b.tip?.h) ||
+          denseHighDepthPair(b, opts));
+    }
+
+    function isDirectionalSpray(b, brush, opts) {
+      const child = b?.dualBrush;
+      // A directional Hard Mix spray at 133% has a measured native
+      // half-width of 0.66 diameters on each axis. The original mask
+      // still occupies only its short edge within that random range.
+      if (!child || ir.DUAL_BLEND.canonicalName(child.blend) !== 'hardmix' || b.hasTexture || b.buildUp ||
+          !b.scatterOn || !b.scatterBothAxes || b.scatterCount !== 1 || b.sizeJitterPct ||
+          b.dynamicsControlAngle !== 6 || !(b.angleJitterDeg < 90) ||
+          !(b.scatterPct >= 100 && b.scatterPct <= 1000 && b.spacingPct > 0 && b.spacingPct <= 25) ||
+          !(b.tip?.h > 0 && b.tip.h <= .9 * b.tip.w && b.roundness === 100) ||
+          child.count !== 1 || child.scatterPct) return false;
+      // An explicit output spacing does not turn off the spray or
+      // replace its transfer controls. Keep the legacy path untouched.
+      const manual = opts.spacingOverride > 0 && opts.referenceFrame !== 'legacy' &&
+        opts.fidelity !== false && !opts.forceRebuild;
+      return originalAbrPair(b, brush, manual ? {...opts,spacingOverride:0} : opts);
+    }
+
+    function abrDirectionalSpray(b, brush, opts) {
+      if (!isDirectionalSpray(b, brush, opts)) return brush;
+      return {...brush, _abrPairTransfer:true, _abrDirectionalPad:true, _abrFullRange:b.scatterPct,
+        scatterPct:b.scatterPct/2, dualBrush:{...brush.dualBrush, _abrPairTransfer:true, _abrDirectionalPad:true}};
+    }
+
+    // The iPad importer maps the sampled dual's explicit Flip=true to
+    // both Sub01 jitter switches, independently of fixed Brsh.flipX/Y.
+    // Do not infer a missing flag from names or an editable alias.
+    function nativeAbrFlip(brush) {
+      const info = brush.dualBrush, data = brush._rawDualObjc;
+      if (brush.source !== 'abr' || !brush.dualOn || !brush.dualTip || brush.dualSubBrush ||
+          !data?.length || brush._rawSubArchive || !info?._abrNativeSampledDiameter ||
+          info.enabled !== true || info.flip !== true || info.flipX || info.flipY ||
+          (info.flipXJitter !== undefined && info.flipYJitter !== undefined)) return brush;
+      const desc = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined'
+        ? require('./descriptor.js') : root.BC.descriptor;
+      if (!desc?.readDescriptor) return brush;
+      try {
+        const raw = desc.readDescriptor(data);
+        if (raw._span?.[1] !== data.length) return brush;
+        for (const key of ['Flip','useDualBrush']) {
+          const fields = raw.items.filter(it => it.key === key);
+          if (fields.length !== 1 || fields[0].tag !== 'bool' || fields[0].value !== true) return brush;
+        }
+      } catch (_) { return brush; }
+      const dualBrush = {...info};
+      if (info.flipXJitter === undefined) dualBrush.flipXJitter = true;
+      if (info.flipYJitter === undefined) dualBrush.flipYJitter = true;
+      return {...brush, dualBrush, _abrPcDualFlip:info.flipXJitter === undefined && info.flipYJitter === undefined};
+    }
+
+    // A direction-following sampled pair uses the full PS spread and the
+    // nominal (pre-projection) roundness. Direct iPad imports measured .934
+    // for 133% at 100% roundness and .591 for 27% at 32%, on both axes.
+    // The directional pad already converted its own spread.
+    function abrPrimaryScatter(b, brush, paired, fixedSample = false) {
+      const baseline = b._rawNormalized;
+      if (!baseline || !b._rawSample?.length || brush._abrSampleEdited ||
+          brush._abrPairTransfer || b._rawArchive || b._pcScalarRestore || b._nativeArchiveRestore ||
+          (!fixedSample && b.dynamicsControlAngle !== 6) || b.angle !== 0 || b.dynamicsControlRoundness ||
+          b.dynamicsControlScatter !== 0 || b.dynamicsControlCount !== 0 ||
+          !b.scatterOn || !Number.isFinite(b.scatterPct) ||
+          !((b.scatterPct >= 1 || (paired && b.scatterPct === 0 && b.scatterBothAxes && b.scatterCount > 1)) &&
+            b.scatterPct <= 1000 && b.roundness > 0 && b.roundness <= 100) ||
+          !Number.isFinite(b.roundness)) return brush;
+      const amount = fixedSample
+        ? procreate.abrSingleSlider(b.scatterPct,b.sizePx,b.scatterBothAxes === false)/2
+        : b.scatterPct * 50 / b.roundness;
+      // At exactly 50% the two scatter scales coincide. A paired brush
+      // still needs its spacing and shape frame on both sides of that point.
+      if ((!paired && amount === b.scatterPct) || amount > 1000 / Math.SQRT2 ||
+          ['scatterOn','scatterBothAxes','scatterPct','scatterCount','countJitterPct',
+           'dynamicsControlScatter','dynamicsControlCount','dynamicsControlAngle','dynamicsControlRoundness',
+           'angle','roundness','angleJitterDeg','roundnessJitterPct','sizeJitterPct','sizePx','dualOn']
+            .some(k => b[k] !== baseline[k] || brush[k] !== b[k]) ||
+          b._rawTipState !== util.brushFingerprint({tip:b.tip}, new WeakMap())) return brush;
+      return {...brush, scatterPct:amount, _abrScatterRange:b.scatterPct, _abrScatterRoundness:b.roundness};
+    }
+
+    // D01–D06: unrotated single samples use the same diameter frame for
+    // portrait and landscape. The short edge sets pitch, while spread
+    // uses the whole diameter. Applying aspect through roundness here
+    // would shorten pitch a second time and also change the spread.
+    function abrFixedStamp(b, brush, opts) {
+      const before = b._rawNormalized, w = b.tip?.w, h = b.tip?.h;
+      if (!before || !b._rawSample?.length || !b._rawPreset?.length || brush._abrSampleEdited ||
+          b._rawArchive || b._pcScalarRestore || b._nativeArchiveRestore || b.hasTexture || b.buildUp ||
+          !(w > 0 && h > 0 && w !== h && b.sizePx > 0 && b.sizePx <= 4096) ||
+          !(before.spacingPct >= 1 && before.spacingPct <= 1000 && Number.isFinite(b.spacingPct) && b.spacingPct > 0) ||
+          b.angle !== 0 || b.dynamicsControlRoundness || b.roundness !== 100 || b.roundnessJitterPct ||
+          b.angleJitterDeg || b.sizeJitterPct || b.countJitterPct || b.spacingJitterPct ||
+          opts.pressure === true || (opts.sizeScale !== undefined && opts.sizeScale !== 1)) return brush;
+      // Preserve the existing pitch if the short edge shifts the next dab
+      // by less than one canvas pixel and there is no spread to project.
+      if (b.scatterOn ? !(b.scatterPct >= 1) :
+          b.sizePx * before.spacingPct * Math.abs(w-h) < 100 * Math.max(w,h)) return brush;
+      const mapped = b.scatterOn ? abrPrimaryScatter(b, brush, true, true) : brush;
+      if (b.scatterOn && mapped === brush) return brush;
+      // An explicit interval changes only the pitch. Leave the shape
+      // and either axis of position jitter in the same coordinate frame.
+      const framed = {...mapped, _abrSingleDiameter:b.sizePx};
+      if (opts.spacingOverride > 0 || b.spacingPct !== before.spacingPct)
+        return sameAbrSample({...b,spacingPct:before.spacingPct}) ? framed : brush;
+      // Without PS spacing interpolation a path may consist of just
+      // two stamps. A periodic placement model cannot describe that.
+      if (!b.scatterOn && b._abrSampledMainInterpolate === true) framed._abrMeasuredStep = true;
+      const result = abrPairedPitch(b, framed, opts);
+      return result._abrPairedPitch ? result : brush;
+    }
+
+    // For a sampled two-axis secondary, PS stores the full scatter span.
+    // iPad direct imports of 245% and 363% gave Sub01 plotJitter 1.717
+    // and 2.496. Keep calibrated transfer pairs, single-axis scatter,
+    // authored overrides and dynamic amounts on their established paths.
+    function abrSampleScatter(source, brush, opts) {
+      const child = source?.dualOn ? source.dualBrush : undefined;
+      if (source?.source !== 'abr' || source.dualSubBrush || brush.dualSubBrush ||
+          opts.referenceFrame === 'legacy' || opts.fidelity === false || opts.forceRebuild ||
+          opts.scatter !== undefined || opts.scatterScale !== undefined) return brush;
+      if (source.dualOn) {
+        if (!source._rawDualObjc?.length || !source.dualTip || !child?.enabled ||
+            !child._abrNativeSampledDiameter || !brush.dualBrush ||
+            source._rawDualState !== util.brushFingerprint({dualBrush:child, dualOn:source.dualOn,
+              dualBlendMode:source.dualBlendMode}) ||
+            source._rawDualTipState !== util.brushFingerprint({tip:source.dualTip}, new WeakMap())) return brush;
+      } else if (source._rawNormalized?.dualOn || source.dualBrush?.enabled || source.dualTip ||
+          source.sourceFormat === 'tpl') return brush;
+      else if (!source.dynamicsControlAngle) return abrFixedStamp(source, brush, opts);
+      else if (!(source.tip?.w > source.tip?.h)) return brush;
+
+      // Direct iPad imports F01–F05 kept the parent mask and pitch when
+      // the child changed roundness, both spreads vanished, or the child
+      // was removed. G01–G04 and G06 kept the same widths for one-axis
+      // inputs. Preserve the PS longitudinal switch on each layer.
+      const flip = brush._abrPcDualFlip === true;
+      // First project the stationary mask independently, as on iPad.
+      // Match a sparse mask to the main dabs only without independent
+      // controllers. Keep the original flip and the zero scatter.
+      if (brush._abrDirectionalPad && flip && !source.angle && !child.angle &&
+          child.roundness === 100 && !source.dynamicsControlScatter &&
+          !source.dynamicsControlRoundness && !source.roundnessJitterPct) {
+        const projected = abrPairedPitch(source, {...brush,
+          _abrScatterRange:source.scatterPct, _abrScatterRoundness:source.roundness,
+          _abrSecondaryScatter:{roundness:child.roundness,flip}}, opts);
+        if (projected._abrPairedPitch) {
+          if (source.sourceFormat !== 'tpl' && !source.dynamicsControlCount && !source.countJitterPct &&
+              child.useScatter && !child.bothAxes && child.scatterPct === 0 &&
+              !child._abrScatterControl && !child.countJitterPct &&
+              (child.scatterSpacing === undefined || child.scatterSpacing === 100))
+            return hardMixMaskStep(source, projected);
+          return projected;
+        }
+      }
+      const staticChild = child && !brush._abrPairTransfer && child.useScatter &&
+        !child._abrScatterControl && child.angle === 0 && Number.isFinite(child.scatterPct) &&
+        child.scatterPct <= 1000 && child.scatterPct === brush.dualBrush.scatterPct;
+      const calibrated = staticChild && Number.isFinite(child.roundness) &&
+        child.roundness > 0 && child.roundness <= 100 &&
+        (child.scatterPct >= 1 || (child.scatterPct === 0 && child.bothAxes && child.count > 1));
+      if (!child || (calibrated && ir.DUAL_BLEND.canonicalName(child.blend) !== 'hardmix')) {
+        const main = abrPrimaryScatter(source, brush, true);
+        const amount = child ? child.scatterPct * 50 / child.roundness : 0;
+        if (main !== brush && amount <= 1000 / Math.SQRT2) {
+          const layers = child ? {...main,
+            _abrSecondaryScatter:{range:child.scatterPct,roundness:child.roundness,flip},
+            dualBrush:{...brush.dualBrush,scatterPct:amount}} : main;
+          const projected = abrPairedPitch(source, layers, opts);
+          if (projected._abrPairedPitch) {
+            // A broad spray scatters the extra dabs independently.
+            // Keep pressure, count dynamics and any authored variation.
+            if (!child && source.scatterBothAxes && source.scatterPct >= 100 &&
+                source.roundness === 100 && source.scatterCount === 1 &&
+                source._abrSampledMainInterpolate === true && !source.countJitterPct &&
+                !source.sizeJitterPct && !source.roundnessJitterPct && !source.spacingJitterPct &&
+                !source.pressureSize && !source.dynamicsControlSize) {
+              const count = procreate.abrSprayCount(source.sizePx,projected._abrPairedPitch);
+              if (count > 1) return {...projected,scatterCount:count,_abrExtraDabs:true};
+            }
+            return projected;
+          }
+        }
+      }
+      if (!child) return brush;
+      const range = staticChild && child.bothAxes && child.roundness === 100 && child.scatterPct >= 1
+        ? child.scatterPct : undefined;
+      const spray = range && movingHardMix(source, brush, opts, range, flip);
+      if (spray) return spray;
+      // Other sampled pairs retain the existing round, two-axis mapping
+      // without changing their stamp intervals or coordinate frame.
+      if ((range || !child.useScatter || !child.scatterPct) && source.scatterBothAxes && source.scatterPct >= 1)
+        brush = abrPrimaryScatter(source, brush, !!range);
+      if (!flip && !range) return brush;
+      const mapped = {...brush, _abrSecondaryScatter:{range,flip}, dualBrush:range
+        ? {...brush.dualBrush, scatterPct:range/2} : brush.dualBrush};
+      return range && mapped._abrScatterRange ? abrPairedPitch(source, mapped, opts) : mapped;
+    }
+
+    // A new display name is independent of the sampled masks, their
+    // frame and all dynamics. Keep every other edit in the comparison.
+    function sameAbrSample(b) {
+      const before = b._rawNormalized;
+      return !!before && b._rawBrushState === util.brushFingerprint({...b,name:before.name}, new WeakMap());
+    }
+
+    // Two independently scattered masks. Direct iPad imports at
+    // 203/158, 342/158 and 450/297% use half the PS range on each
+    // axis. The PS pressure controller changes the span, not its
+    // units. Procreate exposes only the peak of that range here.
+    function movingHardMix(b, brush, opts, range, flip) {
+      if (ir.DUAL_BLEND.canonicalName(b.dualBrush.blend) !== 'hardmix' ||
+          !b.scatterOn || !b.scatterBothAxes || !(b.scatterPct >= 1 && b.scatterPct <= 1000) ||
+          b.scatterPct !== brush.scatterPct || !b.buildUp || b.hasTexture || b.wetEdgesOn ||
+          !b._rawSample?.length || brush._abrSampleEdited || b.sourceFormat === 'tpl' || b.angle ||
+          b._rawArchive || b._pcScalarRestore || b._nativeArchiveRestore ||
+          !b.tip || b.tip.w === b.tip.h ||
+          b.roundness !== 100 || b.dynamicsControlRoundness || b.dynamicsControlCount !== 0 ||
+          ![1,2].includes(b.scatterCount) || (b.scatterCount > 1 && b.countJitterPct) ||
+          b.dualBrush.count !== 1 || b.dualBrush.countJitterPct || b.dualBrush.scatterSpacing !== undefined ||
+          ![0,3].includes(b.dynamicsControlAngle) || ![0,2].includes(b.dynamicsControlScatter) ||
+          opts.noDualBake || opts.pressure !== undefined ||
+          (opts.sizeScale !== undefined && opts.sizeScale !== 1) ||
+          !sameAbrSample(b)) return;
+      for (const key of ['renderingMaxTransfer','renderingModulatedTransfer','renderingRecursiveMixing'])
+        if (b[key] !== undefined || b.dualBrush[key] !== undefined) return;
+      const flags = {_abrMovingSpray:true, _abrPairTransfer:true};
+      const pair = {...brush, ...flags, scatterPct:b.scatterPct/2,
+        _abrScatterRange:b.scatterPct, _abrScatterRoundness:b.roundness,
+        _abrSecondaryScatter:{range,flip}, dualBrush:{...brush.dualBrush, ...flags, scatterPct:range/2}};
+      if (opts.spacingOverride > 0) return pair;
+      const projected = abrPairedPitch(b, pair, opts);
+      if (projected._abrPairedPitch)
+        return sparseHardMixMask(b, hardMixMaskStep(b, projected), opts);
+    }
+
+    // A sparse secondary is plotted independently on iPad. With projected
+    // step p, scatter span w and alpha area A, n stamps cover a point with
+    // probability about 1-exp(-n*A/(p*w)). Q01/Q02/V03 tested a median
+    // coverage target while retaining the primary and both original tips.
+    function sparseHardMixMask(b, pair, opts) {
+      const tip = b.dualTip, sub = pair.dualBrush, link = pair._abrSecondaryScatter;
+      if (link.perDab !== 1 || link.flip || b._rawTipState !== b._rawDualTipState ||
+          b._abrSampledMainInterpolate === false || b._abrSampledDualInterpolate === false ||
+          tip.bpp !== 1 || tip.data?.length !== tip.w * tip.h ||
+          Math.max(tip.w, tip.h) > Math.min(2048, opts.maxTipSize || 2048) ||
+          b.scatterPct < 100 || link.range < 100) return pair;
+      // Only a close spray has several nearby opportunities to overlap.
+      // The masks share an aspect, so their short-side factors cancel.
+      // Require two primary steps and at least one original mask step
+      // per smaller diameter, with at most one stamp square per step.
+      const diameter = Math.min(b.sizePx, sub.diameter);
+      if (b.spacingPct * b.sizePx > 50 * diameter ||
+          b.dualBrush.spacing * sub.diameter >= 100 * diameter ||
+          pair.spacingPct * b.scatterPct > 10000 || sub.spacing * link.range > 10000) return pair;
+      // Preserve continuous masks dominated by low alpha.
+      let sum = 0, dark = 0;
+      for (const a of tip.data) {
+        sum += a;
+        if (a >= 128) dark += a;
+      }
+      if (!sum || 2 * dark < sum) return pair;
+      const area = sum / (255 * Math.max(tip.w, tip.h) ** 2);
+      // A single unscattered mask already covering half its path is
+      // dense even when the scatter control is unusually large.
+      const pitch = Math.LN2 * sub.spacing / 100;
+      if (area >= pitch) return pair;
+      // Saturate at the highest verified count so a slightly sparser
+      // sample cannot fall back to one impression.
+      const stamps = span => Math.min(6, Math.round(pitch * (span / 100) / area));
+      if (stamps(link.range) <= sub.count) return pair;
+      // For a sparse mask, let its outer edge reach the outermost
+      // primary centres. Measure in secondary diameters and leave the
+      // along-path range unchanged so stroke ends do not grow longer.
+      // Never spread six available impressions wider than their
+      // coverage allows. Keep the original span if already saturated.
+      const reach = b.scatterPct * b.sizePx / sub.diameter - 100;
+      const span = Math.min(reach, 600 * area / pitch);
+      const widen = span > link.range && reach <= 1000;
+      return {...pair,_abrSecondaryScatter:{...link,primaryCount:b.scatterCount},
+        dualBrush:{...sub,count:stamps(widen ? span : link.range),_abrMaskTransverse:widen ? span/2 : undefined}};
+    }
+
+    // On iPad Hard Mix clips the independently plotted layers to
+    // their overlap. A sparse mask drops entire dabs. Give the mask
+    // one chance per main dab, matching distances in pixels, not
+    // percentages. Leave denser masks and the size limit intact.
+    function hardMixMaskStep(b, projected) {
+      const sub = projected.dualBrush;
+      const spacing = projected.spacingPct * b.sizePx / sub.diameter;
+      if (!(spacing < sub.spacing) || procreate.abrPitchForSize(spacing,sub.diameter) !== spacing)
+        return projected;
+      return {...projected, _abrSecondaryScatter:{...projected._abrSecondaryScatter, perDab:sub.count},
+        dualBrush:{...sub,spacing,count:b.scatterCount}};
+    }
+
+    // A moving pair with independent two-axis spread is sensitive to
+    // both the spacing and the overlap of its masks. Keep each diameter
+    // square, with the original ABR roundness on its own slider. A second
+    // projection onto the short axis would compress the intervals twice.
+    function abrPairedPitch(b, brush, opts) {
+      if (!b.tip || b.tip.w === b.tip.h || b.hasTexture || (b.buildUp && !brush._abrMovingSpray) ||
+          opts.spacingOverride > 0 || (opts.pressure !== undefined && !brush._abrSingleDiameter) ||
+          (opts.sizeScale !== undefined && opts.sizeScale !== 1) ||
+          b.spacingPct !== brush.spacingPct || (b.dualOn && b.dualBrush.spacing !== brush.dualBrush.spacing) ||
+          !sameAbrSample(b)) return brush;
+      function pitch(tip, roundness, spacing, size) {
+        const short = Math.min(tip.w,tip.h), long = Math.max(tip.w,tip.h);
+        if (!(short > 0 && roundness > 0 && roundness <= 100 &&
+              Number.isFinite(spacing) && spacing >= 1 && spacing <= 1000)) return;
+        if (!Number.isFinite(size) || size <= 0 || size > 4096) return;
+        const nominal = spacing * short / long * roundness / 100;
+        const amount = brush._abrSingleDiameter
+          ? procreate.abrSinglePitch(nominal,size,brush._abrMeasuredStep) : nominal;
+        const fitted = procreate.abrPitchForSize(amount, size);
+        const source = [spacing,short,long];
+        // A later edit can land exactly on the unfitted projection. Only
+        // a raised interval needs an extra check against the written slider.
+        if (fitted > amount) source.push(Math.fround(fitted / (100 * Math.SQRT2)));
+        return {amount:fitted, source};
+      }
+      const sub = b.dualBrush;
+      const main = pitch(b.tip, b.roundness, b.spacingPct, b.sizePx);
+      if (!b.dualOn)
+        return main ? {...brush,spacingPct:main.amount,_abrPairedPitch:main.source} : brush;
+      const child = pitch(b.dualTip, sub.roundness, sub.spacing, sub.diameter);
+      if (!main || !child) return brush;
+      return {...brush, spacingPct:main.amount, _abrPairedPitch:main.source,
+        _abrSecondaryScatter:{...brush._abrSecondaryScatter, pitch:child.source},
+        dualBrush:{...brush.dualBrush, spacing:child.amount, _abrPairedPitch:child.source}};
+    }
+
+    const ABR_INTERVAL_WARNING = 'Photoshop 间距插值已关闭，原画笔按输入点落印。Procreate 按间距近似，笔迹疏密可能不同。';
+    function noAbrInterval(b) {
+      return b.source === 'abr' && b._abrSampledMainInterpolate === false;
+    }
+
+    const ABR_FLIP_WARNING = '副笔随机翻转按 Procreate 原生导入映射到横向和纵向，随机序列可能不同。';
+
+    const FLECK_WARNING = '画世界稀疏纸纹的主副笔已合成一个形状，纸纹可单独编辑。点状亮度与深度抖动为近似效果。';
+
+    // At high minification a second masked stroke removes the sparse
+    // paper before it can be combined. Project both source tracks onto
+    // Shape and leave the stationary paper as a separate, editable tile.
+    function bruFleckTip(source, brush, opts) {
+      if (opts.grainMode === 'tip' || !bruBurnFleckPaper(source, opts)) return;
+      // One projected Shape cannot carry the secondary's Pencil controls.
+      // Full floors and zero gains leave the calibrated static pair intact.
+      const sub = source.dualSubBrush;
+      const pressureOff = opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off');
+      if (!pressureOff && ((sub.pressureSize && sub.minSizeRatio < .999 && sub.bruPressureSizeInfluence !== 0) ||
+          (sub.pressureOpacity && sub.minOpacityRatio < 1) || procreate.foreignFlowPressure(sub, opts) > 0)) return;
+      const side = Math.max(64, Math.min(512, Math.floor(opts.maxTipSize || 2048)));
+      const track = bruBurnFleckProfiles(source, side);
+      if (!track || track.grainSize > 2048) return;
+      // The unfiltered native tile retains sharper peaks. Reapply the
+      // two-mask coverage curve and normalize using this exact tile.
+      const paper = Uint8Array.from(track.grain, v => Math.round(v * v / 255));
+      const mean = paper.reduce((sum, v) => sum + v, 0) / (255 * paper.length);
+      // Each profile already includes paper density. Normalize out that
+      // coverage once to avoid attenuating it a second time in Grain.png.
+      const norm = mean * Math.sqrt(Math.max(...track.horizontal) * Math.max(...track.vertical));
+      if (!(norm > 0)) return;
+      const rgba = new Uint8Array(side * side * 4).fill(255);
+      let ink = false;
+      for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+        const alpha = Math.round(255 * Math.min(1, track.horizontal[y] * track.vertical[x] / norm));
+        rgba[(y * side + x) * 4 + 3] = alpha;
+        if (alpha) ink = true;
+      }
+      if (!ink) return;
+      return {...brush, tip:{w:side, h:side, rgba}, _bruFixedPaper:paper, _bruFleckPair:true,
+        dualOn:false, dualBrush:undefined, dualTip:undefined, dualSubBrush:undefined,
+        bruDualEnabled:false, dualBlendMode:'normal', bruDualBlendMode:0,
+        hasTexture:true, textureDepth:1, grainBlendMode:1, grainDepthMinimum:0, grainDepthJitter:0,
+        textureScale:track.period * Math.SQRT2 / track.grainSize,
+        textureInverted:false, textureBrightness:0, textureContrast:0, textureOffsetJitter:false};
+    }
+
+    // Estimate effective repeats from the original secondary mask. Row
+    // and column maxima remove empty margins and the geometric mean keeps
+    // the estimate independent of stroke direction. Only a two-hit result
+    // has device evidence. Never extrapolate it to denser brushes.
+    function bruPaperDoubleHit(source) {
+      const {w, h, rgba} = source.dualTip, pitch = source.dualBrush.spacing / 100;
+      const sub = source.dualSubBrush;
+      if (!rgba || rgba.length !== w * h * 4 || !(pitch > 0) || sub.opacity !== 1 ||
+          sub.hasTexture || sub.countJitterPct || sub.flipXJitter || sub.flipYJitter ||
+          source.dualBrush.scatterOn || source.dualBrush.countJitterPct) return false;
+      const cols = new Uint8Array(w);
+      let sum = 0, rows = 0;
+      for (let y = 0; y < h; y++) {
+        let high = 0;
+        for (let x = 0; x < w; x++) {
+          const a = rgba[(y * w + x) * 4 + 3];
+          if (a > high) high = a;
+          if (a > cols[x]) cols[x] = a;
+          sum += a;
+        }
+        rows += high;
+      }
+      const span = Math.sqrt(w * h * rows * cols.reduce((n, v) => n + v, 0));
+      return span > 0 && Math.round(sum / (span * pitch)) === 2;
+    }
+
+    // Compare original ABR controls before export-only scaling and before
+    // adapting Flip. Editing one layer must not change the other layer's
+    // projection. A replacement tip has no sampled geometry to recover.
+    function protectSampleEdits(source, brush) {
+      if (source?.source !== 'abr') return brush;
+      const before = source._rawNormalized;
+      const rectangular = t => t?.w > 0 && t.h > 0 && t.w !== t.h;
+      const childChanged = (before?.dualOn || source.dualOn) &&
+        (source._rawDualTipState !== util.brushFingerprint({tip:source.dualTip}) ||
+         source._rawDualState !== util.brushFingerprint({dualBrush:source.dualBrush,
+           dualOn:source.dualOn,dualBlendMode:source.dualBlendMode}));
+      // A secondary edit can invalidate the coupled projection of a spray.
+      const linkedSpray = before?.dualOn && before.scatterOn && before.scatterPct >= 100;
+      if (source._rawSample?.length && rectangular(source.tip) &&
+          (!before || ['angle','roundness','sizePx','angleJitterDeg','dynamicsControlAngle','scatterPct',
+            'scatterCount','sizeJitterPct','scatterBothAxes','scatterOn'].some(k => source[k] !== before[k]) ||
+           (linkedSpray && (childChanged || !source._rawDualObjc?.length)) ||
+           source._rawTipState !== util.brushFingerprint({tip:source.tip})))
+        brush = {...brush, _abrSampleEdited:true};
+      if (source.dualOn && source.dualBrush?._abrNativeSampledDiameter && rectangular(source.dualTip) && childChanged)
+        brush = {...brush, dualBrush:{...brush.dualBrush,_abrSampleEdited:true}};
+      return brush;
+    }
+
+    // In PS 2026 an angle jitter of 10% covers ±36°, while an iPad
+    // shapeScatter of 0.5 covers ±90°. Procreate 5.4.15 imports 75%
+    // and 100% as 1.5 and 2. At 75%, 185 of 280 held-out arrow
+    // impressions faced backward on iPad (±270° wrapped, not ±180°).
+    function abrSampleRotation(b, brush, opts) {
+      const before = b?._rawNormalized;
+      if (b?.source !== 'abr' || b.sourceFormat === 'tpl' || !b._rawSample?.length ||
+          !b._rawPreset?.length || !before || !(b.angleJitterDeg > 0 && b.angleJitterDeg <= 100) ||
+          b.angleJitterDeg !== before.angleJitterDeg || brush.angleJitterDeg !== b.angleJitterDeg ||
+          b.procreateRotationScatterPct !== undefined ||
+          opts.referenceFrame === 'legacy' || opts.fidelity === false || opts.forceRebuild) return brush;
+      const desc = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined'
+        ? require('./descriptor.js') : root.BC.descriptor;
+      function one(d,key,tag) {
+        const list = d?.items?.filter(item => item.key === key);
+        if (list?.length === 1 && list[0].tag === tag) return list[0].value;
+      }
+      try {
+        const preset = desc.readDescriptor(b._rawPreset);
+        if (preset._span?.[1] !== b._rawPreset.length || preset.classId !== 'brushPreset') return brush;
+        const active = one(preset, 'useTipDynamics', 'bool');
+        if (active === false) return {...brush, angleJitterDeg:0};
+        const axis = one(preset, 'angleDynamics', 'Objc'), amount = one(axis, 'jitter', 'UntF');
+        if (active !== true || axis?.classId !== 'brVr' || amount?.unit !== '#Prc' ||
+            amount.value !== b.angleJitterDeg) return brush;
+      } catch (_) { return brush; }
+      const tiltSpray = brush._abrMovingSpray && b.dynamicsControlAngle === 3;
+      if (brush._abrSampleEdited || b._rawArchive ||
+          (brush._abrPairTransfer && !brush._abrDirectionalPad && !brush._abrMovingSpray) ||
+          (!tiltSpray && ![0,6].includes(b.dynamicsControlAngle)) ||
+          ['angle','roundness','dynamicsControlAngle','angleFollowStroke','bruRotationMode']
+            .some(k => b[k] !== before[k]) ||
+          b._rawTipState !== util.brushFingerprint({tip:b.tip}, new WeakMap())) return brush;
+      return {...brush, _abrRotationPct:b.angleJitterDeg};
+    }
+
+    // Pivot Y02/Y03/Y05 kept the exact sample image but reversed the
+    // sign of its fixed angle. Leave sub-brush controls independent.
+    function abrSampleAngle(source, brush, opts) {
+      const before = source?._rawNormalized;
+      // Initial Direction (5) has no continuous following on iPad. P05
+      // imported -90° as +90° with shapeRotation=0. Keep 5 even at 0°.
+      const initial = source?.dynamicsControlAngle === 5;
+      if (source?.source !== 'abr' || source.sourceFormat === 'tpl' || !before ||
+          !source._rawSample?.length || !source._rawPreset?.length || source._rawArchive ||
+          brush._abrSampleEdited || source.flipX || source.flipY || source.shapeInverted ||
+          !Number.isFinite(source.angle) || (!source.angle && !initial) || Math.abs(source.angle) >= 180 ||
+          opts.referenceFrame === 'legacy' || opts.forceRebuild || opts.fidelity === false ||
+          (initial ? source.angleJitterDeg !== 0 || !sameAbrSample(source)
+            : source.dynamicsControlAngle != null && ![0,6].includes(source.dynamicsControlAngle)) ||
+          ['angle','roundness','dynamicsControlAngle','angleFollowStroke','bruRotationMode','flipX','flipY']
+            .some(k => source[k] !== before[k] || brush[k] !== source[k]) ||
+          source._rawTipState !== util.brushFingerprint({tip:source.tip}, new WeakMap())) return brush;
+      return {...brush,angle:-source.angle,_abrFixedAngle:{degrees:source.angle,initial:initial || undefined}};
+    }
+
+    // R889. The rasterized short edge determines PS pitch, even when
+    // the stamp follows the stroke. Keep the existing orientation and
+    // secondary settings; rotating to compensate changes the stroke width.
+    function abrPortraitStamp(source, brush, opts) {
+      const follow = source?.dynamicsControlAngle === 6;
+      const angle = source?.angle;
+      // Initial Direction has no continuous equivalent on iPad. On a tall
+      // textured stamp, change only its deposit rate. R890 tested a single
+      // pixel floor on dense lines, not the distance between sparse marks.
+      const initialPaper = source?.dynamicsControlAngle === 5 && source.hasTexture &&
+        !source.dualOn && !source.dualSubBrush && !source.wetEdgesOn && !opts.noTextureBake &&
+        opts.grainMode !== 'tip' && opts.textureScale === undefined;
+      // R891: mild angle and roundness jitter on a tall, textured hatch
+      // still advances along the short edge. The repeating paper is a
+      // separate clock. Keep both jitter controls and the grain intact.
+      const hatch = follow && source.hasTexture && !source.dualOn && !source.dualSubBrush &&
+        !source.wetEdgesOn && source.tip?.h >= 2 * source.tip?.w && !angle &&
+        source.angleJitterDeg > 0 && source.angleJitterDeg <= 5 && source.roundnessJitterPct <= 5 &&
+        !source.sizeJitterPct && !source.dynamicsControlRoundness && source.spacingPct <= 25;
+      // With both axes active the centres spread over the whole diameter,
+      // even on a rotated stamp. Only the step uses the short raster edge.
+      const spray = follow && source.scatterOn && source.scatterBothAxes &&
+        source.scatterCount > 1 && source.scatterPct >= 100 && source.scatterPct <= 1000 &&
+        source.tip?.h >= 2 * source.tip?.w && !source.hasTexture && !source.dualOn && !source.dualTip &&
+        source.dynamicsControlScatter === 0 && source.dynamicsControlCount === 0 &&
+        !source.sizeJitterPct && !source.dynamicsControlRoundness && Math.abs(angle) < 180 &&
+        opts.scatter === undefined && opts.scatterScale === undefined &&
+        source.scatterPct === brush.scatterPct && source.scatterCount === brush.scatterCount;
+      const size = source?.sizePx * (opts.sizeScale ?? 1);
+      if (source?.source !== 'abr' || source.sourceFormat === 'tpl' ||
+          !source._rawSample?.length || !source._rawPreset?.length || !source._abrSampledMainInterpolate ||
+          source._rawArchive || source._nativeArchiveRestore || source._pcScalarRestore ||
+          opts.fidelity === false || opts.forceRebuild || opts.referenceFrame === 'legacy' ||
+          (!spray && opts.spacingOverride > 0) || source.flipX || source.flipY || source.shapeInverted ||
+          brush._abrPairedPitch || brush._abrSampleEdited || brush._abrSingleDiameter ||
+          brush._abrDirectionalPad || brush._abrMovingSpray || brush._abrScatterRange !== undefined ||
+          (!spray && (source.scatterOn || source.scatterCount > 1)) || source.buildUp || source.spacingJitterPct ||
+          !(angle === 0 || follow && angle === 90 || spray) || brush.angle !== -angle ||
+          (!hatch && (source.angleJitterDeg || source.roundnessJitterPct)) || source.roundness !== 100 ||
+          ![0,2].includes(source.dynamicsControlRoundness ?? 0) ||
+          (!initialPaper && ![3,6].includes(source.dynamicsControlAngle)) ||
+          source.dynamicsControlAngle !== brush.dynamicsControlAngle ||
+          !(source.tip?.h > source.tip.w && source.tip.w > 0 && source.tip.h <= 8192) ||
+          !(size > 0 && size <= 4096 && size === brush.sizePx) ||
+          !(source.spacingPct >= 1 && source.spacingPct <= 1000 &&
+            (source.spacingPct === brush.spacingPct || opts.spacingOverride > 0)) ||
+          !sameAbrSample(source)) return brush;
+      const projected = spray ? {...brush,scatterPct:procreate.abrSingleSlider(source.scatterPct,size)/2,
+        _abrScatterRange:source.scatterPct,_abrSingleDiameter:size} : brush;
+      if (opts.spacingOverride > 0) return projected;
+      const {w,h} = source.tip;
+      const shortPx = Math.max(1, Math.round(size * w / h));
+      const step = source.spacingPct * shortPx / 100;
+      if (initialPaper && step > 1) return brush;
+      const pitch = initialPaper ? 100 / size : source.spacingPct * shortPx / size;
+      if (pitch >= source.spacingPct || pitch * size < 100) return brush;
+      const amount = procreate.inverseSamplePitch(pitch, size);
+      const fitted = procreate.abrPitchForSize(amount, size);
+      return {...projected, spacingPct:fitted, _abrPortraitDiameter:size,
+        _abrPairedPitch:[source.spacingPct,w,h]};
+    }
+
+    // Match the native paper and layer transfer together, after the tip
+    // geometry is final. Keep edited layers and manual controls separate.
+    function abrSamplePaper(b, brush, opts) {
+      const child = b?.dualBrush, paper = b?._patternPixels;
+      if (b?.source !== 'abr' || b.sourceFormat === 'tpl' || b.dualSubBrush ||
+          !b._rawSample?.length || brush._abrSampleEdited || b._rawArchive ||
+          b._nativeArchiveRestore || b._pcScalarRestore || b._abrSampledMainInterpolate === false ||
+          !b.hasTexture || !b._abrNativeTextureMode || !paper?.data?.length ||
+          b.grainBlendMode !== undefined || b.textureRotation || b.textureOffsetJitter ||
+          ['renderingMaxTransfer','renderingModulatedTransfer','renderingRecursiveMixing']
+            .some(key => b[key] !== undefined || child?.[key] !== undefined) ||
+          b.buildUp || b.scatterOn || b.wetEdgesOn || !b.pressureOpacity || b.dynamicsControlOpacity !== 2 ||
+          (b.opacity ?? 1) !== 1 || (b.flowPct ?? 1) !== 1 ||
+          opts.referenceFrame === 'legacy' || opts.fidelity === false || opts.forceRebuild ||
+          opts.pressure !== undefined || opts.noTextureBake || opts.grainMode === 'tip' ||
+          opts.textureScale !== undefined || opts.spacingOverride > 0 || opts.scatter !== undefined ||
+          opts.scatterScale !== undefined || (opts.sizeScale !== undefined && opts.sizeScale !== 1)) return brush;
+      const side = Math.max(paper.w,paper.h);
+      if (side < 64 || side > 2048) return brush;
+      // At an interval of at least one diagonal, the iPad imports
+      // per-tip Multiply paper as Moving with modulated transfer. Keep
+      // partial depth and a separate grain, including the original scale.
+      if (b.abrTextureCoverage === true && !b.dualOn && !b.dualTip &&
+          b.textureBlendMode === 'Mltp' && b.spacingPct >= 100*Math.SQRT2 &&
+          b.textureDepth > 0 && b.textureDepth < 1 && b.textureScale >= .05 && b.textureScale <= 4 &&
+          b.dynamicsControlFlow === 0 && !b.grainDepthJitter && !b.dynamicsControlTextureDepth &&
+          !b.flowJitterPct && !b.opacityJitterPct && !b.spacingJitterPct && sameAbrSample(b) &&
+          procreate.originalAbrPaperScale(b, paper, opts, 'stamp'))
+        return {...brush, textureScale:b.textureScale, _abrStampPaper:true};
+
+      // Dense Overlay pairs on fixed paper lose midtones when only the
+      // primary modulates transfer. A Hard Mix tile also uses the native
+      // fixed diagonal scale, even if the original pattern is rectangular.
+      if (b.abrTextureCoverage !== false || !b.dualOn || !child?.enabled || child.blend !== 'Ovrl' ||
+          !child._abrNativeSampledDiameter || !b._rawDualObjc?.length || !b.dualTip || !brush.dualBrush ||
+          b._abrSampledDualInterpolate === false || opts.noDualBake || b.dynamicsControlFlow !== 2 ||
+          !(b.textureDepth >= .9) ||
+          !(b.spacingPct > 0 && b.spacingPct <= 10) || !sameAbrSample(b)) return brush;
+      if (b.textureBlendMode !== 'Ovrl') {
+        const scale = procreate.originalAbrPaperScale(b, paper, opts, 'overlay');
+        if (!(scale >= .05 && scale <= 4)) return brush;
+        brush = {...brush, textureScale:scale, _abrMixPaper:true};
+      } else if (b._abrSampledMainInterpolate === true && b.tip?.w === b.tip?.h &&
+          b.sizePx > 0 && b.sizePx <= 256 && b.roundness > 0 && !b.dynamicsControlRoundness &&
+          !b.sizeJitterPct && !b.roundnessJitterPct && !b.spacingJitterPct &&
+          !b.countJitterPct && !b.dynamicsControlCount && b.scatterCount === 1) {
+        // Even the minimum iPad spacing can exceed the PS short-axis
+        // step. Supply at most one extra deposit without adding scatter.
+        const axis = b.sizePx * b.roundness / 100;
+        const target = Math.max(1, axis * b.spacingPct / 100);
+        const floor = .5 + (Math.SQRT2 * axis + 1) * 1.5/256;
+        const actual = floor + (axis + Math.SQRT1_2) * b.spacingPct / 100;
+        if (target < floor && actual >= 1.5 * target) brush = {...brush, _abrPaperDabs:true};
+      }
+      return {...brush, _abrOverlayPaper:true, dualBrush:{...brush.dualBrush, _abrOverlayPaper:true}};
+    }
+
+    // Photoshop Smudge applies the strength repeatedly over a dab width.
+    // On iPad a weak, widely scattered tip barely drags any colour at the
+    // same slider value. Approximate the cumulative pickup in the separate
+    // Smudge tool only. Multi-stamp sprays already accumulate on their own.
+    function abrScatteredSmudge(source, brush, opts) {
+      if (source?.source !== 'abr' || !source._abrNativeSmudge || source._abrNativeSmudge.transfer ||
+          !source._rawSample?.length || !source._abrSampledMainInterpolate || brush._abrSampleEdited ||
+          source._rawArchive || source._nativeArchiveRestore || source._pcScalarRestore ||
+          opts.fidelity === false || opts.forceRebuild || opts.referenceFrame === 'legacy' ||
+          opts.spacingOverride > 0 || opts.scatter !== undefined || opts.scatterScale !== undefined ||
+          opts.pressure !== undefined || brush.smudgeOpacity !== undefined || brush.smudgeSize !== undefined ||
+          !source.scatterOn || !source.scatterBothAxes || source.scatterCount !== 1 ||
+          !(source.scatterPct >= 100) || source.dynamicsControlScatter !== 2 ||
+          !(source.spacingPct >= 1 && source.spacingPct <= 1000) || source.spacingJitterPct ||
+          source.roundness !== 100 || brush._abrPairedPitch || !sameAbrSample(source)) return brush;
+      const strength = ir.abrDragStrength(source);
+      if (strength === undefined) return brush;
+      // Keep the source scatter and the sampled short-edge spacing. A
+      // fixed close spacing gives a strong unwanted tail on sparse marks.
+      const projected = abrPairedPitch(source, brush, opts);
+      const passes = Math.max(1,100 / source.spacingPct);
+      return {...projected,smudgeOpacity:1 - Math.pow(1 - strength, passes),
+        _abrDragPitch:projected._abrPairedPitch ? true : undefined,
+        _abrScatterRoundness:source.roundness};
+    }
+
+    // In Procreate a paired mask follows the primary slider. Only align
+    // intact, round, pressure-sized samples with a fixed circular mask.
+    function abrLinkedMaskSize(source, brush, opts) {
+      const mask = source?.dualBrush, child = brush.dualBrush;
+      if (source?.source !== 'abr' || source.sourceFormat === 'tpl' || !source.dualOn ||
+          !mask?._abrNativeSampledDiameter || !mask.enabled || !child?.enabled ||
+          !source._rawSample?.length || !source._rawDualObjc?.length || !source._rawPreset?.length ||
+          !source._abrSampledMainInterpolate || source.dualSubBrush || source._rawArchive ||
+          brush._abrSampleEdited || brush._abrPairTransfer || brush._abrMovingSpray ||
+          opts.fidelity === false || opts.forceRebuild || opts.referenceFrame === 'legacy' ||
+          opts.spacingOverride > 0 || opts.pressure !== undefined || opts.scatter !== undefined ||
+          opts.scatterScale !== undefined || (opts.sizeScale ?? 1) !== 1 ||
+          !source.pressureSize || source.dynamicsControlSize !== 2 || !source.hasTexture ||
+          source.scatterOn || source.sizeJitterPct || source.roundnessJitterPct || source.roundness !== 100 ||
+          source.sizePx !== brush.sizePx || source.minSizeRatio !== brush.minSizeRatio ||
+          source._abrSizeFloor !== source.minSizeRatio || !brush.pressureSize ||
+          !source.dualTip?.w || source.dualTip.w !== source.dualTip.h ||
+          mask.roundness !== 100 || mask.scatterPct || mask.count !== 1 || mask.pressureSize ||
+          mask.sizeJitterPct || mask.diameter !== child.diameter ||
+          source._rawDualTipState !== util.brushFingerprint({tip:source.dualTip}) ||
+          !sameAbrSample(source)) return brush;
+      const lower = 256 * procreate.PROCREATE_CALIB.MIN_UNCLAMPED_MAX_SIZE;
+      if (!(mask.diameter >= 1 && mask.diameter < lower && mask.diameter < source.sizePx)) return brush;
+      if (source.sizePx < lower && source.minSizeRatio === 1 && source.tip?.w === source.tip?.h)
+        return {...brush,dualBrush:{...child,_abrFixedMaskFloor:true}};
+      if (source.sizePx >= lower && source.minSizeRatio > 0 && source.minSizeRatio < 1 &&
+          brush._abrPortraitDiameter === source.sizePx)
+        return {...brush,_abrLinkedMaskSlider:mask.diameter/lower};
+      return brush;
+    }
+
+    // R892. At reduced sizes the linked stamps can lose overlap on
+    // iPad. Fit the two diameters together, then the advances separately.
+    // Never rescale a manual interval or project an existing correction twice.
+    const PAIR_FIT_WARNING = '双笔按实绘近似调整了笔径、间距或散布，反向转换可能保留调整后的值';
+    function abrLinkedFootprint(b, brush, opts) {
+      const d = b?.dualBrush, m = brush.dualBrush, t = b?.tip, s = b?.dualTip;
+      if (b?.source !== 'abr' || b.sourceFormat === 'tpl' || !b.dualOn || b.dualSubBrush ||
+          !d?.enabled || !m?.enabled || !d._abrNativeSampledDiameter || b.dualBlendMode !== d.blend ||
+          !b._rawPreset?.length || !b._rawDualObjc?.length || !b._abrSampledMainInterpolate ||
+          !b._abrSampledDualInterpolate || b.wetEdgesOn || !d.useScatter || d.countJitterPct ||
+          !b.pressureSize || b.dynamicsControlScatter || b.roundness !== 100 || d.roundness !== 100 ||
+          t?.bpp !== 1 || s?.bpp !== 1 || !(t.w > 0 && s.w > 0 && t.h > 0 && s.h > 0) ||
+          b._rawArchive || brush._abrSampleEdited || brush._abrMovingSpray || brush._abrLinkedMaskSlider ||
+          opts.fidelity === false || opts.forceRebuild || opts.referenceFrame === 'legacy' ||
+          opts.spacingOverride > 0 || opts.noTextureBake || opts.noDualBake || opts.grainMode === 'tip' ||
+          opts.pressure !== undefined || opts.scatter !== undefined || opts.scatterScale !== undefined ||
+          opts.textureDepth !== undefined || opts.textureScale !== undefined || opts.flowPct !== undefined ||
+          opts.minSizeRatio !== undefined || opts.minOpacityRatio !== undefined ||
+          !(brush.sizePx >= 64 && brush.sizePx <= b.sizePx)) return brush;
+      const reduced = brush.sizePx < b.sizePx;
+      const ratio = d.diameter / b.sizePx;
+      const one = b.scatterCount === 1 && d.count === 1;
+      const mainOnly = reduced && one && b.scatterOn && !d.scatterPct && m.diameter >= 64;
+      const fit = (scale, pitch, maskPitch, scatter = 1) => {
+        if (Math.max(brush.sizePx, m.diameter) * scale > 4096 || !sameAbrSample(b) ||
+            b._rawDualTipState !== util.brushFingerprint({tip:s}) ||
+            b._rawDualState !== util.brushFingerprint({dualBrush:d,dualOn:b.dualOn,dualBlendMode:b.dualBlendMode}))
+          return brush;
+        // Store only the requested geometry, after the user's size scale.
+        // The other scatter profiles already have their own inverse.
+        const requested = [brush.sizePx, m.diameter, b.spacingPct, d.spacing,
+          scatter === 1 ? 0 : b.scatterPct];
+        return {...brush, _abrFittedPair:requested, sizePx:brush.sizePx*scale,
+          spacingPct:brush.spacingPct*pitch, scatterPct:brush.scatterPct*scatter,
+          dualBrush:{...m, diameter:m.diameter*scale, spacing:m.spacing*maskPitch}};
+      };
+      // These counted sprays already have projected pitch on both layers.
+      // Use the existing pitch as the starting point. The mask stays dense.
+      if (brush._abrPairedPitch && !reduced && d.blend === 'Mltp' && b.scatterCount === 2 &&
+          d.count === 2 && b.scatterOn && b.scatterBothAxes && !d.bothAxes && !b.hasTexture &&
+          b.dynamicsControlAngle === 6 && b.countJitterPct > 0 && b.scatterPct >= 200 &&
+          d.scatterPct > 0 && d.spacing <= 5 && t.w > 1.5*t.h && s.h >= s.w && ratio > .5 && ratio < 1)
+        return fit(1.2, .5, 1);
+      if (brush._abrPairedPitch || brush.spacingPct !== b.spacingPct || m.spacing !== d.spacing) return brush;
+      // The very wide, lightly textured Height stamp already has the
+      // right band. Build up the mask without enlarging its short axis.
+      if (one && !reduced && !b.scatterOn && b.hasTexture && b._abrNativeTextureMode &&
+          b.pressureOpacity && d.blend === 'linearHeight' && !d.bothAxes && d.scatterPct >= 300 &&
+          b.dynamicsControlAngle === 5 && t.w >= 4*t.h && b.textureBlendMode === 'Hght' &&
+          b.textureDepth > 0 && b.textureDepth <= .15 && ratio > .3 && ratio < .5) {
+        const paper = b._patternPixels;
+        if (paper?.mode !== 1 || !paper.data?.length || paper.data.length !== paper.w * paper.h) return brush;
+        let sum = 0;
+        for (const value of paper.data) sum += value;
+        if (sum < 102 * paper.data.length) return brush;
+        return fit(1, t.h/t.w, .25);
+      }
+      // Repeated Multiply stamps need the same short-edge pitch on each
+      // layer. Shortening only the pitch left a 98 px band (PS 125).
+      if (mainOnly && d.blend === 'Mltp' && d.bothAxes && !b.scatterBothAxes && b.scatterPct > 0 &&
+          b.hasTexture && b.textureBlendMode === 'CBrn' && b.textureDepth > 0 && b.textureDepth <= .25 &&
+          !b.dynamicsControlAngle && ratio > 1 && ratio <= 1.5 && d.spacing === b.spacingPct &&
+          t.w > t.h && t.w === s.w && t.h === s.h && (t.data === s.data || util.md5(t.data) === util.md5(s.data)))
+        return fit(1.2, t.h/t.w, s.h/s.w);
+      // Color Burn constrains the spread, whereas directional Hard Mix
+      // loses dense centres when the two short edges get different gaps.
+      if (mainOnly && d.blend === 'CBrn' && !d.bothAxes && !b.hasTexture && !b.scatterBothAxes &&
+          !b.dynamicsControlAngle && b.scatterPct > 0 && b.sizeJitterPct > 0 && b.angleJitterDeg > 0 &&
+          ratio >= .5 && ratio < 1 && t.w < t.h && s.w < s.h && d.spacing === b.spacingPct)
+        return fit(1, .65, .8, .25);
+      if (mainOnly && !d.bothAxes && brush._abrDirectionalPad && d.blend === 'hardMix' && ratio > 1 && ratio <= 1.5 &&
+          t.w > t.h && s.w > s.h && d.spacing >= 2*b.spacingPct)
+        return fit(1.3, t.h/t.w, s.h/s.w);
+      return brush;
+    }
+
     function procreateExportTip(brush, opts, isSecondary, source, originalChild) {
       if (opts.fidelity !== false && brush._rawArchive && !opts.forceRebuild) return brush;
       brush = procreateKritaSubtractGrain(brush, opts);
+      // A sampled Krita Pixel angle is counterclockwise. Its Fuzzy
+      // offset has already been resolved by the KPP reader.
+      if (!isSecondary && source?.source === 'krita' && source.paintop === 'paintbrush' &&
+          source._rawXml && source.tip && !source.dualOn && !source.dualSubBrush &&
+          !source.flipX && !source.flipY && Number.isFinite(brush.angle) && brush.angle &&
+          opts.referenceFrame !== 'legacy' && !opts.forceRebuild && opts.fidelity !== false)
+        brush = {...brush, angle:-brush.angle};
+      if (!isSecondary) brush = abrDirectionalSpray(source, nativeAbrFlip(brush), opts);
+      brush = fixedCanvasPattern(brush, opts, isSecondary, source);
+      if (!isSecondary) {
+        brush = abrSampleScatter(source, protectSampleEdits(source, brush), opts);
+        brush = abrSampleRotation(source, brush, opts);
+        brush = abrSampleAngle(source, brush, opts);
+        brush = abrSamplePaper(source, brush, opts);
+        brush = abrPortraitStamp(source, brush, opts);
+        brush = abrLinkedMaskSize(source, brush, opts);
+        brush = abrScatteredSmudge(source, brush, opts);
+        brush = abrLinkedFootprint(source, brush, opts);
+        // Check the original sample here, before the archive writer
+        // rotates the image and folds its aspect ratio into roundness.
+        if (source?.source === 'abr' && source.sizeJitterPct > 0 && source.scatterOn &&
+            source.roundness === 100 && !source.dualOn && !source.hasTexture &&
+            source._rawSample?.length && source.tip && source._rawNormalized?.roundness === 100 &&
+            source._rawTipState === util.brushFingerprint({tip:source.tip}, new WeakMap()))
+          brush = {...brush, _abrVariableSample:true};
+        // Keep the PS switch only for intact single samples. A supplied
+        // interval is an explicit request to place stamps at that interval.
+        if (source && noAbrInterval(source) && !source.dualOn && !source.dualSubBrush &&
+            !source._rawArchive && source._rawSample?.length && !brush._abrSampleEdited &&
+            opts.referenceFrame !== 'legacy' && opts.fidelity !== false && !opts.forceRebuild &&
+            !(opts.spacingOverride > 0) && sameAbrSample(source))
+          brush = {...brush,_abrKeepNoInterval:true};
+      }
+      // A parsed ABR/TPL with no size controller uses 1 as the static
+      // diameter sentinel. Once size pressure is enabled, use ABR's normal
+      // missing-floor default. Respect an edited floor and active controls.
+      const initial = brush.source === 'abr' && brush._rawNormalized;
+      if (brush.pressureSize && initial?.pressureSize === false && !initial.dynamicsControlSize &&
+          (!brush.dynamicsControlSize || brush.dynamicsControlSize === 2)) {
+        const missing = initial.minSizeRatio === 1 && brush.minSizeRatio === 1;
+        brush = {...brush, dynamicsControlSize:2, minSizeRatio:missing ? .1 : brush.minSizeRatio};
+      }
       if (brush.source === 'bru') {
         brush = withSavedLayerSmoothing(brush, brush._rawMeta);
         if (brush.dualSubBrush && brush.bruLinkTemplate) {
@@ -477,15 +1389,21 @@
             });
 
         } else {
-          /* 【第348轮（作者：Lead）】精简版（不含 grain chunk）但带了 `bcMK` 标记时：回写必须知道
-             「源本来就没有 Shape.png」，否则会凭空补一个合成硬圆、把笔尖改硬。
-             这里构一个「只有标记、没有 grain」的 carried —— grainDepth 记 0，所以也不会写 Grain.png
-             （精简版本来就不背 grain 原图，那是 74MB 的取舍）。 */
-          if (mark && !mark.library && (mark.noShape || mark.bundledShapePath)) {
+          // A legacy bcMK describes the tip only. Keep its original shape and size,
+          // but use the current BRU paper when no native grain backup was stored.
+          const raw = brush._rawState;
+          if (mark && !mark.library && (mark.noShape || mark.bundledShapePath) &&
+              (!mark.tipState || mark.tipState === util.brushFingerprint({tip:brush.tip})) &&
+              (!raw || (raw.oldTexId === brush.oldTexId && raw.bruShapeInverted === brush.bruShapeInverted &&
+                raw.bruShapeRgbOpacity === brush.bruShapeRgbOpacity)) &&
+              (!mark.bundledShapePath || /^[^/\\:]+\.(?:png|jpg|jpeg)$/i.test(mark.bundledShapePath))) {
+            const live = !!(!candidate && !brush._nativeArchiveBackup && !brush._pcScalar &&
+              !brush._procreateDualBridge && brush.hasTexture && brush.textureDepth > 0 &&
+              brush._rawBruTexture?.length && brush._grainRgba?.rgba?.length);
             brush = Object.assign({}, brush, {
-              hasTexture: false, textureDepth: 0,
+              hasTexture: live, textureDepth: live ? brush.textureDepth : 0,
               _carriedProcreateGrain: {
-                grain: null, shape: new Uint8Array(0), params: { grainDepth: 0 },
+                grain: null, shape: new Uint8Array(0), useCurrentPaper:live, params:live ? {} : {grainDepth:0},
                 noShape: mark.noShape === true, bundledShapePath: mark.bundledShapePath, chunk: null
               }
             });
@@ -540,129 +1458,70 @@
       const spiked = isKritaSpikedTip(brush);
       const shape = Object.assign({}, brush, { angle: 0, roundness: spiked ? brush.roundness : 100 });
       const outBase = spiked ? Object.assign({}, brush, { roundness: 100 }) : brush;
+      if (!isSecondary && source?.source === 'bru' && source.dualTip && source.dualTip.w !== source.dualTip.h) {
+        const flecks = bruFleckTip(source, outBase, opts);
+        if (flecks) return flecks;
+      }
+      // With a BRU Color Burn pair only the primary's soft coverage and
+      // paper belong in Shape.png. The independent child supplies the other
+      // mask in Procreate. Baking the combined track would apply it twice.
+      if (!isSecondary && source?.source === 'bru' && bruBurnPaper(source, opts)) {
+        const side = Math.max(64, Math.min(512, Math.floor(opts.maxTipSize || 2048)));
+        const profile = bruBurnProfiles(source, side), repeat = profile && bruPaperDoubleHit(source);
+        if (profile) {
+          const rgba = new Uint8Array(side * side * 4).fill(255);
+          for (let i = 0; i < profile.grain.length; i++) {
+            const u = (2 * (i % side) + 1) / side - 1, v = (2 * Math.floor(i / side) + 1) / side - 1;
+            const radius = Math.sqrt(u * u + v * v);
+            const soft = radius >= 1 ? 0 : profile.soft[Math.min(side - 1, Math.floor((radius + 1) * side / 2))];
+            // The dual's capped transfer attenuates midtones. This
+            // compensation preserves both endpoints and the soft edge.
+            const coverage = soft * profile.grain[i] / 255;
+            rgba[i * 4 + 3] = Math.round(255 * (repeat ? Math.cbrt(coverage) : Math.sqrt(coverage)));
+          }
+          return {...outBase, tip:{w:side, h:side, rgba}, hasTexture:false, textureDepth:0,
+            _bruBurnPair:true, _bruDoubleHit:repeat, _bruGrainInTip:true,
+            _bruTexOrig:{hasTexture:brush.hasTexture, textureDepth:brush.textureDepth}};
+        }
+      }
+      // Confirm the actual f29, paper pixels, paired child and unedited
+      // controls on the input before BRU depth is converted to a UI value.
+      // A fixed canvas tile in Procreate spans width * scale / sqrt(2).
+      if (!isSecondary && source?.source === 'bru' && fixedBruTexture(source, opts)) {
+        const width = source._grainRgba.w, side = Math.min(2048, width);
+        const mask = fixedBruMask(source, side);
+        if (mask && mask.some(Boolean)) {
+          // Keep the invert switch live. Brightness and contrast have
+          // already been applied by the BRU transfer function.
+          for (let i = 0; i < mask.length; i++) mask[i] = 255 - mask[i];
+          return {...outBase, tip:synthTip(shape, 256, opts), _bruSyntheticShape:true, _bruFixedPaper:mask,
+            hasTexture:true, textureDepth:1, grainBlendMode:1, textureInverted:true,
+            textureScale:source.textureScale * Math.SQRT2 * width / side,
+            textureBrightness:0, textureContrast:0, textureOffsetJitter:false};
+        }
+      }
       if (!usesBruDabTexture(brush, opts)) {
         return Object.assign({}, outBase, {tip: synthTip(shape, 256, opts), _bruSyntheticShape: true});
       }
-      const texture = textureGray(brush);
+      // BRU f99 with a procedural tip is the dab coverage: white deposits
+      // ink. f29 inverts a separate texture layer only. The old photograph
+      // background test could replace a light mask with a synthetic disk.
+      const texture = textureGray(brush.textureInverted ? {...brush, textureInverted:false} : brush);
       if (!texture) return Object.assign({}, outBase, {tip: synthTip(shape, 256, opts), _bruSyntheticShape: true});
-      const brightnessBlend = brush.bruTextureBlendMode === 14;
-      const histogram = new Uint32Array(256);
-      for (const value of texture.gray) histogram[brightnessBlend ? 255 - value : value]++;
-      // Suppress the background of a photographic grain so each dab keeps its
-      // particles and has transparent gaps. The brightness mode uses dark grain
-      // details as ink on a light canvas, observed in the BRU reference strokes.
-      let background = 0;
-      let total = histogram[0];
-      const cutoff = texture.gray.length * (brightnessBlend ? 0.55 : 0.15);
-      while (total < cutoff && background < 254) total += histogram[++background];
-      if (background >= 254) return Object.assign({}, brush, { tip: synthTip(shape, 256, opts) });
-      /* 【第219轮】曲线口径分两种：
-         · 亮度混合（f14/亮度）：源纹理是「浅底 + 深色细节」，投影到笔尖时要压掉底色、拉对比，
-           所以走 level² 的平方曲线（22 支实测已还原，保持原样）；
-         · 其它混合（正片叠底/正常）：纹理本身已经是「墨在透明底上」，平方曲线会把本来就很暗的
-           亮点再压一次。楠.bru「35亮片闪光粉粒效果」实测：纹理反相后 mean 4.78 / cov 9.96% / p99 157，
-           平方曲线输出 mean 1.39 / cov 3.70% / p99 59（缩略图里几乎看不到亮片，用户报「还是没还原」），
-           改走线性后 mean 4.12 / cov 9.94% / p99 135，与源纹理一致。 */
-      const curve = new Uint8Array(256);
-      const brightness = Number.isFinite(brush.textureBrightness) && brush.textureBrightness !== 51 ? brush.textureBrightness / 200 : 0;
-      const contrast = Number.isFinite(brush.textureContrast) && brush.textureContrast !== 100 ? brush.textureContrast / 100 : 0;
-      for (let i = background + 1; i < curve.length; i++) {
-        const level = (i - background) / (255 - background);
-        const adjusted = Math.max(0, Math.min(1, level * (1 + contrast + brightness)));
-        curve[i] = Math.round(255 * (brightnessBlend ? adjusted * adjusted : adjusted));
-      }
-      /* 【第223轮】按需取采样边长，不再一律 2048。
-
-         第199轮固定 512 把 241 支大笔尖压糊，第221轮改成固定 2048 又走向另一个极端：
-
-         楠.bru 59 支全部 maxW=500、sizePx 最大 499，源纹理最大 840，却每支都生成 2048² 的
-
-         Shape.png（59 个共 36.5MB，整个 brushset 45MB）。Shape 的分辨率只需要覆盖
-
-         「源纹理细节」和「笔刷最大显示尺寸」两者的较大值，超过就是纯浪费。
-
-         上限仍是 Procreate 的 2048。 */
-
-      const capTip = Math.max(64, Math.min(2048, opts.maxTipSize || 2048));
-
+      // f8/f12 are continuous diameters. Only raster dimensions and row
+      // offsets must be integral, even after the export scale is applied.
+      const capTip = Math.max(64, Math.min(2048, Math.floor(opts.maxTipSize || 2048)));
       const needTip = Math.max(texture.w, texture.h, brush.maxSizePx || 0, brush.sizePx || 0);
-
-      const side = Math.max(64, Math.min(capTip, needTip));
-      const scale = Math.max(0.02, Math.min(20, brush.textureScale || 1));
-      const sampleSpan = Math.max(texture.w, texture.h) / scale;
-      const sampleAxis = function (pixel, length) {
-        const coord = 0.5 + ((pixel + 0.5) / side - 0.5) * sampleSpan / length;
-        return Math.min(length - 1, Math.floor((coord - Math.floor(coord)) * length));
-      };
-      const sampleX = new Uint32Array(side);
-      for (let x = 0; x < side; x++) sampleX[x] = sampleAxis(x, texture.w);
-      /* 【第220轮】逐笔尖纹理（f99=1 / bruTexturePerTip）是「落墨遮罩」：白 = 满墨，Dab 就是纹理本身。
-         原版 楠.bru #56~#59（34/35/36/37亮片）的 _grainRgba 是 840×840、alpha 全 255、RGB 均值 250.2
-         （大面积白 + 稀疏暗点），画出来是用户截图里的「块」。
-         旧实现按「照片类纹理」处理：先按 f29 反转、再压 background、再套亮度/对比度曲线、最后乘一层
-         圆形 synthTip 遮罩 —— 实测把墨压掉 96%（sampled 均值 4.76 → stamp cov 7.60% → 往返后 4.0%/3.1），
-         变成「稀疏颗粒」。这里对非亮度混合的逐笔尖纹理改成**正相直通**：
-           · 用未反转的纹理覆盖率（REVERSETEX 只影响独立的纹理层，不影响逐笔尖落墨遮罩）
-           · 不压 background、不做亮度/对比度曲线、不乘圆盘遮罩
-         亮度混合（f14）那条分支是第198/219轮为「浅底+深色细节」定的，保持原样不动。 */
-      /* 【第222轮】亮度混合（f14）也并入正相直通。判据不是混合模式，而是「这颗纹理是不是笔尖落墨遮罩」：
-
-         usesBruDabTexture 为真时白=满墨、Dab 就是纹理本身，压背景和平方曲线都会吃掉浅底。
-
-         楠.bru 里 34/35/36/37（f2）先前已修成块状，而 6/12/19/33 等 f14 的仍是稀疏颗粒——同一批笔刷被分成两种样子。
-
-         实测 idx54「33亮片」源纹理 m232 c100%，旧平方曲线只出 m14.8 c15%，直通后恢复浅底满墨。
-
-         f14 的平方曲线保留在下方（已不可达），作为需要时改回来的对照。 */
-
-      {
-        /* 【第282轮·性能】这段是「2048² 逐像素」热点。两点改动：
-           ① 一次 Uint32 写整像素（替代 4 次字节写）；
-           ② 填充时顺手记最大 alpha，省掉后面再扫一遍 4·side² 的 `.some()`。
-           ⚠ 对照方法：导出字节里含**随机 UUID**（同一输入两次跑 md5 都不同），所以不能拿整文件
-           做基准；这里只比 **tip 像素 md5**（67 支笔刷前后完全一致）。
-           另外第一版把 `0xffffffff | (a<<24)` 当遮罩写，按 int32 解释 -1 会把 alpha 钉成 255——已修。 */
-        const rawGray = new Uint8Array(texture.gray.length);
-        for (let i = 0; i < rawGray.length; i++) rawGray[i] = brush.textureInverted ? 255 - texture.gray[i] : texture.gray[i];
-        const flat = new Uint8Array(side * side * 4);
-        const flat32 = new Uint32Array(flat.buffer);
-        let maxAlpha = 0;
-        for (let y = 0; y < side; y++) {
-          const row = sampleAxis(y, texture.h) * texture.w;
-          const base = y * side;
-          for (let x = 0; x < side; x++) {
-            const a = rawGray[row + sampleX[x]];
-            if (a > maxAlpha) maxAlpha = a;
-            flat32[base + x] = ((a << 24) | 0x00ffffff) >>> 0;
-          }
-        }
-        if (!maxAlpha) {
-          return Object.assign({}, brush, { tip: synthTip(shape, 256, opts) });
-        }
-        return Object.assign({}, brush, { tip: { w: side, h: side, rgba: flat }, hasTexture: false, textureDepth: 0, _bruGrainInTip: true,
-          /* 【第231轮】记录烘焙前的源纹理语义，brushset 存档据此带回 hasTexture/depth（verify230）。 */
-          _bruTexOrig: { hasTexture: brush.hasTexture, textureDepth: brush.textureDepth } });
-      }
-      const stamp = synthTip(shape, side, opts);
-      for (let y = 0; y < side; y++) {
-        const row = sampleAxis(y, texture.h) * texture.w;
-        for (let x = 0; x < side; x++) {
-          const value = texture.gray[row + sampleX[x]];
-          const offset = (y * side + x) * 4 + 3;
-          stamp.rgba[offset] = Math.round(stamp.rgba[offset] * curve[brightnessBlend ? 255 - value : value] / 255);
-        }
-      }
-      if (!stamp.rgba.some(function (value, i) { return i % 4 === 3 && value > 0; })) {
-        return Object.assign({}, brush, { tip: synthTip(shape, 256, opts) });
-      }
-      return Object.assign({}, brush, { tip: stamp, hasTexture: false, textureDepth: 0, _bruGrainInTip: true,
-        /* 【第231轮】同上。 */
-        _bruTexOrig: { hasTexture: brush.hasTexture, textureDepth: brush.textureDepth } });
+      const side = Math.max(64, Math.min(capTip, Math.ceil(needTip)));
+      const mask = bruDabMask(texture, side, brush.textureScale);
+      if (!mask.some(Boolean)) return Object.assign({}, brush, { tip: synthTip(shape, 256, opts) });
+      const flat = new Uint8Array(side * side * 4).fill(255);
+      for (let i = 0; i < mask.length; i++) flat[i * 4 + 3] = mask[i];
+      return Object.assign({}, brush, { tip: { w: side, h: side, rgba: flat }, hasTexture: false, textureDepth: 0,
+        _bruGrainInTip: true, _bruTexOrig: { hasTexture: brush.hasTexture, textureDepth: brush.textureDepth } });
     }
 
-    // Four calibrated source controls still travel as raw fields. Read them
-    // only for reporting; moving them into the public IR would invalidate
-    // previous native-layer fingerprints. Ignore duplicate/ambiguous values.
+    // Older parsed brushes can still carry these controls as raw fields.
     function bruGrainOffsets(brush) {
       const fields = {};
       for (const raw of brush._rawUnknown || []) {
@@ -679,10 +1538,14 @@
         }
       }
       const items = [];
+      if (brush.bruTexSampleCenter !== undefined) fields[143] = brush.bruTexSampleCenter;
+      if (brush.bruTexRandOffsetPct !== undefined) fields[131] = brush.bruTexRandOffsetPct > 0;
+      if (brush.bruTexRandOffsetPerStroke !== undefined) fields[145] = brush.bruTexRandOffsetPerStroke;
+      if (brush.bruTexDragOffsetPct !== undefined) fields[144] = brush.bruTexDragOffsetPct > 0;
       if (fields[143]) items.push('笔尖中心采样');
       if (fields[131]) items.push(fields[145] === null ? '随机偏移' :
         fields[145] ? '随机偏移（每条线）' : '随机偏移（每个笔尖）');
-      if (fields[144]) items.push('固定偏移');
+      if (fields[144]) items.push('拖动偏移');
       return items;
     }
 
@@ -692,7 +1555,7 @@
         if (typeof text === 'string' && text) clamps.add(text);
       }
       function record(b, wrote, secondary) {
-        const carried = b._carriedProcreateGrain;
+        const carried = b._carriedProcreateGrain?.useCurrentPaper ? null : b._carriedProcreateGrain;
         if (b._bruGrainInTip || b._bruDormantGrain || b.textureDepth <= 0) return;
         function note(kind, items) {
           if (!items.length) return;
@@ -717,7 +1580,8 @@
         if (!restored) {
           if (b.bruTexturePerTip) controls.push('逐笔尖采样');
           const blend = b.bruTextureBlendMode;
-          if (blend) controls.push(blend === 1 ? '混合模式（变暗）' : blend === 6 ? '混合模式（叠加）' : '混合模式');
+          if (blend === 11 || blend === 12) controls.push('旧版高度混合算法（按新版同名模式近似）');
+          else if (blend && !(blend > 0 && blend <= 14)) controls.push('混合模式');
         }
         note('unmapped', controls);
         // Procreate Handbook, Brush Studio → Grain Behavior: neither jitter
@@ -780,7 +1644,8 @@
     // 变成 Procreate 满对比度。只标记活跃的独立颗粒，不碰原档、烘焙或休眠层。
     function signedBruGrain(layer, parent) {
       if (layer.source !== 'bru' || !layer.hasTexture || !(layer.textureDepth > 0) ||
-          layer._nativeArchiveRestore || layer._carriedProcreateGrain || layer._bruGrainInTip ||
+          layer._nativeArchiveRestore || layer._bruGrainInTip ||
+          (layer._carriedProcreateGrain && !layer._carriedProcreateGrain.useCurrentPaper) ||
           !Number.isFinite(layer.textureContrast)) return layer;
       // 子笔读取时已合并嵌入和关联记录，并移除 _rawMeta；参数以 f121 为准。
       const fields = (parent && (parent._bruExportSubFieldSet || bruSubFieldNumberSet(parent._rawMeta))) ||
@@ -827,8 +1692,12 @@
       const bytes = procreate.writeBrush(finalPlotBrush(attachBruFieldSets(b2)), writeOpts);
       const warnings = b2._bruGrainInTip ? ['画世界逐笔尖纹理已合成到形状中，目标软件的混合与深度动态为近似效果'] : [];
       warnings.push(...grain.warnings(), ...goPaintPressureWarnings([b2], opts), ...abrTransferWarnings([b2], 'brush', opts),
-        ...kritaFlowWarnings([b2], 'brush', opts), ...bruPcPressureWarnings([b2], 'brush', opts));
+        ...kritaFlowWarnings([b2], 'brush', opts), ...cspPcFlowWarnings([b2], opts), ...bruPcPressureWarnings([b2], 'brush', opts));
+      if (noAbrInterval(b2)) warnings.push(ABR_INTERVAL_WARNING);
+      if (b2._abrPcDualFlip) warnings.push(ABR_FLIP_WARNING);
+      if (b2._bruFleckPair) warnings.push(FLECK_WARNING);
       if (b2._sharedSubSizeWarning) warnings.push(b2._sharedSubSizeWarning);
+      if (b2._abrFittedPair) warnings.push(PAIR_FIT_WARNING);
       if (uncertainLibraryGrain(b2)) warnings.push(LIBRARY_GRAIN_WARNING);
       if (b2._unknownBruCanvas) warnings.push('画布混合模式未知或冲突，未按该值设置 Procreate 画布混合');
       if (b2._procreateDualBridge || b2._procreateDualBridgeInvalid) warnings.push('副笔源备份损坏或当前设置已更改，无法安全恢复原副笔；保留当前画世界笔刷内容');
@@ -987,6 +1856,8 @@
       b=withExportSettings(b,opts);
       if (fgBgDynOpt > 0) {
         b = Object.assign({}, b, { colorJitterFgBg: fgBgDynOpt, colorDynamicsOn: true });
+        // Requesting jitter alone must not activate a dormant Photoshop pressure control.
+        if (source.source === 'abr' && source.colorDynamicsOn !== true) b.dynamicsControlColor = 0;
         /* 原生 Procreate 笔刷带着 _rawArchive 时会走 raw 透传（procreate.writeBrush 里的 unchanged()），
            那样新写入的字段会被原样档案覆盖掉。既然用户明确要求开前背景色动态，就剥掉原始档案强制重建。 */
         delete b._rawArchive; delete b._rawBrushState; delete b._rawGrainState;
@@ -1020,7 +1891,10 @@
           const {pencilPressureSize:size, pencilPressureAlpha:alpha, pencilPressureFlow:flow} = b.gopaintProps;
           if ((b.pressureSize && size > 0 && size < 100) || (b.pressureOpacity && alpha > 0 && alpha < 100))
             issues.add('尺寸或不透明度压感按百分比近似换算，笔迹可能不同');
-          if (b.dynamicsControlFlow === 2) issues.add('独立流量压感未映射，不会合并到不透明度');
+          if (b.dynamicsControlFlow === 2 && b.pressureFlow !== false)
+            issues.add(procreate.foreignFlowPressure(b,opts) !== undefined
+              ? '独立流量压感按原幅度近似写入，实际叠色需核对'
+              : '独立流量压感未映射，不会合并到不透明度');
           if (size < 0 || alpha < 0 || flow < 0) issues.add('负向压感未按正向开启');
         }
         if (issues.size) warnings.push('天生会画' + (secondary ? '副笔' : '主笔') + ' → Procreate：' + [...issues].join('；') + '。');
@@ -1030,6 +1904,14 @@
 
     function brushsetWarnings(list) {
       const warnings = list.map(b => b._sharedSubSizeWarning).filter(Boolean);
+      const fitted = list.filter(b => b._abrFittedPair).length;
+      if (fitted) warnings.push(fitted + ' 支' + PAIR_FIT_WARNING);
+      const flecks = list.filter(b => b._bruFleckPair).length;
+      if (flecks) warnings.push(flecks + ' 支画笔的' + FLECK_WARNING);
+      const off = list.filter(noAbrInterval).length;
+      if (off) warnings.push(off + ' 支画笔的' + ABR_INTERVAL_WARNING);
+      const flipped = list.filter(b => b._abrPcDualFlip).length;
+      if (flipped) warnings.push(flipped + ' 支画笔的' + ABR_FLIP_WARNING);
       const uncertain = list.filter(uncertainLibraryGrain).length;
       if (uncertain) warnings.push(uncertain + ' 支笔刷：' + LIBRARY_GRAIN_WARNING);
       const clamps = new Set();
@@ -1051,7 +1933,7 @@
     /* 【第285轮】收尾：写 brushset 容器 + 纹理告警（原后半段原样搬移） */
     function brushsetPairSummary(bytes, list, skipped, grain, opts) {
       const warnings = [...new Set(brushsetWarnings(list).concat(grain.warnings(), goPaintPressureWarnings(list, opts),
-        abrTransferWarnings(list, 'brushset', opts), kritaFlowWarnings(list, 'brushset', opts), bruPcPressureWarnings(list, 'brushset', opts)))];
+        abrTransferWarnings(list, 'brushset', opts), kritaFlowWarnings(list, 'brushset', opts), cspPcFlowWarnings(list, opts), bruPcPressureWarnings(list, 'brushset', opts)))];
       if (skipped) warnings.push(skipped + ' 条未改动的拆分副笔已并回对应双笔，不再重复列为独立笔刷');
       return {bytes, count:list.length - skipped, warnings};
     }

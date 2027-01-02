@@ -94,7 +94,7 @@
     Material: ['MaterialName'],
     Canvas: ['CanvasWidth', 'CanvasHeight'],
     CanvasPreview: ['ImageWidth', 'ImageHeight', 'ImageData'],
-    Offscreen: ['Attribute', 'BlockData']
+    Offscreen: ['MainId', 'Attribute', 'BlockData']
   };
   function isMapped(table, column) {
     const list = SOURCE_MAPPED[table];
@@ -117,34 +117,39 @@
      明文 SQLite 直接读；C2F 明文正文拆出来同样读；加密正文读不全 → null。 */
   function tables(layer) {
     if (!(layer instanceof Uint8Array)) return null;
-    let body = layer;
-    if (!sql.isSqlite(body)) {
-      const magic = [137, 67, 50, 70, 13, 10, 26, 10];
-      if (!magic.every(function (v, i) { return body[i] === v; })) return null;
-      let pos = 8; const chunks = [];
-      while (pos < body.length) {
-        if (pos + 12 > body.length) return null;
-        const n = le32(body, pos), end = pos + 8 + n;
-        if (end + 4 > body.length) return null;
-        if (util.utf8Decode(body.subarray(pos + 4, pos + 8)) === 'dATA') {
-          if (n < 2 || body[pos + 8] !== 0 || body[pos + 9] !== 0) return null;
-          chunks.push(body.subarray(pos + 10, end));
+    try {
+      let body = layer;
+      if (!sql.isSqlite(body)) {
+        const magic = [137, 67, 50, 70, 13, 10, 26, 10];
+        if (body.length < 8 || !magic.every(function (v, i) { return body[i] === v; })) return null;
+        let pos = 8; const chunks = [];
+        while (pos < body.length) {
+          if (pos + 12 > body.length) return null;
+          const n = le32(body, pos), end = pos + 8 + n;
+          if (end + 4 > body.length || util.crc32(body.subarray(pos + 4, end)) !== le32(body, end)) return null;
+          if (util.utf8Decode(body.subarray(pos + 4, pos + 8)) === 'dATA') {
+            if (n < 2 || body[pos + 8] !== 0 || body[pos + 9] !== 0) return null;
+            chunks.push(body.subarray(pos + 10, end));
+          }
+          pos = end + 4;
         }
-        pos = end + 4;
+        if (!chunks.length) return null;
+        body = util.concat(chunks);
+        if (!sql.isSqlite(body)) return null;
       }
-      if (!chunks.length) return null;
-      body = util.concat(chunks);
-      if (!sql.isSqlite(body)) return null;
+      const db = sql.read(body);
+      if (!db.tables || !db.tables.length) return null;
+      return {
+        tables: db.tables.map(function (t) {
+          return {
+            name: t.name, columns: t.columns.slice(),
+            rows: t.rawRows.map(function (r) { return { rowid: r.rowid, values: r.values.map(cloneValue) }; })
+          };
+        })
+      };
+    } catch (e) {
+      return null;
     }
-    const db = sql.read(body);
-    return {
-      tables: db.tables.map(function (t) {
-        return {
-          name: t.name, columns: t.columns.slice(),
-          rows: t.rawRows.map(function (r) { return { rowid: r.rowid, values: r.values.map(cloneValue) }; })
-        };
-      })
-    };
   }
   /* 读侧：源 .sut 的全部 rawRows/列 → brush.cspRows，并留初值快照
      brush.cspRowBase（GoPaint 的 gopaintProps / gopaintPropBase 等价物）。 */
@@ -192,12 +197,11 @@
       if(!t||!out){report.skipped.push(st.name);return;}
       st.columns.forEach(function(col,ci){
         if(isMapped(st.name,col))return;
-        let at=t.columns.indexOf(col);
+        const at=t.columns.indexOf(col);
         if(at<0){
-          /* 源里有、模板里没有 → 给表补列并给本表每行补位，再逐行填源值 */
-          t.columns.push(col);at=t.columns.length-1;
-          out.forEach(function(r){while(r.values.length<=at)r.values.push(null);});
-          report.appended.push(st.name+'.'+col);
+          /* 源里有、模板里没有的列不能撑长 r.values（sutWrite 校验模板 schema 列数） */
+          report.skipped.push(st.name+'.'+col);
+          return;
         }
         st.rows.forEach(function(srow,ri){
           const row=out[ri];if(!row)return;
@@ -242,7 +246,7 @@
     function attach(image,kind){
       const material=make(image,options.name+(kind==='texture'?'_纹理':''),{source:options.source,stats:options.stats});
       materials.push({rowid:materials.length+1,values:[null,0,material.path,0,material.data,material.catalog,null]});
-      if(kind==='tip'){params.BrushUsePatternImage=1;params.BrushPatternImageArray=material.ref;if(params.BrushChangePatternColor!==0)params.BrushChangePatternColor=1;}
+      if(kind==='tip'){params.BrushUsePatternImage=1;params.BrushPatternImageArray=material.ref;}
       else {params.TextureImage=material.ref;params.TextureDensity=options.textureDensity===undefined?100:options.textureDensity;params.TextureScale2=options.textureScale===undefined?100:options.textureScale;params.TextureReverseDensity=options.textureInverted===true?1:0;}
     }
     if(options.tip)attach(options.tip,'tip');if(options.texture)attach(options.texture,'texture');

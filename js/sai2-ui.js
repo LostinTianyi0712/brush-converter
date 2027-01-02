@@ -69,7 +69,7 @@
   }
   function sai2AutoOn() {
     const el = sai2DirEls();
-    return !!(el.auto && el.auto.checked);
+    return !!(el.auto && el.auto.checked && !el.auto.disabled);
   }
   function sai2BytesToB64(bytes) {
     const parts = [];

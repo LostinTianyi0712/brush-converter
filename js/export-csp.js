@@ -6,11 +6,11 @@
 
   function create(deps) {
     const {
-      util, ir, zip, abr, csp, sutWrite, cspMaterial, udongmanTemplate,
-      rawSutGroup, nativeSutMembers, sutVariantTable, filterSutParams,
+      util, ir, zip, abr, procreate, csp, sutWrite, cspMaterial, udongmanTemplate,
+      rawSutGroup, nativeSutMembers, sutVariantTable, filterSutParams, bruFieldNumberSet,
       angleControlAliases, withExportSettings, tipToRGBA, isKritaSpikedTip,
       isProceduralShapedTip, synthTip, sanitizeName, resolveDualInfo,
-      expandTinySquareTip, textureGray, makeAbrPack, withFixedTipFlips
+      expandTinySquareTip, textureGray, canvasPaperScale, rollingPaperScale, makeAbrPack, withFixedTipFlips
     } = deps;
 
     /** Supported import route documented by Udonman/CELSYS: ABR, not renamed SUT. */
@@ -46,7 +46,7 @@
        写侧以前恒发 `[12][2][16] + (0,0)(1,1)` 的直线，所以 CSP 界面「笔压设置」里画出来就是一条对角直线
        （用户 2026-11-30 截图实测），我们写进 `Manager.PressureGraph` 的点根本没被 1.5 采用。
        `curve` 走 `csp.encodePressureGraph()`（同一种 `12 + n×16` 编码），传 null 就退回原来的 2 点直线。 */
-    function sutEffectorBlob(on, minRatio, curve) {
+    function sutEffectorBlob(on, minRatio, curve, kind) {
       /* 【第425轮（作者：Lead）】头里的第 9 个 int32 是**第一条曲线记录的字节长度**。
          实测对照（`_probe/r424-csp-uuid/dump_effector_hex.py`）：
            · CSP 原生 `_dl/sample.sut`：头 `[44,240,144,10,100,0,0,0,60,76,500]`，
@@ -64,9 +64,12 @@
           fallback.forEach(function (w, i) { dvf.setUint32(i * 4, w, false); });
         }
       }
-      const head = on
-        ? [48, 240, 16, Math.round(Math.max(0, Math.min(1, minRatio)) * 100), 100, 0, 0, 0, curveBytes.length, 0, 500, 0]
-        : [48, 240, 0, 0, 100, 0, 0, 0, 0, 0, 500, 0];
+      // Flow uses a different control family from Size/Opacity. Keep the v145
+      // G-pen Flow defaults and activate only pressure (SAH_BrushSmear.sut).
+      const flow = kind === 'Flow';
+      const min = on ? Math.round(Math.max(0, Math.min(1, minRatio)) * 100) : 0;
+      const head = [48, flow ? 496 : 240, on ? 16 : 0, min, flow ? 0 : 100,
+        0, 0, 0, on ? curveBytes.length : 0, 0, flow ? 100 : 500, 0];
       const headBytes = new Uint8Array(head.length * 4);
       const dvh = new DataView(headBytes.buffer);
       head.forEach(function (w, i) { dvh.setUint32(i * 4, w, false); });
@@ -85,7 +88,9 @@
       const key = kind === 'Opacity' ? 'dynamicsPressureOpacityCurve' : 'dynamicsPressureSizeCurve';
       if (pc && pc[key] && pc[key].length >= 2) return pc[key];
       if (brush.kritaCurves && brush.kritaCurves[kind] && brush.kritaCurves[kind].length >= 2) return brush.kritaCurves[kind];
-      if (kind === 'Size' && Array.isArray(brush.pressureCurve) && brush.pressureCurve.length >= 2) return brush.pressureCurve;
+      // BRU f163 / GoPaint / Procreate global pressure curve: CSP stores a separate curve per enabled effector.
+      if ((kind === 'Size' || (kind === 'Opacity' && ['bru', 'gopaint', 'procreate'].includes(brush.source))) &&
+          Array.isArray(brush.pressureCurve) && brush.pressureCurve.length >= 2) return brush.pressureCurve;
       return null;
     }
 
@@ -107,10 +112,169 @@
       return undefined;
     }
 
+    function nativePaperTone(brush) {
+      const out = {};
+      if ((brush.source !== 'csp' && brush.source !== 'mtd') || !brush.hasTexture || !brush._cspNativeTexture ||
+          brush._cspNativeTexture.pixels !== brush._patternPixels) return out;
+      for (const [field, key] of [['textureBrightness', 'TextureBrightness'], ['textureContrast', 'TextureContrast']]) {
+        const value = brush[field];
+        if (Number.isFinite(value)) out[key] = Math.round(Math.max(-100, Math.min(100, value)));
+      }
+      return out;
+    }
+
+    // CSP 5.1.5: Color Burn (7) and Hard Mix (8) are separate paper modes.
+    // Keep the original restrictions on fixed full-depth paper.
+    function fixedContrastPaper(b) {
+      return b.source === 'procreate' && b.hasTexture && !b.dualOn && !b.scatterOn && !b.cspRibbon &&
+        !b._bruExtra && !b._patternPixels && b._grainRgba?.w > 8 && b._grainRgba.h > 8 &&
+        (!!b._rawGrain?.length !== !!b.grainFromLibrary) && b.textureDepth === 1 &&
+        b._params?.textureApplication === 1 && b._params.grainBlendMode === b.grainBlendMode &&
+        [10, 20].includes(b.grainBlendMode) && !b.textureRotation && !b.grainRotationFollow;
+    }
+
+    function fixedPaperScale(brush, texture) {
+      if (brush.source !== 'procreate' || !texture || texture.w < 64 ||
+          brush._patternPixels || brush._bruExtra ||
+          brush._params?.textureApplication !== 1 || !(brush._params.textureScale > 0) ||
+          brush.textureScale !== brush._rawNormalized?.textureScale ||
+          !Number.isFinite(brush.textureScale) || !(brush.textureScale > 0) ||
+          brush.textureRotation || brush.grainRotationFollow || brush.dualOn || brush.scatterOn ||
+          brush._grainRgba?.w !== texture.w) return;
+      if (!fixedContrastPaper(brush) &&
+          (!brush._rawGrain?.length || brush.grainFromLibrary || brush.grainBlendMode !== 1)) return;
+      return canvasPaperScale(texture.w, brush.textureScale, brush);
+    }
+
+    // G07 图章随笔尖叠涂，G08/G09 完全滚动时相位锁定在画布上。
+    // CSP 只有逐印开关，不能同时模拟任意移动速度和坐标变换。
+    function perDabGrain(b) {
+      return b.source === 'procreate' && !b._bruExtra && b._params?.textureApplication === 0 &&
+        b._params.textureMovement === 0 && b.grainBlendMode === 1 && b.textureDepth > 0 &&
+        b._grainRgba?.w > 8 && b._grainRgba.h > 8 &&
+        !b.dualOn && !b.cspRibbon && !b.scatterOn && !b._patternPixels;
+    }
+
+    function setRandomAmount(effector, jitter) {
+      const d = new DataView(effector.buffer, effector.byteOffset, effector.byteLength);
+      const amount = Math.max(0, Math.min(100, Math.round(jitter || 0)));
+      d.setUint32(8, (d.getUint32(8) & ~128) | (amount ? 128 : 0));
+      d.setUint32(24, 100 - amount);
+    }
+
+    function rotationScatter(brush) {
+      if (brush.source === 'procreate') return procreate.rotationArchiveParam(brush) * 180;
+      if (brush.source === 'abr') return ir.rotationHalfRange(brush);
+      if (brush.source === 'sai2') return (brush.angleJitterDeg || 0) / 2;
+      return brush.angleJitterDeg || 0;
+    }
+    function randomStamp(p, brush) {
+      const range = Math.max(0, Math.min(100, Math.round(rotationScatter(brush) / 1.8)));
+      p.BrushRotationEffector = range ? 131 : 3;
+      p.BrushRotationRandomScale = range;
+      p.BrushPatternReverseHorizontal = brush.flipXJitter ? 2 : 0;
+      p.BrushPatternReverseVertical = brush.flipYJitter ? 2 : 0;
+    }
+
+    // CSP 5.1.5 factory Rain and Real G-Pen: 12-byte target records.
+    // Rebuild from the 21-control template; only target the main diameter.
+    // Preserve the entire original list for a native edit.
+    function diameterTaper(p, brush, saved) {
+      let start = brush.taperStartLength, end = brush.taperEndLength, amount = brush.taperSize;
+      // A native all-off toggle hides both ratios. Reuse them only if
+      // re-enabling the switch without entering a new length for either end.
+      if (saved?.off && brush.taperOn && !start && !end) {
+        start = saved.inRatio / 100;
+        end = saved.outRatio / 100;
+      }
+      const raw = brush._params, original = brush._rawNormalized;
+      if (!saved && raw && original &&
+          ['taperOn','taperStartLength','taperEndLength','taperSize','taperOpacity'].every(k => brush[k] === original[k]) &&
+          (raw.pencilTaperSize > 0 || raw.pencilTaperOpacity > 0) &&
+          [raw.pencilTaperSize,raw.pencilTaperStartLength,raw.pencilTaperEndLength].every(Number.isFinite)) {
+        start = raw.pencilTaperStartLength;
+        end = raw.pencilTaperEndLength;
+        amount = raw.pencilTaperSize;
+      }
+      if (!saved && (!brush.taperOn || !(amount > 0) || !(start > 0 || end > 0))) return;
+      if (![start,end,amount].every(n => Number.isFinite(n) && n >= 0 && n <= 1)) return;
+      const targets = [112,1001,1021,1041,1051,1082,1084,1093,1100,1104,1106,1108,1132,1134,
+        50112,51001,51021,51041,51051,51132,51134];
+      const bytes = saved ? new Uint8Array(saved.blob) : new Uint8Array(12 * (targets.length + 1));
+      const d = new DataView(bytes.buffer);
+      if (!saved) {
+        d.setUint32(0,12);
+        d.setUint32(4,targets.length);
+        d.setUint32(8,12);
+        targets.forEach((id,i) => d.setUint32((i + 1) * 12, id));
+      }
+      const offset = saved ? saved.offset : 12 * (targets.indexOf(1001) + 1);
+      d.setUint32(offset + 4,1);
+      d.setUint32(offset + 8,100 - Math.round(100 * amount));
+      p.BrushInOutTarget = bytes;
+      p.BrushInOutType = 1;
+      p.BrushInOutBySpeed = 0;
+      p.BrushUseIn = brush.taperOn && start > 0 ? 1 : 0;
+      p.BrushUseOut = brush.taperOn && end > 0 ? 1 : 0;
+      p.BrushInRatio = saved?.off && !brush.taperOn && !start ? saved.inRatio : start * 100;
+      p.BrushOutRatio = saved?.off && !brush.taperOn && !end ? saved.outRatio : end * 100;
+      delete p.BrushInLength;
+      delete p.BrushOutLength;
+    }
+
+    // Native Watercolor splash and Rose use a linked particle at density 1.
+    // The common model's scatter is the one-sided radius in stamp diameters.
+    // CSP scatters in a disk, so preserve the reach and the absolute stamp gap.
+    function linkedSpray(p, brush, count = 1) {
+      const particle = p.BrushSize;
+      const area = particle * brush.scatterPct / 50;
+      // Cancel the particle diameter algebraically. Multiplying and dividing
+      // by a non-integer diameter can put an exact 0.1 or 1000 beyond a limit.
+      const interval = p.BrushInterval * 50 / brush.scatterPct;
+      if (!Number.isFinite(area) || area < 1 || area > 4000 ||
+          !Number.isFinite(interval) || interval < .1 || interval > 1000) return false;
+      Object.assign(p, {
+        BrushUseSpray:1, BrushSprayDensity:count, BrushSize:area, BrushSpraySize:particle,
+        BrushSpraySizeUnit:0, BrushSpraySizeSyncBrushSize:1, BrushInterval:interval,
+        BrushSprayBias:0, BrushSprayUseFixedPoint:0, BrushRotationEffectorInSpray:1,
+        BrushRotationInSpray:0
+      });
+      return true;
+    }
+
+    function procreateSingleSpray(p, brush) {
+      const raw = brush._params;
+      if (!brush.scatterOn || brush.scatterCount !== 1 || brush.scatterBothAxes ||
+          !raw || !(raw.plotJitter > 0) || raw.plotJitterLongitudinal || !(brush.scatterPct > 0) ||
+          brush.pressureSize || brush.sizeJitterPct || brush.countJitterPct ||
+          brush.flipXJitter || brush.flipYJitter || rotationScatter(brush) ||
+          brush.bruRotationMode || brush.dynamicsControlAngle || brush.dualOn || brush.cspRibbon ||
+          !brush.tip || brush.tipSource === 'grain' || brush.spacingPct < .1) return false;
+      return linkedSpray(p, brush);
+    }
+
+    // Shape Count repeats a stamp at the same point. For continuous
+    // strokes only (gap at most one tenth of the diameter), distribute
+    // those dabs over the interval instead of adding a spray radius.
+    // Count jitter ranges from max(1, count * (1-jitter)) to count.
+    function coincidentDabs(p, brush, opts) {
+      const src = brush._params, count = brush.scatterCount, jitter = brush.countJitterPct ?? 0;
+      if (brush._bruExtra || !brush.tip || brush.tipSource === 'grain' || brush.cspRibbon || brush.dualOn ||
+          !p.BrushUseSpray || !brush.scatterOn || brush.scatterBothAxes || brush.scatterPct !== 0 ||
+          src?.plotJitter !== 0 || src.plotJitterLongitudinal || !Number.isFinite(src.shapeCount) ||
+          src.shapeCount <= 0 || src.shapeCount > 1 ||
+          !Number.isInteger(count) || count < 2 || count > 16 ||
+          !Number.isFinite(jitter) || jitter < 0 || jitter > 100 || p.BrushInterval > 10) return;
+      const mean = (count + Math.max(1, count * (1 - jitter / 100))) / 2;
+      p.BrushUseSpray = 0;
+      delete p.BrushSprayDensity;
+      if (!(opts.spacingOverride > 0)) p.BrushInterval = Math.max(.1, p.BrushInterval / mean);
+    }
+
     function variantParamsForSut(brush) {
       const clamp = function (v, a, b) { return v < a ? a : (v > b ? b : v); };
       const num = function (v, d) { return (typeof v === 'number' && isFinite(v)) ? v : d; };
-      const p = {};
+      const p = nativePaperTone(brush);
       // Variant stores both diameters and intervals as REAL, including manual dual settings.
       p.BrushSize = clamp(num(brush.sizePx, 80), 1, 4000);
       p.BrushSizeUnit = 0;
@@ -126,10 +290,23 @@
       let ang = (360 - num(brush.angle, 0)) % 360;
       if (ang < 0) ang += 360;
       p.BrushRotation = ang;
+      // Direction and base angle are independent. Reuse the same 67 → 3
+      // projection for in-place edits and for rebuilt current/initial rows.
+      if (brush._cspStroke?.lineShapeRgba && brush._cspStroke.rotationEffector === 67)
+        p.BrushRotationEffector = brush.dynamicsControlAngle === 0 || brush.bruRotationMode === 0 || brush.angleFollowStroke === false ? 3 : 67;
       // Pressure dynamics: every native Variant carries Size/Opacity Effector blobs;
       // header u32[2] bit 0x10 = pressure on, u32[3] = minimum percent (samples: 三角 ok.sut).
       p.BrushSizeEffector = sutEffectorBlob(!!brush.pressureSize, num(brush.minSizeRatio, 0.2), sutSensorCurve(brush, 'Size'));
       p.BrushOpacityEffector = sutEffectorBlob(!!brush.pressureOpacity, num(brush.minOpacityRatio, 0.3), sutSensorCurve(brush, 'Opacity'));
+      const stroke = brush._cspStroke;
+      const abrDormantSizeJitter = brush.source === 'abr' && brush._rawPreset && brush.dynamicsControlSize == null;
+      if (stroke?.randomSize ? (stroke.activeRandomSize || brush.sizeJitterPct > 0)
+          : (!abrDormantSizeJitter && Number.isFinite(brush.sizeJitterPct) && brush.sizeJitterPct > 0))
+        setRandomAmount(p.BrushSizeEffector, brush.sizeJitterPct);
+      if (Number.isFinite(brush.opacityJitterPct) && brush.opacityJitterPct > 0)
+        setRandomAmount(p.BrushOpacityEffector, brush.opacityJitterPct);
+      if (stroke?.randomTip && (stroke.activeRandomTip || brush.angleJitterDeg > 0 || brush.flipXJitter || brush.flipYJitter))
+        randomStamp(p, brush);
       // Taper: BrushUseIn / BrushUseOut toggle fade-in / fade-out (lengths in px-like units).
       {
         const explicitEnds = brush.taperStartLength !== undefined || brush.taperEndLength !== undefined;
@@ -137,6 +314,7 @@
         p.BrushUseOut = brush.taperOn && (!explicitEnds || num(brush.taperEndLength, 0) > 0) ? 1 : 0;
         if (brush.taperStartLength !== undefined) p.BrushInLength = clamp(Math.round(num(brush.taperStartLength, 0) * 10) / 10, 0, 1000);
         if (brush.taperEndLength !== undefined) p.BrushOutLength = clamp(Math.round(num(brush.taperEndLength, 0) * 10) / 10, 0, 1000);
+        if (brush._cspStroke?.sizeTaper) diameterTaper(p, brush, brush._cspStroke.sizeTaper);
       }
       if (brush.colorDynamicsOn) {
         const hJ = clamp(Math.round(num(brush.colorJitterHue, 0) * 360), 0, 360);
@@ -156,7 +334,7 @@
       if (brush.wetEdgesOn && num(brush.wetEdgesAmount, 0) > 0.001) {
         p.BrushUseWaterEdge = 1;
         p.BrushWaterEdgeAlphaPower = clamp(Math.round(num(brush.wetEdgesAmount, 0) * 100), 1, 100);
-      } else if (brush.wetEdgesOn === false) {
+      } else if (brush.wetEdgesOn === false || (brush.wetEdgesOn === true && num(brush.wetEdgesAmount, 0) <= 0.001)) {
         p.BrushUseWaterEdge = 0;
       }
       if (num(brush.smoothingStrength, 0) > 0.001) {
@@ -173,12 +351,15 @@
           p.TextureRotate = Math.round(deg * 10) / 10;
         }
       }
-      if (brush.scatterOn && num(brush.scatterCount, 1) > 1) {
+      if (stroke?.linkedSpray) {
+        const count = clamp(Math.round(num(brush.scatterCount, 1)), 1, 16);
+        if (!brush.scatterOn || !linkedSpray(p, brush, count)) p.BrushUseSpray = 0;
+      } else if (brush.scatterOn && num(brush.scatterCount, 1) > 1) {
         p.BrushUseSpray = 1;
         p.BrushSprayDensity = clamp(Math.round(num(brush.scatterCount, 1)), 1, 16);
         const sprayPct = clamp(num(brush.scatterPct, 0), 0, 1000);
         if (sprayPct > 0) p.BrushSpraySize = clamp(Math.round(p.BrushSize * sprayPct / 100 * 10) / 10, 0.1, 4000);
-      } else if (brush.scatterOn === false) {
+      } else if (brush.scatterOn === false || (brush.scatterOn === true && num(brush.scatterCount, 1) <= 1)) {
         p.BrushUseSpray = 0;
       }
       /* 双笔刷（副笔）：参考样本 sample_ceshi2.sut（UseDualBrush=1 / DualSize=30 / DualFlow=31 /
@@ -264,18 +445,68 @@
           b._rawSutNodeIndex === m.brush._rawSutNodeIndex);
         const row = vt.rows.filter(function (r) { return r.VariantID === m.brush._rawSutVariantId; })[0];
         if (!original || !row) throw new Error('找不到变体在原文件中的 Variant 行');
+        const edited = withExportSettings(m.brush, opts);
         const before = variantParamsForSut(original);
-        const after = variantParamsForSut(withExportSettings(m.brush, opts));
+        const after = variantParamsForSut(edited);
         const changes = {};
         // Comparing the normalized projections identifies intentional edits.
         // Never round-trip untouched values: native units, subpixel precision,
         // automatic spacing and secondary compensation are not generic defaults.
-        Object.keys(after).forEach(function (key) {
+        const toggleKeys = new Set([
+          'BrushUseWaterEdge', 'BrushUseSpray', 'BrushChangePatternColor',
+          'BrushUseRevision', 'BrushUseIn', 'BrushUseOut', 'UseDualBrush'
+        ]);
+        const unionKeys = new Set(Object.keys(before).concat(Object.keys(after)));
+        unionKeys.forEach(function (key) {
           const a = after[key], b = before[key];
+          if (a === undefined) {
+            if (toggleKeys.has(key) && b === 1) changes[key] = 0;
+            return;
+          }
           const same = (a instanceof Uint8Array && b instanceof Uint8Array)
             ? (a.length === b.length && a.every(function (v, i) { return v === b[i]; })) : a === b;
           if (!same) changes[key] = a;
         });
+        // Native paper depth / scale / inversion edits (only when the original
+        // variant carries a native paper texture and texture is not disabled).
+        if ((original.hasTexture || row.TextureImage != null) &&
+            opts.noTextureBake !== true && edited.hasTexture !== false) {
+          const texDepthVal = function (b) {
+            const v = b.textureDepth === undefined ? 1 : b.textureDepth;
+            return Math.round(Math.max(0, Math.min(1, Number.isFinite(v) ? v : 1)) * 100);
+          };
+          const texScaleVal = function (b) {
+            const v = b.textureScale === undefined ? 1 : b.textureScale;
+            return Math.max(1, Math.min(2000, Math.round((Number.isFinite(v) ? v : 1) * 1000) / 10));
+          };
+          const prevDepth = texDepthVal(original), nextDepth = texDepthVal(edited);
+          if (nextDepth !== prevDepth) changes.TextureDensity = nextDepth;
+          const prevScale = texScaleVal(original), nextScale = texScaleVal(edited);
+          if (edited.textureScale !== original.textureScale && Number.isFinite(edited.textureScale) && nextScale !== prevScale) {
+            changes.TextureScale2 = nextScale;
+          }
+          const prevInv = original.textureInverted === true ? 1 : 0;
+          const nextInv = edited.textureInverted === true ? 1 : 0;
+          if (nextInv !== prevInv) changes.TextureReverseDensity = nextInv;
+        }
+        // Native ink mixing edits (only when the original variant satisfies mixing conditions).
+        const hasNativeMixing = !!(original._cspStroke?.inkMixing ||
+          (original.smudgeOn && row.BrushUseWaterColor === 1 && Number.isInteger(row.BrushMixColor)));
+        if (hasNativeMixing) {
+          if (edited.smudgeOn === false || !(edited.smudgeAmount > 0.001)) {
+            if (row.BrushUseWaterColor !== 0) changes.BrushUseWaterColor = 0;
+            if (row.BrushUseWaterColor2 === 1) changes.BrushUseWaterColor2 = 0;
+          } else if (edited.smudgeOn === true && Number.isFinite(edited.smudgeAmount) &&
+              edited.smudgeAmount >= 0 && edited.smudgeAmount <= 1) {
+            const prevMix = Math.round((1 - (Number.isFinite(original.smudgeAmount) ? original.smudgeAmount : 0)) * 100);
+            const nextMix = Math.round((1 - edited.smudgeAmount) * 100);
+            if (nextMix !== prevMix) {
+              changes.BrushMixColor = nextMix;
+              if (row.BrushUseWaterColor !== 1) changes.BrushUseWaterColor = 1;
+              if (original._cspStroke?.inkMixing && row.BrushUseWaterColor2 !== 1) changes.BrushUseWaterColor2 = 1;
+            }
+          }
+        }
         // The calibrated native Flow record only enables pressure. Turning
         // it off in-place keeps the original curve dormant, not discarded.
         if ((opts.pressure === false || m.brush.pressureFlow === false) &&
@@ -292,16 +523,61 @@
           new DataView(disabled.buffer).setUint32(8, 0, false);
           changes.TextureDensityEffector = disabled;
         }
-        // Minimum changes do not replace the original curve or other controls.
+        // Effector in-place patch: preserve native header size (v126/v136/v142/v143/v145)
+        // and non-pressure control flags; safely update v145 curves or fall back to rebuild.
         ['BrushSizeEffector', 'BrushOpacityEffector'].forEach(function (key) {
           const native = row[key], changed = changes[key];
           if (!(native instanceof Uint8Array) || native.length < 16 || !(changed instanceof Uint8Array)) return;
           const src = new DataView(native.buffer, native.byteOffset, native.byteLength);
           const next = new DataView(changed.buffer, changed.byteOffset, changed.byteLength);
-          if ((src.getUint32(8, false) & 16) !== (next.getUint32(8, false) & 16)) return;
-          const patched = new Uint8Array(native);
-          new DataView(patched.buffer).setUint32(12, next.getUint32(12, false), false);
-          changes[key] = patched;
+          const srcFlags = src.getUint32(8, false);
+          const nextFlags = next.getUint32(8, false);
+          const srcOn = (srcFlags & 16) !== 0;
+          const nextOn = (nextFlags & 16) !== 0;
+          const kind = key === 'BrushOpacityEffector' ? 'Opacity' : 'Size';
+          const userCurve = sutSensorCurve(edited, kind);
+          function patchRandom(patched) {
+            const field = kind === 'Opacity' ? 'opacityJitterPct' : 'sizeJitterPct';
+            if (original._cspStroke?.['random' + kind] && m.brush[field] !== original[field])
+              setRandomAmount(patched, m.brush[field]);
+            return patched;
+          }
+          if (!nextOn) {
+            // Turning pressure off: only clear bit 0x10 on a copy of native
+            // to preserve legacy header sizes (v126/v136/v142/v143) and other controls.
+            const patched = new Uint8Array(native);
+            new DataView(patched.buffer).setUint32(8, (srcFlags & ~16) >>> 0, false);
+            changes[key] = patchRandom(patched);
+            return;
+          }
+          if (srcOn && !userCurve) {
+            // Pressure stays on without a custom curve edit: only update minimum (and random size).
+            const patched = new Uint8Array(native);
+            new DataView(patched.buffer).setUint32(12, next.getUint32(12, false), false);
+            changes[key] = patchRandom(patched);
+            return;
+          }
+          // Enabling pressure or applying an explicit new curve: only v145 (48B header)
+          // supports safe in-place curve replacement while preserving other controls.
+          const headLen = src.getUint32(0, false);
+          if (headLen !== 48 || native.length < 48) {
+            throw new Error('旧版 CSP Effector（头长 ' + headLen + 'B）无法安全原位写入压感曲线');
+          }
+          const oldMainLen = src.getUint32(32, false);
+          if (48 + oldMainLen > native.length) {
+            throw new Error('CSP Effector 曲线布局无法识别，不能安全原位改写');
+          }
+          const newCurveBytes = changed.subarray(48);
+          const tail = native.subarray(48 + oldMainLen);
+          const patched = new Uint8Array(48 + newCurveBytes.length + tail.length);
+          patched.set(native.subarray(0, 48), 0);
+          const pdv = new DataView(patched.buffer);
+          pdv.setUint32(8, (srcFlags | 16) >>> 0, false);
+          pdv.setUint32(12, next.getUint32(12, false), false);
+          pdv.setUint32(32, newCurveBytes.length, false);
+          patched.set(newCurveBytes, 48);
+          if (tail.length) patched.set(tail, 48 + newCurveBytes.length);
+          changes[key] = patchRandom(patched);
         });
         if (changes.BrushSize !== undefined) changes.BrushSizeUnit = after.BrushSizeUnit;
         if (changes.DualSize !== undefined) changes.DualSizeUnit = after.DualSizeUnit;
@@ -362,9 +638,41 @@
       const tip = brush.tip;
       const spray = brush.scatterOn && Number.isFinite(brush.scatterCount) && brush.scatterCount > 1;
       return {
-        mainLost: !!(brush.cspRibbon && (spray || !tip || !(tip.rgba || tip.data))),
+        mainLost: !!((brush.cspRibbon || brush.bruRibbon) && (spray || !tip || !(tip.rgba || tip.data))),
         subLost: !!(brush.cspDualRibbon && brush.dualOn)
       };
+    }
+
+    // Use the same effective settings as the rebuilt file. Avoid material
+    // encoding in the per-field report, even for very large pattern images.
+    function procreateSutStatus(source, key, opts) {
+      if (!['textureDepth','spacingPct','scatterPct','scatterCount','taperOn',
+          'taperStartLength','taperEndLength','sizePx'].includes(key)) return;
+      const b = withExportSettings(source, opts);
+      const material = b.hasTexture && opts.noTextureBake !== true && (b._patternPixels || b._grainRgba);
+      if (key === 'textureDepth') {
+        if (b.hasTexture && opts.noTextureBake === true) return '未写出（已关闭纸纹）';
+        if (material && rollingPaperScale(b) !== undefined)
+          return '近似（原滚动纹理跟随笔径，纸纹周期按导出笔径固定）';
+        if (material && perDabGrain(b)) return '近似（图章纸纹改为逐印应用，落印相位可能有差异）';
+        if (material && fixedContrastPaper(b)) return fixedPaperScale(b, material) !== undefined
+          ? '近似（固定纸纹按图案宽度换算，混合改为颜色加深，实际深浅待核对）'
+          : '近似（固定纸纹混合改为颜色加深，实际深浅待核对）';
+        if (material && fixedPaperScale(b, material) !== undefined)
+          return '近似（固定纸纹已写入独立素材，按图案宽度和画布参考周期换算比例）';
+        return;
+      }
+      const p = rebuiltSutParams(b, opts, {}, !!material);
+      if (p.BrushUseSpray && p.BrushSprayDensity === 1 && ['sizePx','spacingPct','scatterPct','scatterCount'].includes(key))
+        return '近似（单粒圆形喷涂保留粒径和点距，横向散布也会产生纵向偏移）';
+      if (b.scatterOn && b.scatterCount > 1 && !p.BrushUseSpray && !b.cspRibbon &&
+          (key === 'spacingPct' || key === 'scatterCount'))
+        return opts.spacingOverride > 0 ? '近似（同点重复盖印改用指定点距，次数抖动未写入）'
+          : '近似（同点重复盖印按平均次数缩短点距，单击与次数抖动有差异）';
+      if (key === 'spacingPct' && !b.spacingPct && p.BrushInterval === 4)
+        return '近似（自动间距转为 4% 连续点距）';
+      if (key.startsWith('taper') && p.BrushInOutTarget && p.BrushInOutType === 1)
+        return '近似（按起收笔长度百分比改变笔径，透明度锥度未单独写入）';
     }
 
     function procreateSutTipDirection(layer) {
@@ -381,8 +689,14 @@
       }
       if ((b.dynamicsControlAngle !== undefined && b.dynamicsControlAngle !== 6) ||
           (p && (p.shapeAzimuth || p.shapeRandomise || p.shapeRoll || p.shapeRollMode)) ||
-          b.angleJitterDeg > 0 || b.procreateRotationScatterPct > 0) return 'other';
+          rotationScatter(b) > 0) return 'other';
       return 'line';
+    }
+
+    // Keep pressureMode intact because explicit mode changes request a
+    // native rebuild. Only the pressure value defers to a supplied boolean.
+    function pressureAllowed(opts) {
+      return opts.pressure !== false && (opts.pressure !== undefined || opts.pressureMode !== 'off');
     }
 
     function rebuiltSutParams(brush, opts, loss, textureWritable) {
@@ -403,7 +717,43 @@
         ['Head', 'Tail', 'Size', 'Alpha'].every(key => nativeGo['taperPressure' + key] === 0) &&
         ['taperStartLength', 'taperEndLength', 'taperSize', 'taperOpacity'].every(key => brush[key] === 0);
       if (staticGbr || noGoTaper) params.Stickness = 0;
+      // ABR uses a separate coverage switch. Only project it when the
+      // companion PAT pixels and a recognized texture mode are both present.
+      if (brush.source === 'abr' && brush.hasTexture && textureWritable && brush._patternPixels?.data &&
+          !brush._cspNativeTexture) {
+        const mode = ir.abrTextureToCsp(brush.textureBlendMode);
+        if (mode !== undefined) {
+          params.TextureCompositeMode = mode;
+          if (typeof brush.abrTextureCoverage === 'boolean') params.TextureForPlot = +brush.abrTextureCoverage;
+        }
+      }
+      // Photoshop Transfer has its own minimum flow, independent of Opacity.
+      if (brush.source === 'abr' && brush.dynamicsControlFlow === 2 && brush.pressureFlow !== false &&
+          pressureAllowed(opts)) {
+        const floor = brush.abrMinFlowRatio === undefined ? 0 : brush.abrMinFlowRatio;
+        if (Number.isFinite(floor) && floor >= 0 && floor <= 1)
+          params.BrushFlowEffector = sutEffectorBlob(true, floor, null, 'Flow');
+      }
       if (brush.source === 'procreate') {
+        // Use the same continuous grain cadence as the ABR export for
+        // native Auto. A positive manual value, even a tiny one, takes priority.
+        if (!brush._bruExtra && !brush.dualOn && !brush.cspRibbon && brush.hasTexture &&
+            textureWritable && brush._params?.plotSpacing === 0 && brush.spacingPct === 0 &&
+            brush._rawNormalized?.spacingPct === 0 && !(opts.spacingOverride > 0))
+          params.BrushInterval = 4;
+        coincidentDabs(params, brush, opts);
+        if (!brush.dualOn && !params.BrushUseSpray && !brush.cspRibbon) {
+          if (brush.sizeJitterPct > 0) setRandomAmount(params.BrushSizeEffector, brush.sizeJitterPct);
+          diameterTaper(params, brush);
+          procreateSingleSpray(params, brush);
+        }
+        // A flow-only Pencil brush can have both size and opacity pressure off.
+        // Approximate its positive response with a linear, independent Flow sensor.
+        const amount = brush._params?.dynamicsPressureOpacityTransfer;
+        if (pressureAllowed(opts) && brush.pressureFlow !== false &&
+            Number.isFinite(amount) && amount > 0 && amount <= 1) {
+          params.BrushFlowEffector = sutEffectorBlob(true, 1 - amount, null, 'Flow');
+        }
         const knownStabilization = Number.isFinite(brush.smoothingStrength) && (!brush._params ||
           ['plotSmoothing', 'plotMovingAverageStabilization', 'plotFFTSmoothingAmount']
             .some(key => Number.isFinite(brush._params[key])) ||
@@ -426,15 +776,88 @@
         // that effect when the native Procreate archive explicitly disables both tapers.
         if (knownNoTaper) params.Stickness = 0;
         if (brush.hasTexture && textureWritable) {
+          if (perDabGrain(brush)) params.TextureForPlot = 1;
+          if (fixedContrastPaper(brush)) {
+            params.TextureCompositeMode = ir.abrTextureToCsp(ir.procreateGrainName(brush.grainBlendMode));
+            params.TextureForPlot = 0;
+          }
           const percent = value => Math.round(Math.max(-100, Math.min(100, value)));
           if (Number.isFinite(brush.textureBrightness)) params.TextureBrightness = percent(brush.textureBrightness);
           if (Number.isFinite(brush.textureContrast)) params.TextureContrast = percent(brush.textureContrast);
         }
       }
-      // 主笔可写图案且未开喷涂时保留有效飘带。重建副笔只有内置圆头。
-      if (brush.cspRibbon && !loss.mainLost) {
+      // 通用流量压感映射（覆盖画世界 f47+f51、天生会画 pencilPressureFlow、Krita FlowSensor 等非 ABR/Procreate 源）
+      if (!params.BrushFlowEffector && brush.source !== 'abr' && brush.source !== 'procreate' &&
+          brush.pressureFlow === true && pressureAllowed(opts)) {
+        const floor = Number.isFinite(brush.minFlowRatio)
+          ? Math.max(0, Math.min(1, brush.source === 'bru' && brush.flowPct > 0 ? brush.minFlowRatio / brush.flowPct : brush.minFlowRatio))
+          : 0;
+        params.BrushFlowEffector = sutEffectorBlob(true, floor, null, 'Flow');
+      }
+      if (brush.hasTexture && textureWritable && !brush._cspNativeTexture &&
+          brush.source !== 'csp' && brush.source !== 'mtd') {
+        if (brush.source !== 'abr' && params.TextureCompositeMode === undefined) {
+          const mappedTexMode = ir.textureModeToCsp(brush);
+          if (mappedTexMode !== undefined) params.TextureCompositeMode = mappedTexMode;
+        }
+        if (brush.source !== 'abr' && brush.source !== 'procreate' && params.TextureForPlot === undefined) {
+          if (brush.bruTexturePerTip === true || brush.textureCanvasSpace === false) params.TextureForPlot = 1;
+          else if (brush.textureCanvasSpace === true || brush.bruTexturePerTip === false) params.TextureForPlot = 0;
+        }
+        if (brush.source !== 'procreate') {
+          if (Number.isFinite(brush.textureBrightness)) {
+            const bVal = brush.source === 'bru' && brush.textureBrightness === 51 ? 0 : brush.textureBrightness;
+            if (bVal !== 0) params.TextureBrightness = Math.round(Math.max(-100, Math.min(100, bVal)));
+          }
+          if (Number.isFinite(brush.textureContrast)) {
+            // Only a missing BRU f33 uses +100 as a placeholder. An explicit +100 is a real setting.
+            const fields = brush.source === 'bru' && brush.textureContrast === 100 && brush._rawState?.textureContrast === 100
+              ? brush._bruExportFieldSet || bruFieldNumberSet(brush._rawMeta) : undefined;
+            if ((!fields || fields.includes(33)) && brush.textureContrast !== 0)
+              params.TextureContrast = Math.round(Math.max(-100, Math.min(100, brush.textureContrast)));
+          }
+        }
+      }
+      // 画世界（0..8 滑块）与爱笔思画（0..1 比例）的归一化锥度按 CSP 百分比直径锥度写入，
+      // 避免落入 BrushInLength 被当成不足 1px 的像素长度（GoPaint 维持原 BrushInLength 回归口径）。
+      if (['bru', 'ibispaint'].includes(brush.source) && brush.taperOn &&
+          !brush.dualOn && !params.BrushUseSpray && !brush.cspRibbon && !brush.bruRibbon) {
+        const normEnd = v => {
+          if (!Number.isFinite(v) || v <= 0) return 0;
+          const n = brush.source === 'bru' ? v / 8 : v;
+          return Math.max(0, Math.min(1, n));
+        };
+        const start = normEnd(brush.taperStartLength);
+        const end = normEnd(brush.taperEndLength);
+        const amount = Number.isFinite(brush.taperSize) && brush.taperSize > 0 ? Math.max(0, Math.min(1, brush.taperSize)) : 0;
+        if (amount > 0 && (start > 0 || end > 0)) {
+          diameterTaper(params, Object.assign({}, brush, {
+            taperStartLength: start,
+            taperEndLength: end,
+            taperSize: amount
+          }));
+        }
+      }
+      // Native v143/145 Flow records have 2–6 points. Put an absolute
+      // Krita response into the graph with no additional lower bound.
+      if (pressureAllowed(opts) && ['krita','gopaint','bru','gdyn'].includes(brush.source)) {
+        const response = ir.flowResponse(brush);
+        if (response && response.points.length <= 6) {
+          params.BrushFlowEffector = brush.source !== 'krita'
+            ? sutEffectorBlob(true, 1-response.gain, null, 'Flow')
+            : sutEffectorBlob(true, 0, response.points, 'Flow');
+        }
+      }
+      // 主笔可写图案且未开喷涂时保留有效飘带（含画世界 3.5.0 丝带 f156）。重建副笔只有内置圆头。
+      if ((brush.cspRibbon || brush.bruRibbon) && !loss.mainLost) {
         params.BrushRibbon = 1;
         params.BrushUseSpray = 0;
+      }
+      if (!brush._rawSutGroup && brush.source !== 'csp' && brush.source !== 'mtd' &&
+          brush.smudgeOn === true && Number.isFinite(brush.smudgeAmount) &&
+          brush.smudgeAmount > 0.001 && brush.smudgeAmount <= 1) {
+        params.BrushUseWaterColor = 1;
+        params.BrushMixColor = Math.max(0, Math.min(100, Math.round((1 - brush.smudgeAmount) * 100)));
       }
       const stroke = brush._cspStroke;
       if (!stroke || (brush.source !== 'csp' && brush.source !== 'mtd')) return params;
@@ -466,7 +889,7 @@
         Object.assign(params, ink.params);
         // In this native mode the common mixing amount is 1 minus paint amount.
         params.BrushMixColor = Math.round((1 - brush.smudgeAmount) * 100);
-        if (opts.pressure !== false && opts.pressureMode !== 'off') Object.assign(params, ink.effectors);
+        if (pressureAllowed(opts)) Object.assign(params, ink.effectors);
       }
       // Keep these independent native settings when rebuilding the same format.
       // Otherwise the G-pen template introduces stabilization and a tail after pen-up.
@@ -476,7 +899,7 @@
         if (correction[key] !== undefined) params[key] = correction[key];
       }
       // 只复制未编辑的主笔控制值；下面的纯数字固定间距块是限定版本的原生例外。
-      if (stroke.spacingPct === brush.spacingPct && !(opts.spacingOverride > 0)) {
+      if (!stroke.linkedSpray && stroke.spacingPct === brush.spacingPct && !(opts.spacingOverride > 0)) {
         if (stroke.autoIntervalType === 0 || stroke.autoIntervalType === 2) params.BrushAutoIntervalType = stroke.autoIntervalType;
         if (Number.isFinite(stroke.interval) && stroke.interval > 0 && stroke.interval <= 1000) params.BrushInterval = stroke.interval;
         if (stroke.adjustFlowByInterval === 0 || stroke.adjustFlowByInterval === 1) params.BrushAdjustFlowByInterval = stroke.adjustFlowByInterval;
@@ -507,8 +930,9 @@
       }
       if (stroke.angle === brush.angle && Number.isInteger(stroke.rotationEffector) &&
           stroke.rotationEffector >= 0 && stroke.rotationEffector <= 255) {
-        params.BrushRotationEffector = stroke.rotationEffector;
-        if (Number.isFinite(stroke.rotationRandomScale) && stroke.rotationRandomScale >= 0 && stroke.rotationRandomScale <= 100)
+        if (params.BrushRotationEffector === undefined) params.BrushRotationEffector = stroke.rotationEffector;
+        if (params.BrushRotationRandomScale === undefined && Number.isFinite(stroke.rotationRandomScale) &&
+            stroke.rotationRandomScale >= 0 && stroke.rotationRandomScale <= 100)
           params.BrushRotationRandomScale = stroke.rotationRandomScale;
       }
       return params;
@@ -524,8 +948,12 @@
       const skipped = [];
       const srcList = Array.isArray(brushList) ? brushList : [];
       const preserved = new Set();
+      const failedPatchGroups = new Set();
       let rebuiltCount = 0;
       let materialTipCount = 0, writtenTextureCount = 0, missingTextureCount = 0;
+      let abrPaperCount = 0, rollCount = 0;
+      let kritaFlowCount = 0, lostKritaFlow = 0, goFlowCount = 0, bruFlowCount = 0;
+      let procreateFlowCount = 0, abrFlowCount = 0, positionCount = 0, repeatCount = 0, paperCount = 0, perDabCount = 0, burnCount = 0, mixCount = 0;
       let lostMainRibbon = 0, lostDualRibbon = 0, lostProcreateDirection = 0, lostProcreateSubDirection = 0;
       let patchedCount = 0;
       const patchFails = [];
@@ -543,7 +971,9 @@
             files.push({name:name + '.sut', data:new Uint8Array(native.bytes)});
             continue;
           }
+          const transfer = ir.bruLinkedTransfer(rawBrush, opts, util.brushFingerprint);
           const brush = withExportSettings(rawBrush, opts);
+          if (transfer?.flowOnly && brush) brush.pressureOpacity = false;
           if (!brush) continue;
           // 原生 SUT 被改过：先在原文件上原位改参数，保住笔尖/纹理/动态；
           // 只在结构不支持（旧版本列缺失、强制重建、切换压感）时才退回模板重建。
@@ -552,19 +982,21 @@
           const hasFlip = !!(brush.flipX || brush.flipY);
           const nat = sutPatchGroup(rawBrush, srcList, opts);
           if (nat && preserved.has(nat.group)) continue;
-          const base0 = sanitizeName(nat && nat.group.count > 1 ? (nat.group.name || brush.name) : (brush.name || 'brush'), 0) || 'brush';
-          name = nextName(base0);
-          if (nat) {
+          if (nat && !failedPatchGroups.has(nat.group)) {
             try {
-              bytes = patchNativeSut(nat, opts, name, droppedCols);
+              const patchBase = sanitizeName(nat.group.count > 1 ? (nat.group.name || brush.name) : (brush.name || 'brush'), 0) || 'brush';
+              bytes = patchNativeSut(nat, opts, patchBase, droppedCols);
+              name = nextName(patchBase);
               preserved.add(nat.group);
               files.push({ name: name + '.sut', data: bytes });
               if (bytes !== nat.group.bytes) patchedCount++;
               continue;
             } catch (e) {
+              failedPatchGroups.add(nat.group);
               patchFails.push((rawBrush && rawBrush.name || '未命名') + '：' + e.message);
             }
           }
+          const rebuiltBase = sanitizeName(brush.name || 'brush', 0) || 'brush';
           const tipBrush = brush.source !== 'csp' && brush.source !== 'mtd' && opts.fidelity !== false
             ? expandTinySquareTip(brush, opts) : brush;
           let tip = tipToRGBA(tipBrush, { resolveOpaqueBru: true });
@@ -597,31 +1029,80 @@
             : null;
           const loss = sutRibbonLoss(sutBrush, srcList, opts, true);
           const params = rebuiltSutParams(sutBrush, opts, loss, !!texture);
+          if (transfer?.gain > 0 && params.UseDualBrush === 1 && pressureAllowed(opts))
+            params.BrushFlowEffector = sutEffectorBlob(true, 1-transfer.gain, null, 'Flow');
           if (opts.noTextureBake === true) { params.TextureImage = null; params.DualTextureImage = null; }
           if (nativeTexture && texture) {
-            Object.assign(params, nativeTexture.params);
+            Object.assign(params, nativeTexture.params, nativePaperTone(brush));
             if (brush._rawSutGroup && nativeTexture.densityEffector &&
-                opts.pressure !== false && opts.pressureMode !== 'off')
+                pressureAllowed(opts))
               params.TextureDensityEffector = nativeTexture.densityEffector;
           }
           const mainDirection = procreateSutTipDirection(brush);
-          const canWriteDirection = mainDirection === 'line' && !!tip && brush.tipSource !== 'grain' &&
+          const foreignAngle = brush.source !== 'procreate' && !['csp','mtd'].includes(brush.source)
+            ? angleControlAliases(brush) : null;
+          const foreignFollows = !!(foreignAngle && (
+            (brush.source === 'abr' && foreignAngle.dynamicsControlAngle === 6 &&
+              foreignAngle.bruRotationMode !== 0 && foreignAngle.angleFollowStroke !== false) ||
+            (brush.source === 'bru' && foreignAngle.bruRotationMode === 1 && !brush._bruModernRotationOff &&
+              foreignAngle.dynamicsControlAngle !== 0 && foreignAngle.angleFollowStroke !== false) ||
+            (brush.source === 'krita' && foreignAngle.dynamicsControlAngle === 6 &&
+              foreignAngle.bruRotationMode !== 0 && foreignAngle.angleFollowStroke !== false) ||
+            (brush.source === 'gopaint' && (foreignAngle.bruRotationMode === 1 || foreignAngle.dynamicsControlAngle === 6) &&
+              foreignAngle.bruRotationMode !== 0 && foreignAngle.dynamicsControlAngle !== 0 && foreignAngle.angleFollowStroke !== false) ||
+            (brush.source === 'ibispaint' && foreignAngle.angleFollowStroke === true &&
+              foreignAngle.bruRotationMode !== 0 && foreignAngle.dynamicsControlAngle !== 0) ||
+            ((brush.source === 'sai2' || brush.source === 'image') &&
+              (foreignAngle.bruRotationMode === 1 || foreignAngle.dynamicsControlAngle === 6 || foreignAngle.angleFollowStroke === true) &&
+              foreignAngle.bruRotationMode !== 0 && foreignAngle.dynamicsControlAngle !== 0 && foreignAngle.angleFollowStroke !== false)
+          ));
+          const canWriteDirection = (mainDirection === 'line' || (foreignFollows && rotationScatter(brush) === 0)) &&
+            !!tip && brush.tipSource !== 'grain' &&
             !hasFlip && !brush.flipXJitter && !brush.flipYJitter && !brush.cspRibbon && !params.BrushUseSpray;
           // CSP 5.1.5 native A/B: Angle dynamics None → Direction of line changed only
           // the active main BrushRotationEffector (3 → 67). Static angle, dual
           // sub-tip fields and material pixels were unchanged. Don't copy 67 to the sub.
           if (canWriteDirection) params.BrushRotationEffector = 67;
+          const fullRandomSpin = rotationScatter(brush) >= 179.5;
+          const allowCrossRandom = brush.source === 'procreate'
+            ? (!mainDirection || fullRandomSpin) && !brush._params?.shapeAzimuth && !brush._params?.shapeRoll
+            : !['csp','mtd'].includes(brush.source) && (!foreignFollows || fullRandomSpin);
+          if (allowCrossRandom && tip && brush.tipSource !== 'grain' &&
+              !brush.dualOn && !brush.cspRibbon && !params.BrushUseSpray &&
+              (rotationScatter(brush) > 0 || brush.flipXJitter || brush.flipYJitter)) randomStamp(params, brush);
           if (tip || texture) {
-            bytes = cspMaterial.build({name:name,params:params,managerParams:sutManagerParams(brush),
+            const paper = fixedPaperScale(brush, texture);
+            const roll = texture ? rollingPaperScale(brush) : undefined;
+            bytes = cspMaterial.build({name:rebuiltBase,params:params,managerParams:sutManagerParams(brush),
               tip:tip ? {w:tip.w,h:tip.h,mask:abr.maskFromRGBA(tip.rgba)} : null,
               texture:texture ? {w:texture.w,h:texture.h,mask:texture.gray} : null,
               textureInverted:!!(nativeTexture && brush.textureInverted),
               textureDensity:Math.round(Math.max(0,Math.min(1,brush.textureDepth===undefined?1:brush.textureDepth))*100),
-              textureScale:Math.max(1,Math.min(2000,(brush.textureScale===undefined?1:brush.textureScale)*100))});
+              textureScale:Math.max(1,Math.min(2000,(paper ?? roll ?? brush.textureScale ?? 1)*100))});
+            if (paper !== undefined) paperCount++;
+            if (roll !== undefined) rollCount++;
+            if (texture && perDabGrain(brush)) perDabCount++;
+            if (texture && fixedContrastPaper(brush)) {
+              if (brush.grainBlendMode === 20) mixCount++;
+              else burnCount++;
+            }
+            if (texture && brush.source === 'abr' && params.TextureCompositeMode > 0) abrPaperCount++;
             if(tip)materialTipCount++;
             if(texture)writtenTextureCount++;
           } else {
-            bytes = sutWrite.buildSut(tpl, [{params:params,nodeName:name,managerParams:sutManagerParams(brush)}]);
+            bytes = sutWrite.buildSut(tpl, [{params:params,nodeName:rebuiltBase,managerParams:sutManagerParams(brush)}]);
+          }
+          name = nextName(rebuiltBase);
+          if (brush.source === 'procreate' && sutBrush.scatterOn && sutBrush.scatterCount > 1 &&
+              !sutBrush.cspRibbon && params.BrushUseSpray === 0) repeatCount++;
+          if (brush.source === 'procreate' && params.BrushUseSpray && params.BrushSprayDensity === 1) positionCount++;
+          if (brush.source === 'procreate' && params.BrushFlowEffector) procreateFlowCount++;
+          if (brush.source === 'abr' && params.BrushFlowEffector) abrFlowCount++;
+          if (brush.source === 'gopaint' && params.BrushFlowEffector) goFlowCount++;
+          if (brush.source === 'bru' && params.BrushFlowEffector) bruFlowCount++;
+          if (brush.source === 'krita' && brush.pressureFlow && pressureAllowed(opts)) {
+            if (params.BrushFlowEffector) kritaFlowCount++;
+            else lostKritaFlow++;
           }
           if (loss.mainLost) lostMainRibbon++;
           if (loss.subLost) lostDualRibbon++;
@@ -646,6 +1127,35 @@
       const warnings = rebuiltCount ? [
         '优动漫原生 .sut（实验）：尺寸/间距/不透明度/流量/硬度/厚扁/旋转已写入；有图主笔尖和纹理写入单色素材，无笔尖图时用内置圆形；压感动态、彩色与复杂混合仍需核对'
       ] : [];
+      if (perDabCount) warnings.push(perDabCount +
+        ' 支 Procreate 图章纹理改为 CSP 逐印应用，逐点叠色和纹理相位可能有差异。');
+      if (rollCount) warnings.push(rollCount +
+        ' 支 Procreate 滚动纹理原本跟随笔径，CSP 纸纹周期已按导出笔径固定，调节笔径后需另调比例。');
+      if (abrPaperCount) warnings.push(abrPaperCount +
+        ' 支 Photoshop 纹理混合已按同名模式写入 CSP，逐印叠色、深度动态和明暗仍需核对。');
+      if (mixCount) warnings.push(mixCount +
+        ' 支 Procreate 固定纸纹的混合方式近似为 CSP 实色混合，纸纹深浅和叠色待核对。');
+      if (burnCount) warnings.push(burnCount +
+        ' 支 Procreate 固定纸纹的混合方式近似为 CSP 颜色加深，纸纹深浅和叠色待核对。');
+      if (paperCount) warnings.push(paperCount +
+        ' 支 Procreate 固定纸纹已按素材宽度换算为 CSP 相对比例。原始方形纸纹采用 iPad 实绘周期，其他材质沿用兼容估计，实际显示请在 CSP 核对。');
+      if (repeatCount) warnings.push(repeatCount + (opts.spacingOverride > 0
+        ? ' 支 Procreate 同点重复盖印改用指定点距，单击次数及次数抖动无法保留。'
+        : ' 支 Procreate 同点重复盖印按平均次数近似为较短的点距，单击、次数抖动和低压时的重叠有差异。'));
+      if (positionCount) warnings.push(positionCount +
+        ' 支 Procreate 单粒笔刷保留粒径和点距，横向偏移近似为 CSP 圆形喷涂，前后方向也会有少量偏移。');
+      if (kritaFlowCount) warnings.push(kritaFlowCount +
+        ' 支 Krita 主笔的独立流量压感已按控制点近似写入。请在 CSP 核对曲线和出墨。');
+      if (lostKritaFlow) warnings.push(lostKritaFlow +
+        ' 支 Krita 主笔带有不兼容的流量曲线或混合控制，未单独映射流量压感。');
+      if (bruFlowCount) warnings.push(bruFlowCount +
+        ' 支画世界主笔只有流量受压力控制，按流量下限和压力影响近似写入。');
+      if (goFlowCount) warnings.push(goFlowCount +
+        ' 支天生会画主笔按原流量压力幅度近似写入，实际叠色请在 CSP 核对。');
+      if (procreateFlowCount) warnings.push(procreateFlowCount +
+        ' 支 Procreate 主笔已用独立的线性流量压感近似原笔。请在 CSP 中对照轻笔和重笔的出墨量。');
+      if (abrFlowCount) warnings.push(abrFlowCount +
+        ' 支 Photoshop 主笔已按源最小流量近似写入独立的线性流量压感。请在 CSP 中核对叠色。');
       if (lostMainRibbon) warnings.push('SUT 重建：' + lostMainRibbon + ' 支主笔缺少可用图案或启用了喷涂，无法保留飘带，笔迹可能断开');
       if (lostDualRibbon) warnings.push('SUT 重建：' + lostDualRibbon + ' 支副笔改用内置圆头，无法保留飘带，笔迹可能断开');
       if (lostProcreateDirection) warnings.push('SUT 重建：' + lostProcreateDirection +
@@ -684,7 +1194,7 @@
           '· 有图主笔尖/纹理写入独立单色素材，保留原图分辨率（上限4096×4096）；没有笔尖图时使用内置圆形',
           '· 彩色素材未映射；纹理强度/比例属于近似，复杂混合效果需在目标软件核对',
           '· 双笔刷：副笔的尺寸/流量/硬度/间距/角度会写入，副笔笔尖为内置圆形（尚未写入素材副笔尖）',
-          '· 压感/角度等动态曲线暂未写入，导入后需按实际效果调整',
+          '· 部分压感和角度动态已按源笔刷设置映射，导入后需核对轻重笔和转向效果',
           '官方说明：https://www.udongman.cn/resource/details/doc/25050'
         ].join('\n')),
         warnings: warnings
@@ -727,6 +1237,7 @@
       makeUdongmanPack,
       sutPatchGroup,
       sutRibbonLoss,
+      procreateSutStatus,
       makeUdongmanSutPack,
       makeUdongmanMtdPack
     };

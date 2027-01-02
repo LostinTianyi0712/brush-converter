@@ -64,11 +64,12 @@
       return match && Number.isFinite(Number(match[1])) ? Number(match[1]) : fallback;
     }
     if (!blocks.length) warnings.push('未找到单独的笔刷节点，已把整个文件当作 1 支笔刷处理');
+    const unit = v => (v > 1 ? v / 100 : v);
     for (const block of blocks.length ? blocks.slice(0,500) : [xml]) {
       const label = /\sname\s*=\s*(["'])(.*?)\1/i.exec(block)?.[2] || /<name>([^<]*)<\/name>/i.exec(block)?.[1];
       const name = blocks.length ? label || base + '-' + (brushes.length + 1) : base;
       brushes.push(makeBrush(name, read(block,'size|diameter|width',40), read(block,'spacing',25),
-        read(block,'opacity',100) / 100, read(block,'hardness|grain',80) / 100, 'painter'));
+        unit(read(block,'opacity',1)), unit(read(block,'hardness|grain',0.8)), 'painter'));
     }
     return { brushes: brushes, warnings: warnings };
   }
@@ -178,6 +179,12 @@
       isFinite(spacing) ? spacing : 25,
       isFinite(opacity) ? (opacity > 1.5 ? opacity / 100 : opacity) : 1,
       isFinite(hardness) ? (hardness > 1.5 ? hardness / 100 : hardness) : 0.8, 'ipcfg');
+    // Our exchange format uses the model's units, including fractional px
+    // and zero spacing. Keep conservative limits for unknown external files.
+    if (map.format === 'brushconv.ipcfg') {
+      if (Number.isFinite(size) && size > 0) b.sizePx = clamp(size, 0.1, 5000);
+      if (Number.isFinite(spacing)) b.spacingPct = clamp(spacing, 0, 1000);
+    }
     if (isFinite(roundness)) b.roundness = map.format === 'brushconv.ipcfg'
       ? clamp(roundness, 0, 100)
       : clamp(roundness > 1.5 ? roundness / 100 : roundness, 0.05, 1) * 100;
@@ -233,12 +240,18 @@
      源里没有时保持与旧实现完全相同的键集合与顺序。 */
   const IPCFG_MANAGED = ['format', 'name', 'size', 'spacing', 'opacity', 'hardness', 'roundness', 'angle', 'pressure'];
 
+  const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
   function setPath(obj, path, value) {
     const parts = String(path).split('/');
+    if (parts.some(function (seg) { return UNSAFE_KEYS.has(seg); })) return;
     let cur = obj;
     for (let i = 0; i < parts.length - 1; i++) {
-      if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object' || Array.isArray(cur[parts[i]])) cur[parts[i]] = {};
-      cur = cur[parts[i]];
+      const seg = parts[i];
+      if (!Object.prototype.hasOwnProperty.call(cur, seg) || !cur[seg] || typeof cur[seg] !== 'object' || Array.isArray(cur[seg])) {
+        cur[seg] = {};
+      }
+      cur = cur[seg];
     }
     cur[parts[parts.length - 1]] = value;
   }
@@ -247,11 +260,11 @@
     const doc = {
       format: 'brushconv.ipcfg',
       name: brush.name || 'brush',
-      size: Math.round(brush.sizePx || 40),
-      spacing: Math.round(brush.spacingPct === undefined ? 25 : brush.spacingPct),
-      opacity: brush.opacity === undefined ? 1 : Number(brush.opacity.toFixed(3)),
-      hardness: brush.hardness === undefined ? 0.8 : Number(brush.hardness.toFixed(3)),
-      roundness: brush.roundness === undefined ? 100 : Math.round(brush.roundness),
+      size: brush.sizePx || 40,
+      spacing: brush.spacingPct === undefined ? 25 : brush.spacingPct,
+      opacity: brush.opacity === undefined ? 1 : brush.opacity,
+      hardness: brush.hardness === undefined ? 0.8 : brush.hardness,
+      roundness: brush.roundness === undefined ? 100 : brush.roundness,
       angle: brush.angle || 0,
       pressure: !!brush.pressure
     };

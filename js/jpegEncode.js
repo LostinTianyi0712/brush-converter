@@ -7,7 +7,14 @@
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
 
   function encodeRGBA(width, height, rgba, quality) {
-    const q = quality === undefined ? 60 : Math.max(1, Math.min(100, quality));
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > 65535 || height > 65535) {
+      throw new Error('JPEG 编码尺寸非法: ' + width + 'x' + height);
+    }
+    if (!rgba || typeof rgba.length !== 'number' || rgba.length < width * height * 4) {
+      throw new Error('JPEG 编码像素缓冲长度不足');
+    }
+    const qRaw = quality == null ? 60 : Number(quality);
+    const q = Number.isFinite(qRaw) ? Math.max(1, Math.min(100, qRaw)) : 60;
     const ZigZag = [0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43, 9, 11, 18, 24, 31, 40, 44, 53, 10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60, 21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63];
 
     const std_dc_luminance_nrcodes = [0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
@@ -254,7 +261,7 @@
       }
       y += 8;
     }
-    if (bytepos >= 0) {
+    if (bytepos < 7) {
       const fillbits = [];
       fillbits[1] = bytepos + 1;
       fillbits[0] = (1 << (bytepos + 1)) - 1;

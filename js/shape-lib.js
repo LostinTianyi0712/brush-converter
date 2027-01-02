@@ -64,6 +64,7 @@
     const sleep = deps.sleep || (ms => new Promise(r => setTimeout(r, ms)));
     const isBusy = deps.isBusy || (() => false);
     const render = deps.render || (() => {});
+    const schedulePrecheck = deps.schedulePrecheck || (() => {});
     const parseRecord = deps.parseRecord || (async () => {});
     const parsedTipLimit = deps.parsedTipLimit || (() => 512);
     const libraryResourceCount = deps.libraryResourceCount || (() => 0);
@@ -113,6 +114,32 @@
       }
     }
   }
+  let shapeLibLoadingDepth = 0;
+  function beginShapeLibLoading() {
+    shapeLibLoadingDepth++;
+    const becameLoading = !state.shapeLibLoading;
+    state.shapeLibLoading = true;
+    if (becameLoading) {
+      updateShapeLibText();
+      if (Array.isArray(state.files) && state.files.length) {
+        render();
+        schedulePrecheck();
+      }
+    }
+  }
+  function endShapeLibLoading() {
+    shapeLibLoadingDepth = Math.max(0, shapeLibLoadingDepth - 1);
+    const stillLoading = shapeLibLoadingDepth > 0;
+    const changed = !!state.shapeLibLoading !== stillLoading;
+    state.shapeLibLoading = stillLoading;
+    if (changed) {
+      updateShapeLibText();
+      if (!stillLoading && Array.isArray(state.files) && state.files.length) {
+        render();
+        schedulePrecheck();
+      }
+    }
+  }
   function updateShapeLibText() {
     syncShapeLibDownloadButtons();
     const el = $('#shapeLibText');
@@ -120,6 +147,8 @@
     if (state.shapeLib && state.shapeLib.size) {
       el.textContent = '图库已加载：' + state.shapeLib.size + ' 张' +
         (state.shapeLibBytes ? '（' + Math.round(state.shapeLibBytes / 1048576) + 'MB）' : '');
+    } else if (state.shapeLibLoading) {
+      el.textContent = '正在加载图库，完成后会自动补回笔尖和颗粒原图…';
     } else {
       // 安卓壳 / 网页版都能直接下（安卓壳走站点绝对地址），把入口写在提示里，别让用户找按钮
       const canDownload = window.BrushNative || window.BrushDesktop || /^https?:/.test(location.protocol);
@@ -232,6 +261,7 @@
     bundledLoading = (async function () {
       const progressButton = (opts && opts.progressButton) || $('#btnShapeLibDownload');
       let downloadTick = null, loaded = false;
+      if (typeof beginShapeLibLoading === 'function') beginShapeLibLoading();
       try {
         if (opts && opts.onStart) opts.onStart();
         const got = await bundledShapeLibBytes(function (n) {
@@ -261,6 +291,8 @@
         if (!map.size) throw new Error('内置图库为空');
         const idx = parsed.index || {};
         const variant = idx.variant === 'original' ? '原始分辨率' : (idx.maxEdge ? idx.maxEdge + 'px 精简' : '');
+        const hadShapeLib = !!(state.shapeLib && state.shapeLib.size);
+        const forceReparse = !!(opts && opts.forceReparse) || hadShapeLib;
         state.shapeLib = map;
         state.shapeLibBuiltIn = true;
         state.shapeLibLabel = [got.name || '图库包', variant].filter(Boolean).join(' · ');
@@ -268,7 +300,14 @@
         state.shapeLibLegacyLite = map.size === 292 && got.bytes.length === 33146896;
         state.shapeLibPackKey = got.bytes.length > 120 * 1048576 ? 'full' : 'lite';
         updateShapeLibText();
-        const fixed = await reparseWithShapeLib();
+        let reparsed = 0;
+        if (forceReparse) {
+          reparsed = await reparseWithShapeLib(true);
+        } else {
+          const fixed = await reparseWithShapeLib();
+          reparsed = fixed;
+        }
+        const fixed = reparsed + (typeof backfillHsjShapesInFiles === 'function' ? backfillHsjShapesInFiles() : 0);
         pushLog('图库包已加载 ' + map.size + ' 张 / ' + Math.round(got.bytes.length / 1048576) + 'MB / ' + state.shapeLibLabel);
         if (fixed) toast('图库已生效：补回 ' + fixed + ' 处笔尖/纹理原图', 8000);
         if (got.bytes.length > 120 * 1048576) {
@@ -296,6 +335,7 @@
           syncShapeLibDownloadButtons(); // 已安装：让「图库已安装」灰态盖住临时文案
         }
         bundledLoading = null;
+        if (typeof endShapeLibLoading === 'function') endShapeLibLoading();
       }
     })();
     return bundledLoading;
@@ -382,6 +422,8 @@
       if (strictPack) throw new Error('图库包没有内容');
       return;
     }
+    if (typeof beginShapeLibLoading === 'function') beginShapeLibLoading();
+    try {
     toast('正在读取图库…', 8000);
     const map = new Map();
     let undecoded = 0;
@@ -541,6 +583,9 @@
     toast('图库已加载 ' + map.size + ' 张' + (fixed ? '；补回 ' + fixed + ' 处笔尖/纹理原图'
       : '；未匹配到新的缺失原图'), 8000);
     return true;
+    } finally {
+      if (typeof endShapeLibLoading === 'function') endShapeLibLoading();
+    }
   }
 
   async function loadShapeLibraryBytes(bytes, label, forceReparse) {
@@ -591,12 +636,76 @@
               await parseRecord(staged, rec.parseName || rec.name, rec.bytes, { reuseFolders }, rec.sourceFile);
               // 旧图库的异步结果不得覆盖新图库；最后一次刷新必须执行。
               if (state.shapeLib !== library) { relibAgain = true; relibForce = true; break; }
-              if (staged.error || !staged.brushes || staged.brushes.length !== rec.brushes.length ||
-                  staged.brushes.some(function (b, n) { return b.name !== rec.brushes[n].name; })) {
+              if (staged.error || !staged.brushes || !staged.brushes.length) {
                 throw new Error(staged.error || '笔刷列表变化，已保留原结果');
               }
+              let matchedBrushes = null;
+              const sameExact = staged.brushes.length === rec.brushes.length &&
+                staged.brushes.every(function (b, n) { return b.name === rec.brushes[n].name; });
+              if (sameExact) {
+                matchedBrushes = staged.brushes;
+              } else if (rec.brushes.length < staged.brushes.length) {
+                // 用户通过「新建分组（从原分组移出）」移走部分笔刷后，rec.brushes 是原包的有序子集。
+                // 仅在每个剩余笔刷都能无歧义映射到原包对应项时回补；有任何损坏或无法匹配项仍拒绝替换。
+                const used = new Set();
+                const folderIndex = new Map();
+                const nameBuckets = new Map();
+                const recNameCounts = new Map();
+                for (let n = 0; n < staged.brushes.length; n++) {
+                  const sb = staged.brushes[n];
+                  if (sb && sb._brushsetFolder) {
+                    const fkey = sb._brushsetFolder;
+                    if (!folderIndex.has(fkey)) folderIndex.set(fkey, n);
+                    else folderIndex.set(fkey, -1); // 重复目录标记为不可单独唯一定位
+                  }
+                  const nm = sb ? sb.name : '';
+                  if (!nameBuckets.has(nm)) nameBuckets.set(nm, []);
+                  nameBuckets.get(nm).push(n);
+                }
+                for (let n = 0; n < rec.brushes.length; n++) {
+                  const nm = rec.brushes[n] ? rec.brushes[n].name : '';
+                  recNameCounts.set(nm, (recNameCounts.get(nm) || 0) + 1);
+                }
+                const picked = [];
+                for (let n = 0; n < rec.brushes.length; n++) {
+                  const cur = rec.brushes[n];
+                  let idx = -1;
+                  if (cur && cur._brushsetFolder && folderIndex.has(cur._brushsetFolder)) {
+                    const cand = folderIndex.get(cur._brushsetFolder);
+                    if (cand >= 0 && !used.has(cand) && staged.brushes[cand].name === cur.name) idx = cand;
+                  }
+                  if (idx < 0 && cur && Number.isInteger(cur._sourceBrushIndex) &&
+                      cur._sourceBrushIndex >= 0 && cur._sourceBrushIndex < staged.brushes.length) {
+                    const cand = cur._sourceBrushIndex;
+                    if (!used.has(cand) && staged.brushes[cand].name === cur.name) idx = cand;
+                  }
+                  if (idx < 0 && cur) {
+                    const bucket = nameBuckets.get(cur.name) || [];
+                    const avail = bucket.filter(function (ci) { return !used.has(ci); });
+                    if (avail.length === 1 && bucket.length === 1) {
+                      idx = avail[0];
+                    } else if (avail.length > 0 && recNameCounts.get(cur.name) === bucket.length) {
+                      idx = avail[0];
+                    }
+                  }
+                  if (idx < 0) throw new Error('笔刷列表变化，已保留原结果');
+                  used.add(idx);
+                  const nextBrush = staged.brushes[idx];
+                  nextBrush._sourceBrushIndex = idx;
+                  picked.push(nextBrush);
+                }
+                matchedBrushes = picked;
+              } else {
+                throw new Error('笔刷列表变化，已保留原结果');
+              }
               if (state.files.indexOf(rec) < 0) continue;
-              staged.brushes.forEach(function (b, n) { b.enabled = rec.brushes[n].enabled; });
+              matchedBrushes.forEach(function (b, n) {
+                b.enabled = rec.brushes[n].enabled;
+                if (Number.isInteger(rec.brushes[n]._sourceBrushIndex) && !Number.isInteger(b._sourceBrushIndex)) {
+                  b._sourceBrushIndex = rec.brushes[n]._sourceBrushIndex;
+                }
+              });
+              staged.brushes = matchedBrushes;
               staged.warnings = Array.from(new Set((rec.warnings || []).filter(function (w) {
                 return String(w).indexOf('内置笔尖原图') < 0;
               }).concat(staged.warnings || [])));
@@ -633,14 +742,36 @@
     let dbp = null;
     function open() {
       if (dbp) return dbp;
-      dbp = new Promise(function (resolve, reject) {
-        if (!window.indexedDB) return reject(new Error('当前环境不支持 IndexedDB'));
-        const req = indexedDB.open(DB_NAME, 1);
-        req.onupgradeneeded = function () { try { req.result.createObjectStore(STORE); } catch (e) { /* ignore */ } };
-        req.onsuccess = function () { resolve(req.result); };
-        req.onerror = function () { reject(req.error || new Error('IndexedDB 打开失败')); };
+      let settledFailed = false;
+      const promise = new Promise(function (resolve, reject) {
+        const fail = function (err) {
+          settledFailed = true;
+          if (dbp === promise) dbp = null;
+          reject(err);
+        };
+        const idb = window.indexedDB || indexedDB;
+        if (!idb) return fail(new Error('当前环境不支持 IndexedDB'));
+        try {
+          const req = idb === indexedDB ? indexedDB.open(DB_NAME, 1) : idb.open(DB_NAME, 1);
+          req.onupgradeneeded = function () { try { req.result.createObjectStore(STORE); } catch (e) { /* ignore */ } };
+          req.onsuccess = function () {
+            const db = req.result;
+            if (db) {
+              db.onclose = function () { if (dbp === promise) dbp = null; };
+              db.onversionchange = function () {
+                if (dbp === promise) dbp = null;
+                try { if (typeof db.close === 'function') db.close(); } catch (e) { /* ignore */ }
+              };
+            }
+            resolve(db);
+          };
+          req.onerror = function () { fail(req.error || new Error('IndexedDB 打开失败')); };
+        } catch (e) {
+          fail(e);
+        }
       });
-      return dbp;
+      if (!settledFailed) dbp = promise;
+      return promise;
     }
     async function get(key) {
       try {
@@ -673,7 +804,8 @@
           const tx = db.transaction(STORE, 'readwrite');
           tx.objectStore(STORE).delete('lite');
           tx.objectStore(STORE).delete('full');
-          tx.objectStore(STORE).delete('hsj');   // 画世界内置笔尖库（14MB），删除图库时一并释放
+          tx.objectStore(STORE).delete('hsj');    // 画世界内置笔尖库（14MB），删除图库时一并释放
+          tx.objectStore(STORE).delete('hsjTex'); // 画世界内置纹理库（31MB），删除图库时一并释放
           tx.oncomplete = function () { resolve(); };
           tx.onerror = function () { reject(tx.error); };
         });
@@ -1362,6 +1494,7 @@
     if (state.shapeLib && state.shapeLibPackKey === pack.key && !state.shapeLibLegacyLite) { toast('这个图库包已经加载过了，无需重复下载', 4000); return; }
     if (isBusy()) { toast('正在转换，稍后再下载图库包', 5000); return; }
     shapeLibDlBusy = true;
+    if (typeof beginShapeLibLoading === 'function') beginShapeLibLoading();
     const label = btn.textContent;
     try {
       btn.disabled = true;
@@ -1479,6 +1612,7 @@
       shapeDlProgressStop();
       shapeLibDlBusy = false;
       syncShapeLibDownloadButtons(); // 下完/失败都把按钮状态摆正（已安装就灰掉）
+      if (typeof endShapeLibLoading === 'function') endShapeLibLoading();
     }
   }
 
@@ -1515,7 +1649,7 @@
       }
     }
     async function takeFiles(el) {
-      if (isBusy()) { el.value = ''; toast('正在转换，稍后再加载图库', 5000); return; }
+      if (isBusy()) { if (el && el.target) el.target.value = ''; toast('正在转换，稍后再加载图库', 5000); return; }
       const picked = Array.from(el.target.files || []);
       el.target.value = '';
       if (window.BrushNative && picked.length === 1 && /\.zip$/i.test(picked[0].name)) {
@@ -1666,14 +1800,24 @@
     }
     if (!state.shapeLib && (window.BrushDesktop || window.BrushNative)) {
       // 先看 App 数据里有没有用户下载过的图库（原图优先），没有再退回安装包内置的精简档
+      beginShapeLibLoading();
       restoreCachedShapeLib().then(function () {
         if (state.shapeLib) return null;
         return loadBundledShapeLib();
       }).then(function (r) {
         if (r && r.ok) pushLog('启动时已加载图库包 ' + r.count + ' 张');
-      }).then(function () { refreshShapeLibStoreUI(); });
+      }).catch(function () { /* 异常已在内部记录 */ }).finally(function () {
+        refreshShapeLibStoreUI();
+        endShapeLibLoading();
+      });
+    } else if (!state.shapeLib) {
+      beginShapeLibLoading();
+      restoreCachedShapeLib().catch(function () { /* 忽略 */ }).finally(function () {
+        refreshShapeLibStoreUI();
+        endShapeLibLoading();
+      });
     } else {
-      restoreCachedShapeLib().then(function () { refreshShapeLibStoreUI(); });
+      refreshShapeLibStoreUI();
     }
     /* 导入笔刷/Activity 重建后：原生下载可能还在跑（现在是 static 状态），
        启动时先把界面接回去——否则用户看到的就是「下载被打断」。 */
@@ -1695,6 +1839,7 @@
       if (!dlBtn) return;
       dlBtn.hidden = false;
       shapeLibDlBusy = true;
+      beginShapeLibLoading();
       const originalLabel = dlBtn.textContent;   // 接管失败时恢复，别把「下载中」留在界面上
       let resumed = false;
       (async function () {
@@ -1718,6 +1863,7 @@
           /* 没接管成功就把按钮文案还原成进入前的样子，避免界面停在「下载中…」 */
           if (dlBtn && !resumed) dlBtn.textContent = originalLabel;
           refreshShapeLibStoreUI();
+          endShapeLibLoading();
         }
       })();
     })();

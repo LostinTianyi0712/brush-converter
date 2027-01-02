@@ -271,14 +271,14 @@
     return { w: w, h: h, alpha: out };
   }
 
-  function normalizeSquareAlpha(img, maxSide, invert) {
+  function normalizeSquareAlpha(img, maxSide, invert, wideSpray = false) {
     const cap = clamp(Math.floor((maxSide || 512) / 16) * 16, 64, 512);
     const grid = extractAlphaGrid(img);
     const sw = grid.w;
     const sh = grid.h;
     const srcA = grid.alpha;
     const maxDim = Math.max(sw, sh);
-    let side = maxDim <= 256 ? 256 : 512;
+    let side = maxDim <= 256 && !wideSpray ? 256 : 512;
     if (side > cap) side = cap;
 
     const rgba = new Uint8Array(side * side * 4);
@@ -292,12 +292,27 @@
     const ox = (side - dw) / 2;
     const oy = (side - dh) / 2;
 
+    // A single bilinear sample can miss every hairline when reducing an
+    // evenly spaced pattern. Average the source area of each destination
+    // pixel. Padding stays transparent even for inverted texture masks.
+    if (scale < 1) {
+      const alpha = util.resizeMaskArea(srcA, sw, sh, side, side, { square: true, invert });
+      for (let i = 0; i < alpha.length; i++) rgba[i * 4 + 3] = alpha[i];
+      return { side, rgba };
+    }
+
+    // The short edge of a centred rectangle can land inside a pixel.
+    // Preserve its fractional coverage instead of rounding the frame to
+    // whole columns. Continue bilinear sampling inside the actual shape.
     for (let y = 0; y < side; y++) {
       const sy = (y + 0.5 - oy) / scale - 0.5;
+      const cy = Math.min(1, y + 1 - oy, oy + dh - y);
+      if (cy <= 0) continue;
       for (let x = 0; x < side; x++) {
         const sx = (x + 0.5 - ox) / scale - 0.5;
+        const cx = Math.min(1, x + 1 - ox, ox + dw - x);
         let a = 0;
-        if (sx >= -0.5 && sx <= sw - 0.5 && sy >= -0.5 && sy <= sh - 0.5) {
+        if (cx > 0) {
           const x0 = clamp(Math.floor(sx), 0, sw - 1);
           const y0 = clamp(Math.floor(sy), 0, sh - 1);
           const x1 = clamp(x0 + 1, 0, sw - 1);
@@ -311,7 +326,7 @@
           const top = v00 + (v10 - v00) * fx;
           const bot = v01 + (v11 - v01) * fx;
           const sample = top + (bot - top) * fy;
-          a = Math.round(invert ? 255 - sample : sample);
+          a = Math.round((invert ? 255 - sample : sample) * cx * cy);
         }
         rgba[(y * side + x) * 4 + 3] = clamp(a, 0, 255);
       }
@@ -356,14 +371,15 @@
     const outlineArea = clamp(params.outlineArea !== undefined ? params.outlineArea : 0.5, 0, 2);
     const outlineAngle = ((Number(params.outlineAngle || 0) % 360) + 360) % 360;
     const thickness = clamp(params.thickness, 1, 1000);
-    const maxThickness = Math.max(30, Math.ceil(thickness));
+    const maxThickness = Number.isFinite(params.maxThickness)
+      ? clamp(params.maxThickness, thickness, 1000) : Math.max(30, Math.ceil(thickness));
     const startThickness = clamp(params.startThickness, 0, 1);
     const endThickness = clamp(params.endThickness, 0, 1);
     const startOpacity = clamp(params.startOpacity, 0, 2);
     const endOpacity = clamp(params.endOpacity, 0, 2);
     const initialAngle = ((params.initialAngle % 360) + 360) % 360;
     const spacing = clamp(params.spacing, 0.01, 5);
-    const patternOpacity = clamp(params.patternOpacity, 0.01, 1);
+    const patternOpacity = clamp(params.patternOpacity, 0, 1);
     let flags = 0xa820021d;
     if (params.followRotation) flags |= 0x02;
     if (params.opacitySaturation === false) flags &= ~0x04;
@@ -375,7 +391,7 @@
     const jitterAngle = clamp(params.jitterAngle, 0, 1);
     const jitterOpacity = clamp(params.jitterOpacity, 0, 1);
     const jitterThickness = clamp(params.jitterThickness, 0, 1);
-    const brushOpacity = clamp(params.brushOpacity, 0.01, 1);
+    const brushOpacity = clamp(params.brushOpacity, 0, 1);
     const jitterPosition = clamp(params.jitterPosition, 0, 5);
     const jitterSpacing = clamp(params.jitterSpacing, 0, 5);
     const watercolorMix = clamp(params.watercolorMix, 0, 1);
@@ -386,9 +402,10 @@
     const minThickness = clamp(params.minThickness, 0.3, Math.max(0.3, thickness));
     const startTime = clamp(params.startTime, 0, 10);
     const endTime = clamp(params.endTime, 0, 10);
-    const texOpacity = (hasTexRef || (type === 2 && params.hasCompanionTexture))
-      ? clamp(params.textureOpacity, 0, 1)
+    const texOpacity = Number.isFinite(params.nativeTextureOpacity) ? clamp(params.nativeTextureOpacity, 0, 2)
+      : (hasTexRef || (type === 2 && params.hasCompanionTexture)) ? clamp(params.textureOpacity, 0, 1)
       : (type === 4 ? 1 : 0);
+    const textureLowerLimit = clamp(params.textureLowerLimit, 0, 1);
 
     function makeBrushChunk(outer) {
       return packRecord(0x01000202, [
@@ -435,7 +452,7 @@
         floats(outer ? outlineArea : 0.5, 0.05, 5),
         zeros(16),
         paperRef,
-        zeros(8), f32be(outer ? outlineAngle : 0), zeros(16),
+        zeros(8), f32be(outer ? outlineAngle : 0), zeros(12), f32be(outer ? textureLowerLimit : 0),
         u32be(outer ? extFlags : 0x200),
         zeros(12),
         f32be(0.689),
@@ -544,14 +561,112 @@
     }
   }
 
+  // A moving grain at full Movement rolls over the stroke. Repeating the
+  // same baked texture in each dab instead fills its own gaps. Estimate
+  // this loss on the two principal axes of the actual output mask.
+  function balanceRollingStamp(b, params, rgba, side, opts) {
+    const movement = b._ipvGrainMovement;
+    if (!b._ipvRollingBase || !(movement > 0 && movement <= 1) || params.doubleOutline ||
+        !(params.spacing > 0 && params.spacing <= 0.5) || opts.textureKey) return;
+    // Use the same bounds as the native trial pen. Profiles are limited
+    // to 2 x 512 entries and at most 100 impressions per brush diameter.
+    const spread = 1 + 2 * clamp(params.jitterPosition, 0, 5);
+    const repeats = 1 / (Math.max(0.01, params.spacing) * spread);
+    if (repeats < 2) return;
+    const base = normalizeSquareAlpha(b._ipvRollingBase, side, false);
+    function projected(data, width) {
+      const lines = new Float64Array(width * 2);
+      let total = 0, count = 0;
+      for (let i = 3; i < data.length; i += 4) {
+        const v = data[i];
+        if (!v) continue;
+        const k = (i - 3) / 4;
+        lines[k % width] += v;
+        lines[width + Math.floor(k / width)] += v;
+        count++;
+        total += v;
+      }
+      const scale = clamp(params.patternOpacity, 0, 1) / (255 * width);
+      const ink = lines.reduce((sum, v) => sum - Math.expm1(repeats * Math.log1p(-Math.min(1, v * scale))), 0);
+      return {mean:total / (width * width), hit:repeats * count / (width * width), ink:ink / width};
+    }
+    const source = projected(base.rgba,base.side), baked = projected(rgba,side);
+    if (!(baked.ink > 0) || baked.hit < 2 || !(baked.mean > 0 && baked.mean < source.mean)) return;
+    const longStroke = (baked.mean / source.mean) * (source.ink / baked.ink);
+    if (!(longStroke > 0 && longStroke < 1)) return;
+    // One hit is the initial impression. When a majority of the stamp
+    // carries ink, weight the remaining overlapping impressions together.
+    // A sparse roller or group needs the original single-click compromise.
+    const dense = Math.min(source.hit, baked.hit) > repeats / 2 && !(b.scatterCount > 1);
+    if (!dense && b.source !== 'procreate') return;
+    const gain = Math.pow(longStroke, movement * (dense ? 1 - 1 / baked.hit : .5));
+    if (!(gain >= 0.01 && gain < 1)) return;
+    params.brushOpacity *= gain;
+    if (Array.isArray(opts.ipvWarnings)) opts.ipvWarnings.push(
+      b.source === 'abr' ? '独立笔尖按连续盖印估算图案浓度，单击可能偏浅。配套纹理包保留独立图案。' :
+        '独立笔尖保留滚动颗粒，按单击与叠印的覆盖率估算整笔不透明度。连续笔画不再滚动，单击可能偏浅。');
+  }
+
+  // A lateral Procreate spray stamps a group at each step. IPV draws
+  // one mask per step, with a 1% lower bound. On a straight accumulating
+  // brush, encode the excess impressions after final area filtering. This
+  // preserves transparent gaps without clipping the darker mask values.
+  function procreateSpray(b, p, rgba, opts) {
+    const raw = b._params, initial = b._rawNormalized;
+    const count = b.scatterCount, jitter = b.countJitterPct;
+    if (!initial || !b.scatterOn || !(p.jitterPosition > 0 && p.jitterPosition <= 5) ||
+        !(raw?.plotJitter > 0 && raw.shapeCount > 0 && raw.shapeCount <= 1) ||
+        raw.renderingMaxTransfer !== false || raw.renderingModulatedTransfer !== false ||
+        raw.dynamicsPressureOpacityTransfer !== 0 || raw.plotJitterTilt || raw.shapeCountTilt ||
+        raw.plotJitterRoll || raw.shapeCountRoll || raw.shapeCountJitter * 100 !== jitter ||
+        !Number.isInteger(count) || count < 2 || count > 16 || !(jitter >= 0 && jitter <= 100) ||
+        b._bruExtra || b._ipvRollingBase || b.wetEdgesOn || p.watercolor || b.smudgeOn ||
+        b.dynamicsControlCount || b.dynamicsControlScatter || b.pressureOpacity || b.pressureFlow ||
+        p.jitterOpacity || p.jitterThickness || p.jitterSpacing || p.speedOpacity ||
+        p.brushOpacity !== 1 || p.patternOpacity !== 1 || !(p.spacing >= .01 && p.spacing <= 5) ||
+        opts.fidelity === false || opts.forceRebuild || opts.spacingOverride > 0 || opts.scatter !== undefined ||
+        (b.dualOn && (opts.noDualBake || opts.dualBake === false || opts.bakeDualBlendLegacy))) return;
+    const controls = ['scatterOn','scatterBothAxes','scatterPct','scatterCount','countJitterPct',
+      'spacingPct','opacity','flowPct','dualOn','dualBlendMode','angleJitterDeg','hasTexture','textureDepth'];
+    if (controls.some(k => b[k] !== initial[k])) return;
+    const mean = (count + Math.max(1, count * (1 - jitter / 100))) / 2;
+    const step = p.spacing / mean;
+    p.spacing = Math.max(.01, step);
+    if (step < .01) {
+      const copies = .01 / step;
+      const coverage = Uint8Array.from({length:256}, (_, a) => Math.round(-255 * Math.expm1(copies * Math.log1p(-a / 255))));
+      for (let i = 3; i < rgba.length; i += 4) rgba[i] = coverage[rgba[i]];
+    }
+    if (Array.isArray(opts.ipvWarnings)) opts.ipvWarnings.push(step < .01
+      ? '散布数量折算后间距小于 1%，剩余印次合入笔尖透明度。单击仍只有一处落点。'
+      : '散布数量按每组平均印次折算为较短的笔尖间距，单击仍只有一处落点。');
+  }
+
   function adaptProcreateStamp(b, params, rgba, side, opts) {
     if (!b || b.source !== 'procreate' || !b.tip || params.doubleOutline) return;
+    // The trial brush advances at most 30 px per 100% of spacing.
+    // Match the nominal step, independent of lateral and angle jitter.
+    if (b.spacingPct > 100 && params.thickness >= 1 && params.thickness <= 1000 &&
+        params.thickness === b.sizePx && opts.scatter === undefined && opts.scatterScale === undefined &&
+        !opts.noTextureBake && !params.watercolor && !b.wetEdgesOn) {
+      const pc = isNode ? require('./procreate.js') : root.BC.procreate;
+      const step = pc?.sparseLateralPitchPx(b, opts);
+      if (step) {
+        params.spacing = step / Math.min(30,params.thickness);
+        if (params.thickness > 30) trialWarning(opts,
+          '横向散布已按导出笔径换算点距。爱笔思画超过 30 px 后点距不再随笔径变化，缩小笔径时请同步调小间距。');
+      }
+    }
+    procreateSpray(b, params, rgba, opts);
     const wet = b.wetEdgesOn && Number.isFinite(b.wetEdgesAmount) ? clamp(b.wetEdgesAmount, 0, 1) : 0;
     if (b.hasTexture && wet > 0 && !params.watercolor && !Number.isFinite(b.flowPct) && params.spacing <= 0.1 &&
         !params.jitterAngle && !params.initialAngle && wetStamp(rgba, side, wet)) {
       params.jitterPosition *= 1 - 0.84 * wet;
       params.patternOpacity *= 1 - 0.55 * wet;
-      params.followRotation = true;
+      // The wet rim follows the stroke by default only when there is no
+      // direction setting. Otherwise keep the user's mapped on/off edits.
+      if (b.angleFollowStroke == null && b.bruRotationMode == null && b.dynamicsControlAngle == null)
+        params.followRotation = true;
       if (!b.taperOn) {
         params.startOpacity = params.endOpacity = 1 - 0.93 * wet;
         params.startThickness = params.endThickness = 0.13 * wet;
@@ -580,8 +695,20 @@
   function mapBrushParams(brush, type, opts) {
     const b = brush || {};
     const o = opts || {};
-    const followRotation = Boolean(
+    const native = b.source === 'ibispaint' && b._ipvMeta && b._ipvMeta.artType === type && b._ipvMeta.trial;
+    // Any source can carry multiple direction aliases (angleFollowStroke,
+    // bruRotationMode, dynamicsControlAngle). Respect an explicit turn-off
+    // on any alias without blocking edits that turn direction on from off.
+    const before = b._rawNormalized || b._rawState || (b.source === 'gopaint' ? b.gopaintPropBase : null);
+    const beforeAngleFollow = before ? before.angleFollowStroke
+      : (b._ipvMeta?.params ? Boolean(b._ipvMeta.params.followRotation) : undefined);
+    const angleOff = (b.angleFollowStroke === false && beforeAngleFollow !== false) ||
+      (b.bruRotationMode === 0 && (!before || before.bruRotationMode !== 0)) ||
+      (b.dynamicsControlAngle === 0 && (!before || before.dynamicsControlAngle !== 0));
+    const followRotation = !angleOff && Boolean(
       b.dynamicsControlAngle === 'direction' ||
+      (b.dynamicsControlAngle === 6 && (b.source !== 'abr' ||
+        (b._rawPreset && b.bruRotationMode === undefined))) ||
       b.angleFollowStroke ||
       b.bruRotationMode === 1
     );
@@ -606,39 +733,72 @@
     const pressureThickness = pSizeOn ? clamp(1 - minSizeR, 0, 1) : 0;
     const pOpOn = o.pressure === false ? false : Boolean(b.pressureOpacity);
     const minOpR = (typeof b.minOpacityRatio === 'number' && isFinite(b.minOpacityRatio)) ? clamp(b.minOpacityRatio, 0, 1) : 0;
-    const pressureOpacity = pOpOn ? clamp(1 - minOpR, 0, 1) : 0;
+    // A single dab with pressure-controlled flow has a relative floor (prVr.Mnm).
+    // Approximate its gain on the available opacity axis only if that axis is
+    // unused. A dual stamp generally mixes two rates, except when a continuous
+    // hard mask leaves a single visible secondary impression at each interval.
+    const flowOnly = type === 2 && b.source === 'abr' && (!b.dualOn || b.secondaryPitchApproximation) &&
+      b.dynamicsControlOpacity === 0 &&
+      !b.pressureOpacity && b.dynamicsControlFlow === 2 && b.pressureFlow !== false &&
+      o.pressure !== false && !(o.pressure === undefined && o.pressureMode === 'off') &&
+      Number.isFinite(b.abrMinFlowRatio) && b.abrMinFlowRatio >= 0 && b.abrMinFlowRatio <= 1;
+    if (flowOnly && b.dualOn && Array.isArray(o.ipvWarnings))
+      o.ipvWarnings.push('副笔合成后，流量压感近似写入不透明度压感，重叠笔触的浓度可能有差异。');
+    // Procreate stores the Pencil Flow amplitude directly. Preserve static
+    // flow and map its pressure range only to an unused IPV opacity sensor.
+    const transfer = b._params?.dynamicsPressureOpacityTransfer;
+    const pcFlowOnly = type === 2 && b.source === 'procreate' && !b.dualOn &&
+      !b.pressureOpacity && b._params?.dynamicsPressureOpacity === 0 && b.pressureFlow !== false &&
+      b.dynamicsControlFlow === undefined && b.dynamicsControlOpacity === undefined &&
+      o.pressure !== false && !(o.pressure === undefined && o.pressureMode === 'off') &&
+      Number.isFinite(transfer) && transfer > 0 && transfer <= 1;
+    let pressureOpacity = flowOnly ? 1 - b.abrMinFlowRatio : pcFlowOnly ? transfer
+      : pOpOn ? clamp(1 - minOpR, 0, 1) : 0;
+    // Preserve the endpoints of a partial Pencil response. With one
+    // pressure axis the product of two curves can only be approximated.
+    const pencil = b._params?.dynamicsPressureOpacity;
+    if (type === 2 && b.source === 'procreate' && !b.dualOn && !b._bruExtra && pOpOn &&
+        o.fidelity !== false && !(o.pressure === undefined && o.pressureMode === 'off') &&
+        b.minOpacityRatio === b._rawNormalized?.minOpacityRatio && b._rawNormalized?.pressureOpacity &&
+        b.dynamicsControlFlow === undefined && b.dynamicsControlOpacity === undefined &&
+        Number.isFinite(pencil) && pencil > 0 && pencil < 1 &&
+        Number.isFinite(transfer) && transfer >= 0 && transfer <= 1) {
+      const floor = 1 - pencil * (1 - minOpR);
+      pressureOpacity = 1 - floor * (b.pressureFlow === false ? 1 : 1 - transfer);
+    }
     const minThickness = (pSizeOn && minSizeR > 0 && minSizeR < 1)
       ? clamp(sizePx * minSizeR, 0.3, sizePx) : 0.3;
-    const speedThickness = (typeof b.speedSizeDyn === 'number' && isFinite(b.speedSizeDyn)) ? b.speedSizeDyn : 0;
-    const speedOpacity = (typeof b.speedOpacityDyn === 'number' && isFinite(b.speedOpacityDyn)) ? b.speedOpacityDyn : 0;
+    const speedThickness = ir.signedSpeed(b, 'size');
+    const speedOpacity = ir.signedSpeed(b, 'opacity');
     // A disabled slider may retain a nonzero amount. A separate mix value
     // (including zero) controls color mixing independently of pigment drag.
     const drag = b.smudgeOn !== false && Number.isFinite(b.smudgeAmount) ? clamp(b.smudgeAmount, 0, 1) : 0;
     const mix = Number.isFinite(b.dynamicsMix) ? clamp(b.dynamicsMix, 0, 1) : undefined;
     const hasMix = Boolean(b.smudgeOn || b.wetEdges || drag > 0 || mix > 0);
     const wcMix = hasMix ? (mix === undefined ? (drag || 0.5) : mix) : 0;
-    const wcWet = b.wetEdges
-      ? (Number.isFinite(b.wetEdgesAmount) ? clamp(b.wetEdgesAmount, 0, 1) : 0.5)
-      : (hasMix && Number.isFinite(b.dynamicsWet) ? clamp(b.dynamicsWet, 0, 1) : 0);
-    const taperLen = function (aliasVal, stdVal) {
-      if (typeof aliasVal === 'number' && isFinite(aliasVal) && aliasVal > 0) return aliasVal;
-      if (typeof stdVal === 'number' && isFinite(stdVal) && stdVal > 0) {
-        if (b.source === 'csp' || b.source === 'mtd') return 0; // CSP 起收笔为像素长度，不按 0–1 比例换算
-        return b.source === 'bru' ? clamp(stdVal / 8, 0, 1) : stdVal;
+    const wcWet = hasMix
+      ? (Number.isFinite(b.wetEdgesAmount) ? clamp(b.wetEdgesAmount, 0, 1)
+        : (Number.isFinite(b.dynamicsWet) ? clamp(b.dynamicsWet, 0, 1) : (b.wetEdges ? 0.5 : 0)))
+      : 0;
+    const taperTime = function (aliasVal, stdVal) {
+      if (!b.taperOn) return 1;
+      // Preserve an explicit zero at either end. Missing values and CSP pixel
+      // lengths have no normalized duration and use the native 100% default.
+      let length = aliasVal;
+      if (!Number.isFinite(length) || length < 0) {
+        if (b.source === 'csp' || b.source === 'mtd' || !Number.isFinite(stdVal) || stdVal < 0) return 1;
+        length = b.source === 'bru' ? clamp(stdVal / 8, 0, 1) : stdVal;
       }
-      return 0;
+      return length === 0 ? 0 : clamp(length * 4, 0.1, 10);
     };
-    const startLen = b.taperOn ? taperLen(b.taperStartLen, b.taperStartLength) : 0;
-    const endLen = b.taperOn ? taperLen(b.taperEndLen, b.taperEndLength) : 0;
-    const startTime = startLen > 0 ? clamp(startLen * 4, 0.1, 10) : 1;
-    const endTime = endLen > 0 ? clamp(endLen * 4, 0.1, 10) : 1;
-    const blendModeCode = ir && ir.IBIS_BLEND
-      ? ir.IBIS_BLEND.toCode(b.blendMode || b.canvasBlendMode) : 0;
+    const blendModeCode = ir && ir.CANVAS_BLEND
+      ? ir.CANVAS_BLEND.toIbis(ir.CANVAS_BLEND.fromBrush(b))
+      : (ir && ir.IBIS_BLEND ? ir.IBIS_BLEND.toCode(b.blendMode || b.canvasBlendMode) : 0);
     const doubleOutline = Boolean(b.hollowPct > 0 || b.ibisDoubleOutline);
     const outlineArea = b.hollowPct > 0 ? clamp(b.hollowPct / 100, 0.05, 2)
       : (typeof b.ibisOutlineArea === 'number' && isFinite(b.ibisOutlineArea) ? b.ibisOutlineArea : 0.5);
     const outlineAngle = typeof b.ibisOutlineAngle === 'number' && isFinite(b.ibisOutlineAngle) ? b.ibisOutlineAngle : 0;
-    return {
+    const params = {
       doubleOutline: doubleOutline,
       outlineArea: outlineArea,
       outlineAngle: outlineAngle,
@@ -658,8 +818,17 @@
       blendModeCode: blendModeCode,
       pressureThickness: pressureThickness,
       pressureOpacity: pressureOpacity,
-      jitterAngle: (typeof b.angleJitterDeg === 'number' && isFinite(b.angleJitterDeg)) ? (b.angleJitterDeg / 360) : 0,
-      jitterOpacity: (typeof b.opacityJitterPct === 'number' && isFinite(b.opacityJitterPct)) ? (b.opacityJitterPct / 100) : 0,
+      // ibisPaint X 14.1.8 measured ±18°/±45°/±90°/±180° at 10%/25%/50%/100%
+      // (jitterAngle = 1.0 spans ±180°, one full turn).
+      // Convert any source's angle jitter to one-sided degrees, then divide by 180°.
+      jitterAngle: ir && ir.rotationHalfRange
+        ? clamp(ir.rotationHalfRange(b) / 180, 0, 1)
+        : (Number.isFinite(b.angleJitterDeg)
+          ? clamp(b.angleJitterDeg / (b.source === 'abr' ? 50 : b.source === 'sai2' ? 360 : 180), 0, 1) : 0),
+      jitterOpacity: (typeof b.opacityJitterPct === 'number' && isFinite(b.opacityJitterPct))
+        ? clamp(b.opacityJitterPct / 100, 0, 1)
+        : (b.source !== 'ibispaint' && o.fidelity !== false && typeof b.flowJitterPct === 'number' && isFinite(b.flowJitterPct) && b.flowJitterPct > 0
+            ? clamp(b.flowJitterPct / 100, 0, 1) : 0),
       jitterThickness: (typeof b.sizeJitterPct === 'number' && isFinite(b.sizeJitterPct)) ? (b.sizeJitterPct / 100) : 0,
       brushOpacity: opacity,
       jitterPosition: b.scatterOn && typeof b.scatterPct === 'number' && isFinite(b.scatterPct) ? (b.scatterPct / 100) : 0,
@@ -670,19 +839,51 @@
       speedThickness: speedThickness,
       speedOpacity: speedOpacity,
       minThickness: minThickness,
-      startTime: startTime,
-      endTime: endTime,
+      startTime: taperTime(b.taperStartLen, b.taperStartLength),
+      endTime: taperTime(b.taperEndLen, b.taperEndLength),
       textureKey: o.textureKey || null,
       hasCompanionTexture: Boolean(b.hasTexture && b.textureImg),
-      textureOpacity: typeof o.textureOpacity === 'number'
-        ? o.textureOpacity
-        : (function () {
-          if (typeof b.textureDepth === 'number' && isFinite(b.textureDepth) && b.textureDepth > 0.01) {
-            return clamp(b.textureDepth, 0.05, 1);
-          }
-          return 0.6;
-        })()
+      textureOpacity: Number.isFinite(o.textureOpacity) ? o.textureOpacity
+        : (Number.isFinite(b.textureDepth) ? b.textureDepth : 0.6),
+      textureLowerLimit: (b.hasTexture && !o.noTextureBake && Number.isFinite(b.grainDepthMinimum))
+        ? clamp(b.grainDepthMinimum, 0, 1) : undefined
     };
+    if (native) restoreTrialParams(params, native, b, o);
+    return params;
+  }
+
+  // A native trial pen has signed pressure, separate opacity endpoints and
+  // independent thickness limits. Reuse them only while their controls match.
+  function restoreTrialParams(params, native, brush, opts) {
+    const sizeUnchanged = params.thickness === native.thickness;
+    if (sizeUnchanged) params.maxThickness = native.maxThickness;
+    function samePressure(enabled, ratio, original) {
+      return opts.pressure !== false && Number.isFinite(original) &&
+        Boolean(enabled) === (Math.abs(original) > 1e-4) && ratio === clamp(1 - Math.abs(original), 0, 1);
+    }
+    if (samePressure(brush.pressureSize, brush.minSizeRatio, native.pressureThickness)) {
+      params.pressureThickness = native.pressureThickness;
+      if (sizeUnchanged && Number.isFinite(native.minThickness)) params.minThickness = native.minThickness;
+    }
+    if (samePressure(brush.pressureOpacity, brush.minOpacityRatio, native.pressureOpacity)) {
+      params.pressureOpacity = native.pressureOpacity;
+    }
+    if (brush.taperOn === native.taperOn) {
+      if (brush.taperOpacity === clamp(1 - native.startOpacity, 0, 1)) {
+        if (Number.isFinite(native.startOpacity)) params.startOpacity = native.startOpacity;
+        if (Number.isFinite(native.endOpacity)) params.endOpacity = native.endOpacity;
+      }
+      if (brush.taperStartLen === native.startTime / 4) params.startTime = native.startTime;
+      if (brush.taperEndLen === native.endTime / 4) params.endTime = native.endTime;
+    }
+    if (native.followRotation && (brush.angleFollowStroke === false || brush.bruRotationMode === 0 ||
+        brush.dynamicsControlAngle === 0)) params.followRotation = false;
+    // Preserve the selected texture reference without inventing a companion artwork.
+    if (!opts.noTextureBake && !opts.textureKey && !params.hasCompanionTexture) {
+      params.textureKey = native.textureKey;
+      params.nativeTextureOpacity = Number.isFinite(opts.textureOpacity) ? opts.textureOpacity : native.textureOpacity;
+      params.textureLowerLimit = native.textureLowerLimit;
+    }
   }
 
   // Only the grayscale mask is reusable. Keep the last four within this pack,
@@ -702,6 +903,100 @@
       cache.push({rgba, bytes});
     }
     return bytes;
+  }
+
+  // An IPV trial pen caps jitterAngle at 1.0 (±180°, equivalent to PS 50%).
+  // A PS >50% sample imported through Procreate saturates at 1.0 in IPV.
+  // Bind the verified original PS percentage to the trial controls and mask.
+  const rotationKey = 'BrushConv PS rotation';
+  const originalPct = Symbol('original PS angle jitter');
+  function projectedRotation(b, opts) {
+    if (b.source !== 'procreate' || !(b.angleJitterDeg > 0) || !b._params?.brushConvAbrScatter) return b;
+    const pc = isNode ? require('./procreate.js') : root.BC.procreate;
+    const pct = pc.restoredAbrRotation(pc.restoreAbrScatter(b, b, opts));
+    return pct === undefined ? b : {...b, [originalPct]:pct};
+  }
+
+  function rotationNote(pct, pen, rgba) {
+    if (!(pct > 0 && pct <= 100) || !Number.isFinite(pen.initialAngle) ||
+        !Number.isFinite(pen.jitterAngle) || Math.abs(pen.jitterAngle - Math.min(1, pct / 50)) > .00001) return;
+    const digest = util.md5(concatBytes([f64be(pct), f32be(pen.initialAngle),
+      f32be(pen.jitterAngle), byteOf(pen.followRotation ? 1 : 0), rgba]));
+    return '1:' + pct + ':' + digest;
+  }
+
+  // Accept one short uncompressed note. Never inflate other PNG text
+  // when opening arbitrary artwork or use a stale operation as evidence.
+  function readPatternNote(data, key) {
+    const prefix = key + '\0';
+    let note;
+    for (let i = 8; i + 12 <= data.length;) {
+      const n = util.u32(data, i), end = i + 8 + n, type = util.ascii(data, i + 4, 4);
+      if (end + 4 > data.length) return;
+      if (type === 'IEND') return note;
+      if ((type === 'tEXt' || type === 'iTXt' || type === 'zTXt') && n >= prefix.length &&
+          util.ascii(data, i + 8, prefix.length) === prefix) {
+        if (note !== undefined || type !== 'tEXt' || n > 96 ||
+            util.crc32(data, i + 4, end) !== util.u32(data, end)) return;
+        note = util.ascii(data, i + 8 + prefix.length, n - prefix.length);
+      }
+      i = end + 4;
+    }
+  }
+
+  // A PS sample becomes a square IPV pattern. The native spacing
+  // slider applies to min(diameter, 30). Only carry the measurement
+  // convention, never accept an arbitrary spacing value from a note.
+  const pitchKey = 'BrushConv PS sample pitch';
+  const calibratedPitch = Symbol('calibrated PS spacing');
+  function withSamplePitch(b, spacingPct) {
+    return {...b, spacingPct, [calibratedPitch]:true};
+  }
+  // Retain the unclipped interval for any requested smaller copy. The
+  // trial brush stores a single slider value, not a diameter response.
+  function calibratedSamplePitch(b, interval, warnings = []) {
+    const diameter = Math.min(1000,Math.max(1,b.sizePx));
+    const pitch = interval * diameter / Math.min(30,diameter);
+    if (Math.fround(pitch / 100) > 5) {
+      const note = '当前导出可写的最大间距为 500%，超过上限的采样笔刷落点会比 Photoshop 更密。';
+      if (!warnings.includes(note)) warnings.push(note);
+    }
+    if (diameter > 30) {
+      const caution = '采样笔尖按导出笔径校准了点距。爱笔思画超过 30 px 后点距不再随笔径变化，大幅缩小笔径时请同步调小间距。';
+      if (!warnings.includes(caution)) warnings.push(caution);
+    }
+    return {...b, spacingPct:Math.min(500,Math.max(1,pitch)), [calibratedPitch]:interval};
+  }
+  function pitchNote(size, step, rgba) {
+    return '1:' + util.md5(concatBytes([f32be(size), f32be(step), rgba]));
+  }
+  function restoredSamplePitch(b, opts) {
+    const meta = b._ipvMeta, pen = meta?.trial;
+    // ibisPaint X 14.1.8 uses at most 30 px of the diameter for spacing.
+    // This is a property of the trial pen itself, including native patterns
+    // without a BrushConv note. Preserve explicit edits and texture artwork.
+    if (b.source !== 'ibispaint' || meta?.artType !== 2 || !pen || !b.tip?.rgba ||
+        opts?.referenceFrame === 'legacy' || opts?.fidelity === false || opts?.forceRebuild ||
+        opts?.spacingOverride > 0 || b.dualOn || b.dualSubBrush || b.hasTexture || b.roundness !== 100 ||
+        !(pen.thickness >= 1 && pen.thickness <= 1000 && pen.spacing >= Math.fround(.01) && pen.spacing <= 5) ||
+        b.sizePx !== pen.thickness || b.spacingPct !== Math.max(1, pen.spacing * 100) ||
+        meta.width !== meta.height || b.tip.w !== meta.width || b.tip.h !== meta.height) return;
+    // A tagged Adobe return also requires the verified static mask.
+    if (meta.pitch && (pen.thickness <= 30 || meta.width > 512 || b.scatterOn || b.angleJitterDeg || b.angle ||
+        b.pressureSize || b.angleFollowStroke || meta.pitch !== pitchNote(b.sizePx, pen.spacing, b.tip.rgba))) return;
+    return b.sizePx > 30 ? b.spacingPct * 30 / b.sizePx : b.spacingPct;
+  }
+
+  function restoredAbrRotation(b, opts) {
+    const meta = b._ipvMeta, p = meta?.trial, note = meta?.rotation;
+    if (!p || typeof note !== 'string' || meta.artType !== 2 || !b.tip?.rgba ||
+        opts?.referenceFrame === 'legacy' || opts?.fidelity === false || opts?.forceRebuild ||
+        meta.width > 512 || meta.width !== meta.height || b.tip.w !== meta.width || b.tip.h !== meta.height ||
+        b.angle !== p.initialAngle || b.angleJitterDeg !== p.jitterAngle * 180 ||
+        b.angleFollowStroke !== p.followRotation || b.dynamicsControlAngle !== (p.followRotation ? 6 : undefined) ||
+        b.bruRotationMode !== (p.followRotation ? 1 : undefined)) return;
+    const pct = Number(note.split(':')[1]);
+    if (rotationNote(pct, p, b.tip.rgba) === note) return pct;
   }
 
   function serializePatternIpv(kind, pngBytes, side, title, params) {
@@ -776,13 +1071,26 @@
       packRecord(0x01000300, [edited, f64be(0.05)]),
       snapRec(0, 1, squareLayerRpng(pngBytes, side)),
       snapRec(-1, 1, empty),
-      snapRec(-1, 0, pngBytes),
+      snapRec(-1, 0, params.previewNote ? png.injectText(pngBytes, params.previewNote) : pngBytes),
       meta
     ]);
   }
 
+  function sprayLossWarning(b) {
+    if (b?.source !== 'csp' || b.enabled === false || !b.scatterOn || !(b.scatterCount > 1)) return;
+    return '爱笔思画试画笔无法分别保留 CSP 喷幅、粒径和每组粒子数。导入后请核对单粒大小和笔迹疏密。';
+  }
+
+  function trialWarning(opts, text) {
+    const warnings = opts.ipvWarnings;
+    if (Array.isArray(warnings) && !warnings.includes(text)) warnings.push(text);
+  }
+
   function writeIpv(brush, opts, cache) {
-    const o = opts || {};
+    // Direct callers can disable pressure by mode without a boolean alias.
+    // Normalize before native signed sensors are restored. Explicit booleans win.
+    const o = opts?.pressureMode === 'off' && opts.pressure === undefined
+      ? Object.assign({}, opts, { pressure:false }) : (opts || {});
     const kind = o.kind || (brush && !brush.tip && brush.textureImg ? 'texture' : 'tip');
     const maxSide = clamp(o.maxSize || 512, 64, 512);
     let side = 256;
@@ -793,7 +1101,8 @@
       side = norm.side;
       rgba = norm.rgba;
     } else if (brush && brush.tip && (brush.tip.rgba || brush.tip.data)) {
-      const norm = normalizeSquareAlpha(brush.tip, maxSide, false);
+      // Reserve room for the lateral spread in the trial artwork.
+      const norm = normalizeSquareAlpha(brush.tip, maxSide, false, brush._ipvWideSpray);
       side = norm.side;
       rgba = norm.rgba;
     } else {
@@ -803,11 +1112,27 @@
     const title = o.title || (brush && brush.name) || (kind === 'texture' ? 'Texture' : 'Brush');
     const type = kind === 'texture' ? 4 : 2;
     const params = mapBrushParams(brush, type, o);
-    if (type === 2) adaptProcreateStamp(brush, params, rgba, side, o);
+    if (type === 2) {
+      const sprayLoss = sprayLossWarning(brush);
+      if (sprayLoss) trialWarning(o, sprayLoss);
+      balanceRollingStamp(brush, params, rgba, side, o);
+      adaptProcreateStamp(brush, params, rgba, side, o);
+      if (Math.fround(params.spacing) > 5)
+        trialWarning(o, '试画笔间距已限制为 500%，落点可能比原笔刷更密。');
+      if (Math.fround(params.jitterPosition) > 5)
+        trialWarning(o, '试画笔位置散布已限制为 500%，笔迹可能更集中。');
+      if (brush?.[originalPct]) {
+        const initialAngle = ((params.initialAngle % 360) + 360) % 360;
+        const note = rotationNote(brush[originalPct], {...params,initialAngle}, rgba);
+        if (note) params.previewNote = {[rotationKey]:note};
+      } else if (brush?.[calibratedPitch] && params.thickness > 30) {
+        params.previewNote = {[pitchKey]:pitchNote(Math.min(1000,params.thickness), params.spacing, rgba)};
+      }
+    }
     return serializePatternIpv(kind, patternPng(rgba, side, cache), side, title, params);
   }
 
-  function writeIpvPack(brushes, opts, prepare) {
+  function writeIpvPack(brushes, opts, prepare, warnings = []) {
     const list = Array.isArray(brushes) ? brushes : (brushes ? [brushes] : []);
     if (!list.length) throw new Error('没有可导出的笔刷');
     const o = opts || {};
@@ -824,15 +1149,47 @@
       return name;
     }
 
-    let textureCount = 0;
-    const cache = list.length > 1 ? [] : null;
+    const requested = o.ibisSmallSizePx;
+    const valid = Number.isFinite(requested) && requested >= 1 && requested <= 1000;
+    const blank = typeof requested === 'string' && !requested.trim();
+    if (!valid && requested != null && requested !== 0 && requested !== false && !blank)
+      warnings.push('小笔径版仅支持 1 至 1000 px，本次仅按主笔设置导出。');
+    const size = valid ? Math.fround(requested) : 0;
+    // Reserve the original names. Put the size first so a long UTF-8 title
+    // cannot hide it when ibisPaint limits the title to 60 bytes.
+    const titles = new Set(), next = new Map();
+    const key = s => sanitizeTitle(s).normalize('NFC').toLowerCase();
+    if (size) for (const b of list) titles.add(key(b.name));
+    function smallTitle(base) {
+      const stem = key(base);
+      for (let i = next.get(stem) || 1; ; i++) {
+        const suffix = i > 1 ? ' (' + i + ')' : '';
+        const title = sanitizeTitle(requested + 'px' + suffix + ' · ' + base);
+        const id = key(title);
+        if (titles.has(id)) continue;
+        titles.add(id);
+        next.set(stem, i + 1);
+        return title;
+      }
+    }
+    let textureCount = 0, smallCount = 0;
+    const cache = list.length > 1 || size ? [] : null;
     for (let i = 0; i < list.length; i++) {
       const b = prepare ? prepare(list[i]) : list[i];
       const base = b && b.name ? b.name : ('brush_' + (i + 1));
       const textureOnly = b && !b.tip && b.hasTexture && b.textureImg;
       if (!textureOnly) {
-        const tipIpv = writeIpv(b, Object.assign({}, o, { kind: 'tip', title: base }), cache);
+        const tipIpv = writeIpv(b, Object.assign({}, o, { kind: 'tip', title: base, ipvWarnings:warnings }), cache);
         files.push({ name: uniqueName(base, '.ipv'), data: tipIpv });
+        const interval = size && b[calibratedPitch];
+        const diameter = Math.fround(Math.min(1000,b.sizePx));
+        if (Number.isFinite(interval) && interval > 0 && diameter > 30 && size < diameter) {
+          const title = smallTitle(base);
+          const smaller = calibratedSamplePitch({...b,sizePx:size}, interval, warnings);
+          const data = writeIpv(smaller, {...o,kind:'tip',title}, cache);
+          files.push({name:uniqueName(util.fileBase(title), '.ipv'),data});
+          smallCount++;
+        }
       }
       if (b && b.hasTexture && b.textureImg) {
         const texTitle = textureOnly ? base : base + '_纹理';
@@ -842,6 +1199,12 @@
       }
     }
 
+    if (size && smallCount < list.length) {
+      const reason = o.spacingOverride > 0 ? '已手动指定间距' :
+        o.referenceFrame === 'legacy' || o.fidelity === false ? '当前使用旧版或关闭了保真' :
+        '仅支持未改间距、无纹理和动态的 Photoshop 固定采样单笔，主版笔径须大于 30 px 和所选小笔径';
+      warnings.push((list.length - smallCount) + ' 支未附带小笔径版。' + reason + '。');
+    }
     if (files.length === 1 && !o.forceZip) {
       return { bytes: files[0].data, ext: '.ipv', isZip: false, count: 1, textureCount: textureCount, files: files };
     }
@@ -855,17 +1218,35 @@
       '   「笔刷图案已上传，可供使用。您是否要将用于测试绘图的笔刷注册为自定义笔刷？」',
       '   点击「确定」即可将带有原笔尖和已映射参数的笔刷保存为自定义笔刷。',
       '4. 如导出包内包含 *_纹理.ipv，请先打开纹理作品并返回图库完成注册，再在笔刷设置「类型 -> 纹理图案」中选用（已按原笔刷预填纹理不透明度，选上即可生效，按需微调即可）。',
-      '5. 已映射基础压感、速度、起收笔、抖动、水彩混色、轮廓及部分混合模式。部分 Procreate 双笔会用合成笔尖的抖动近似副笔散布，用起收笔渐变模拟触控压力。无法保留完整压感曲线和独立副笔轨迹。'
-    ].join('\r\n');
-    files.push({ name: '爱笔思画导入说明.txt', data: util.utf8Encode(guide) });
+      '5. 已映射基础压感、速度、起收笔、抖动、水彩混色、轮廓及部分混合模式。部分 Procreate 双笔会用合成笔尖的抖动近似副笔散布，用起收笔渐变模拟触控压力。无法保留完整压感曲线和独立副笔轨迹。',
+      '6. Photoshop 单笔仅开启流量压感时，可用试画笔的不透明度压感近似。轻重笔和连续叠色的效果可能不同。'
+    ];
+    if (smallCount) guide.push('7. 文件名前带笔径的小笔径版已单独校准点距。请按用笔尺寸选择版本，超过 30 px 后，应用内改笔径不会同步换算间距。');
+    files.push({ name: '爱笔思画导入说明.txt', data: util.utf8Encode(guide.join('\r\n')) });
     return {
       bytes: zip.write(files),
       ext: '.zip',
       isZip: true,
-      count: list.length,
+      count: list.length + smallCount,
       textureCount: textureCount,
       files: files
     };
+  }
+
+  // The saved artwork, not the trial pen or invisible RGB, defines
+  // the tip. Recheck current pixels so edits can restore visible ink.
+  function transparentArtwork(img) {
+    if (!img?.rgba || !img.rgba.length || img.rgba.length !== img.w * img.h * 4) return false;
+    for (let i = 3; i < img.rgba.length; i += 4) if (img.rgba[i] !== 0) return false;
+    return true;
+  }
+
+  function substituteTipWarning(brush, target) {
+    if (brush?.source !== 'ibispaint' || brush._ipvMeta?.artType !== 2 || brush.enabled === false ||
+        (target !== 'myb' && target !== 'sai2') || !transparentArtwork(brush.tip)) return;
+    const replacement = target === 'myb' ? 'MyPaint 使用参数化笔尖' : 'SAI2 可能使用合成笔尖';
+    return (brush.name || '未命名') + '：原 IPV 笔尖全透明。' + replacement +
+      '，导出的笔刷仍可能出墨。请先在爱笔思画中补画笔尖图案再导出。';
   }
 
   function parseIpv(bytes, fileName) {
@@ -917,6 +1298,7 @@
               watercolor: modeLow === 1,
               doubleOutline: modeLow === 2,
               thickness: mdv.getFloat32(p + 12, false),
+              maxThickness: mdv.getFloat32(p + 16, false),
               startThickness: mdv.getFloat32(p + 20, false),
               endThickness: mdv.getFloat32(p + 24, false),
               startOpacity: mdv.getFloat32(p + 28, false),
@@ -940,10 +1322,14 @@
               watercolorDrag: mdv.getFloat32(p + 488, false),
               speedThickness: mdv.getFloat32(p + 492, false),
               speedOpacity: mdv.getFloat32(p + 496, false),
+              textureOpacity: mdv.getFloat32(p + 516, false),
               minThickness: mdv.getFloat32(p + 524, false),
+              textureKey: mdv.getUint32(p + 548, false) === 16
+                ? Array.from(m.subarray(p + 552, p + 568), v => v.toString(16).padStart(2, '0')).join('') : null,
               blendModeCode: mdv.getUint32(p + 568, false),
               outlineArea: mdv.getFloat32(p + 576, false),
               outlineAngle: mdv.getFloat32(p + 632, false),
+              textureLowerLimit: mdv.getFloat32(p + 648, false),
               decreaseOpacity: Boolean(mdv.getUint32(p + 652, false) & 1),
               startTime: mdv.getFloat32(p + 716, false),
               endTime: mdv.getFloat32(p + 720, false)
@@ -955,7 +1341,7 @@
     }
 
     // Extract preview/canvas PNG from 0x01000500 (layer=-1, flags=0) or fallback to 0x03000600 PNG
-    let img = null;
+    let img = null, rotation, pitch;
     for (let i = recs.length - 1; i >= 0; i--) {
       if (recs[i].id !== 0x01000500 || recs[i].data.length < 26) continue;
       const d = recs[i].data;
@@ -969,6 +1355,8 @@
           try {
             const dec = png.decode(blob);
             img = { w: dec.width, h: dec.height, rgba: dec.rgba };
+            if (artType === 2 && penParams?.jitterAngle > 0) rotation = readPatternNote(blob, rotationKey);
+            else if (artType === 2 && penParams?.thickness > 30) pitch = readPatternNote(blob, pitchKey);
             break;
           } catch (e) { /* try fallback */ }
         }
@@ -996,6 +1384,8 @@
 
     const p = penParams || {};
     const isTexture = artType === 4;
+    if (!isTexture && transparentArtwork(img))
+      warnings.push(title + ' 的笔尖图案全透明。转换后可能无墨或变成默认笔尖，请在爱笔思画中绘制可见图案后重新导出。');
     let grainRgba = null;
     if (isTexture && img && img.rgba) {
       const n = img.w * img.h;
@@ -1025,11 +1415,11 @@
       tip: isTexture ? null : img,
       sizePx: sizePx,
       spacingPct: clamp(isFinite(p.spacing) && p.spacing > 0 ? p.spacing * 100 : 22, 1, 1000),
-      opacity: clamp(isFinite(p.brushOpacity) && p.brushOpacity >= 0 ? p.brushOpacity : 1, 0.01, 1),
-      flowPct: clamp(isFinite(p.patternOpacity) && p.patternOpacity >= 0 ? p.patternOpacity : 1, 0.01, 1),
+      opacity: clamp(isFinite(p.brushOpacity) && p.brushOpacity >= 0 ? p.brushOpacity : 1, 0, 1),
+      flowPct: clamp(isFinite(p.patternOpacity) && p.patternOpacity >= 0 ? p.patternOpacity : 1, 0, 1),
       hardness: 1,
       angle: isFinite(p.initialAngle) ? p.initialAngle : 0,
-      angleJitterDeg: isFinite(p.jitterAngle) ? clamp(p.jitterAngle * 360, 0, 360) : 0,
+      angleJitterDeg: isFinite(p.jitterAngle) ? clamp(p.jitterAngle * 180, 0, 180) : 0,
       opacityJitterPct: isFinite(p.jitterOpacity) ? clamp(p.jitterOpacity * 100, 0, 100) : 0,
       sizeJitterPct: isFinite(p.jitterThickness) ? clamp(p.jitterThickness * 100, 0, 100) : 0,
       spacingJitterPct: isFinite(p.jitterSpacing) ? clamp(p.jitterSpacing * 100, 0, 500) : 0,
@@ -1044,12 +1434,14 @@
       taperSize: isFinite(p.startThickness) ? clamp(p.startThickness, 0, 1) : 0,
       taperEndSize: isFinite(p.endThickness) ? clamp(p.endThickness, 0, 1) : 0,
       taperOpacity: isFinite(p.startOpacity) ? clamp(1 - p.startOpacity, 0, 1) : 0,
-      dynamicsControlAngle: p.followRotation ? 'direction' : undefined,
+      dynamicsControlAngle: p.followRotation ? 6 : undefined,
+      bruRotationMode: p.followRotation ? 1 : undefined,
       angleFollowStroke: Boolean(p.followRotation),
       hasTexture: isTexture && Boolean(img),
       textureImg: isTexture ? img : null,
       _grainRgba: grainRgba,
       textureDepth: isTexture && img ? 1 : 0,
+      grainDepthMinimum: isFinite(p.textureLowerLimit) && p.textureLowerLimit > 0 ? clamp(p.textureLowerLimit, 0, 1) : undefined,
       textureName: isTexture ? title : undefined,
       pressure: hasPressureSize || hasPressureOp,
       pressureSize: hasPressureSize,
@@ -1072,8 +1464,15 @@
       ibisOpacitySaturation: p.opacitySaturation !== false,
       ibisDecreaseOpacity: Boolean(p.decreaseOpacity),
       source: 'ibispaint',
-      _ipvMeta: { width: width, height: height, artType: artType }
+      _ipvMeta: { width: width, height: height, artType: artType,
+        trial: penParams && Object.assign(penParams, { taperOn: hasTaper }) }
     };
+    if (rotation) brush._ipvMeta.rotation = rotation;
+    if (pitch) brush._ipvMeta.pitch = pitch;
+    // A frame adjustment is only safe for the unedited artwork.
+    if (!pitch && artType === 2 && penParams && sizePx > 30 && width === height && width <= 512 &&
+        !brush.pressureSize && !brush.scatterOn && !brush.angleJitterDeg && !brush.sizeJitterPct)
+      brush._ipvMeta.frameState = util.brushFingerprint({...brush,name:''});
     return { brushes: [brush], warnings: warnings };
   }
 
@@ -1081,6 +1480,13 @@
     isIpv: isIpv,
     parseRecords: parseRecords,
     parseIpv: parseIpv,
+    substituteTipWarning,
+    sprayLossWarning,
+    withSamplePitch: withSamplePitch,
+    calibratedSamplePitch: calibratedSamplePitch,
+    restoredSamplePitch: restoredSamplePitch,
+    projectedRotation: projectedRotation,
+    restoredAbrRotation: restoredAbrRotation,
     writeIpv: writeIpv,
     writeIpvPack: writeIpvPack
   };

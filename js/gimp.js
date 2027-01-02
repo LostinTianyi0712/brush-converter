@@ -11,6 +11,8 @@
   const MAGIC = 0x47494d50; // 'GIMP'
   const MAX_DIM = 10000;
   const BASE = 28;
+  const V1_SPACING = 10;
+  const PIPE_LINE_BYTES = 1024;
 
   function u32(b, o) { return util.u32(b, o); }
   function be32(n) { return new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]); }
@@ -28,7 +30,7 @@
     if (version >= 2 && u32(bytes, pos + 20) !== MAGIC) return null;
     if (!width || !height || width > MAX_DIM || height > MAX_DIM) return null;
     if (bpp !== 1 && bpp !== 2 && bpp !== 4) return null;
-    let spacing = 10;
+    let spacing = V1_SPACING;
     let nameStart = pos + 20;
     if (version >= 2) {
       spacing = u32(bytes, pos + 24);
@@ -78,7 +80,7 @@
     return {
       name: name || h.name || 'gimp brush',
       tip: tip,
-      sizePx: tip ? Math.max(tip.w, tip.h) : 0,
+      sizePx: tip ? Math.max(tip.w, tip.h) : Math.max(1, h.width, h.height),
       spacingPct: Math.max(1, Math.min(1000, spacing)),
       opacity: 1,
       hardness: 1,
@@ -105,16 +107,30 @@
     return { brushes: [one], warnings: warnings };
   }
 
+  // Read just the first emitted cell. Dynamically generated pipes share
+  // a canvas and spacing across all frames. Native groups can have mixed
+  // cells and must not use this as a summary.
+  function writtenFrame(bytes) {
+    const titleEnd = bytes.indexOf(10);
+    if (titleEnd < 0 || titleEnd > PIPE_LINE_BYTES) return;
+    const end = bytes.indexOf(10, titleEnd+1);
+    if (end < 0 || end-titleEnd > PIPE_LINE_BYTES+1) return;
+    const h = readHeader(bytes, end+1);
+    if (!h || h.version !== 2) return;
+    return {w:h.width, h:h.height, spacing:h.spacing};
+  }
+
   function parseGih(bytes, fileName) {
     const warnings = [];
     // text header: first line = pipe name, second line = count (+ params)
     let z = 0;
-    while (z < bytes.length && bytes[z] !== 0x0a && z < 1024) z++;
+    while (z < bytes.length && bytes[z] !== 0x0a && z < PIPE_LINE_BYTES) z++;
     if (z >= bytes.length || bytes[z] !== 0x0a) throw new Error('不是有效的 GIMP .gih 笔刷（缺少文本头）');
     const pipeName = util.utf8Decode(bytes.subarray(0, z)).trim();
     let line2Start = z + 1;
     z = line2Start;
-    while (z < bytes.length && bytes[z] !== 0x0a && z < line2Start + 1024) z++;
+    while (z < bytes.length && bytes[z] !== 0x0a && z < line2Start + PIPE_LINE_BYTES) z++;
+    if (z >= bytes.length || bytes[z] !== 0x0a) throw new Error('GIMP .gih 笔刷参数行不完整或过长');
     const line2 = util.utf8Decode(bytes.subarray(line2Start, z)).trim();
     const m = /^(\d+)/.exec(line2);
     if (!m) throw new Error('GIMP .gih 笔刷数量无效');
@@ -156,7 +172,38 @@
       b._rawGroup = rawGroup; b._rawGroupIndex = index;
       b._rawBrushState = util.brushFingerprint(b);
     });
-    return { brushes: brushes, warnings: warnings, pipeName: pipeName, scatterPipe: scatterPipe };
+    // A GIH is a single logical resource. Keep every frame available to
+    // editors and native passthrough, including recoverable partial pipes.
+    const gihPipe = describeGihPipe(rawGroup);
+    const singleAxis = gihPipe.complete && gihPipe.validLayout && gihPipe.dimensions === 1 && count > 1;
+    return { brushes, warnings, pipeName, scatterPipe, gihPipe,
+      ...(singleAxis && gihPipe.selectors[0] === 'pressure' ? {pressurePipe:true} : {}),
+      ...(singleAxis && gihPipe.selectors[0] === 'angular' ? {directionPipe:true} : {}) };
+  }
+
+  function describeGihPipe(group) {
+    const {map, tokens} = group.params;
+    const integer = v => /^[0-9]+$/.test(v) && Number.isSafeInteger(Number(v)) ? Number(v) : 0;
+    const dimensions = integer(map.dim);
+    const ranks = [], selectors = [];
+    // The bounded token list, not an untrusted dimension field, limits iteration.
+    const fields = tokens.filter(t => /^(dim|ncells|rank[0-9]+|sel[0-9]+)$/.test(t.key));
+    const axes = fields.filter(t => /^sel/.test(t.key)).length;
+    let valid = dimensions > 0 && dimensions === axes &&
+      fields.filter(t => /^rank/.test(t.key)).length === axes &&
+      new Set(fields.map(t => t.key)).size === fields.length &&
+      (map.ncells === undefined || integer(map.ncells) === group.declaredCount);
+    let product = 1;
+    for (let i = 0; i < Math.min(dimensions, axes); i++) {
+      const rank = integer(map['rank' + i]), selector = map['sel' + i] || '';
+      ranks.push(rank);
+      selectors.push(selector);
+      product *= rank;
+      if (!rank || !/^(constant|incremental|angular|velocity|random|pressure|xtilt|ytilt)$/.test(selector)) valid = false;
+    }
+    return { name:group.name, frameCount:group.count, declaredCount:group.declaredCount,
+      complete:group.count === group.declaredCount, dimensions, ranks, selectors,
+      validLayout:valid && product === group.declaredCount };
   }
 
   // GIH can contain differently sized GBRs. Edit the big-endian spacing
@@ -245,6 +292,242 @@
 
   function writeGbr(brush) { return buildGbr(brush); }
 
+  // At full tool strength GIMP's gimp_gegl_combine_mask_weird updates the
+  // canvas mask by d += (1-d)*a. A flat stamp repeated n times therefore
+  // deposits 1-(1-a)^n. Approximate a separate stroke opacity by solving
+  // that equation at the mean mask coverage, not by multiplying every dab
+  // by the stroke opacity. A single gain preserves the relative mask tones.
+  function strokeOpacityGain(brush, singleGbr = false) {
+    const { opacity, spacingPct, tip } = brush;
+    // Without an explicit deposition rate leave the original mask intact.
+    const flow = brush.flowPct;
+    if (brush.source === 'gimp' || brush._rawGbrBpp === 4 ||
+        !Number.isFinite(flow) || !Number.isFinite(opacity) || !Number.isFinite(spacingPct) ||
+        !(opacity > 0 && opacity < 1 && flow > 0 && flow <= 1 && spacingPct > 0)) return null;
+    const repeats = 100 / Math.max(1, Math.round(spacingPct));
+    // One unpaired GBR loses position jitter entirely. A single lateral
+    // stamp is spread over a band 1 + 2 * radius diameters wide. Use
+    // that lower source hit density, while the output still overprints
+    // at the original interval. A GIH already has displaced cells.
+    let spread = 1;
+    if (brush.scatterOn) {
+      if (!singleGbr || brush.dualOn || brush.scatterBothAxes || brush.scatterCount !== 1 ||
+          brush.countJitterPct || !(brush.scatterPct > 0) || !Number.isFinite(brush.scatterPct)) return null;
+      spread += 2 * brush.scatterPct / 100;
+    }
+    if (repeats / spread < 2) return null;
+    const { w, h } = tip;
+    const alpha = tip.rgba || tip.data;
+    const stride = tip.rgba ? 4 : 1;
+    if (!alpha || alpha.length !== w * h * stride) return null;
+    const area = Math.max(w, h) ** 2;
+    let coverage = 0, peak = 0, count = 0, mx = 0, my = 0;
+    for (let p = 0, i = stride - 1; i < alpha.length; p++, i += stride) {
+      const v = alpha[i];
+      if (!v) continue;
+      mx += (p % w + 0.5) * v;
+      my += (Math.floor(p / w) + 0.5) * v;
+      peak = Math.max(peak, v);
+      coverage += v;
+      count++;
+    }
+    // A sparse or displaced motif may never overlap its next impression.
+    // Require two expected hits and a centroid within one equivalent radius.
+    if (count * repeats < Math.max(2, spread) * area) return null;
+    const offsetSq = (mx / coverage - w / 2) ** 2 + (my / coverage - h / 2) ** 2;
+    if (Math.PI * offsetSq > coverage / peak) return null;
+    const mean = coverage / (255 * area);
+    const deposited = -Math.expm1(repeats / spread * Math.log1p(-mean * flow));
+    const gain = -Math.expm1(Math.log1p(-opacity * deposited) / repeats) / mean;
+    return gain > 0 && gain < flow && peak * gain >= 0.5 ? gain : null;
+  }
+
+  // Horizontal and vertical line integrals of the final raster estimate
+  // how much repeated stamping will fill in a low-coverage grain. Two
+  // neighbouring supports need enough area to overlap before this model
+  // is useful. Keep sparse stamps and their single-impression values.
+  function grainOpacityMask(brush, base, movement) {
+    const {w, h, rgba} = brush.tip;
+    const flow = brush.flowPct ?? 1;
+    const size = Math.max(w, h), area = size * size;
+    const spread = brush.scatterOn ? 1 + 2 * (brush.scatterPct || 0) / 100 : 1;
+    // GimpBrushCore switches to pixel stripes below a one-pixel step.
+    // On an axial stroke at most one mark falls in each pixel column.
+    const repeats = Math.min(size, 100 / Math.max(1, Math.round(brush.spacingPct))) / spread;
+    if (!(repeats >= 2 && repeats <= 100 && flow > 0 && flow <= 1) ||
+        !base?.rgba || !rgba || base.w !== w || base.h !== h) return null;
+    function project(data) {
+      const profile = new Float64Array(w + h);
+      let sum = 0, peak = 0, count = 0;
+      for (let i = 0; i < w * h; i++) {
+        const v = data[4 * i + 3];
+        if (!v) continue;
+        sum += v;
+        peak = Math.max(peak, v);
+        count++;
+        profile[i % w] += v;
+        profile[w + Math.floor(i / w)] += v;
+      }
+      const scale = flow / (255 * size);
+      const ink = gain => profile.reduce((s, v) =>
+        s - Math.expm1(repeats * Math.log1p(-Math.min(1, gain * v * scale))), 0);
+      return {sum, peak, count, ink};
+    }
+    const plain = project(base.rgba), marked = project(rgba);
+    if (Math.min(plain.count, marked.count) <= area / 2 || !(marked.sum < plain.sum)) return null;
+    const hits = repeats * marked.count / area;
+    if (hits < 2) return null;
+    const current = marked.ink(1);
+    const ratio = marked.sum / plain.sum * (plain.ink(1) / current);
+    if (!(ratio > 0 && ratio < 1)) return null;
+    // One of the expected hits is the initial mark. The remaining hits
+    // reproduce the ongoing stroke. Balance relative single and cumulative
+    // errors in log space. The two terms are monotone in the mask gain.
+    const target = current * Math.pow(ratio, movement);
+    let low = 0, high = 1;
+    for (let i = 0; i < 14; i++) {
+      const v = (low + high) / 2;
+      if (Math.log(v) + (hits - 1) * Math.log(marked.ink(v) / target) > 0) high = v;
+      else low = v;
+    }
+    return scaledCoverage(rgba, flow, high * flow, marked);
+  }
+
+  // BRU f10 and f27 vary diameter and flow. A bare GBR has neither
+  // control. For a scatter group with no reliable overlap estimate,
+  // approximate its mean deposited area at the unmodified outer size.
+  function scatterDoseMask(brush) {
+    const {tip, opacity, flowPct:flow, scatterCount:count} = brush;
+    const size = brush.sizeJitterPct / 100, jitter = (brush.flowJitterPct ?? 0) / 100;
+    if (brush.source !== 'bru' || !brush.scatterOn || !(brush.scatterPct > 0) ||
+        !(size > 0 && size <= 1 && jitter >= 0 && jitter <= 1) ||
+        !(flow > 0 && flow <= 1 && opacity > 0 && opacity <= 1) ||
+        !Number.isInteger(count) || count < 1 || count > 16 || brush.countJitterPct ||
+        !tip.rgba || brush._rawGbrBpp === 4) return null;
+    // Assuming uniform independent draws, E[(1-sU)^2] = 1-s+s²/3.
+    const factor = count * opacity * (1 - size + size * size / 3) * (1 - jitter / 2);
+    if (!(factor > 0 && factor < 1)) return null;
+    let sum = 0, peak = 0, marks = 0;
+    for (let i = 3; i < tip.rgba.length; i += 4) {
+      const v = tip.rgba[i];
+      if (v) { sum += v; peak = Math.max(peak, v); marks++; }
+    }
+    return sum ? scaledCoverage(tip.rgba, flow, factor * flow, {sum, peak, count:marks}) : null;
+  }
+
+  // ABR minimumDiameter bounds the Size Jitter range even without a
+  // pressure sensor. A static stamp cannot choose a new size at every dab.
+  // Integrate over diameters with Simpson's rule, exact for the area of a
+  // uniformly scaled tip. Never add ink outside the original artwork.
+  function sizeJitterMask(brush) {
+    const {tip, spacingPct, sizeJitterPct, _abrSizeFloor:floor} = brush;
+    if (brush.source !== 'abr' || brush.dualOn || brush.hasTexture || brush.scatterCount !== 1 ||
+        brush.countJitterPct || (brush.scatterOn && brush._abrSampledMainInterpolate === false) ||
+        (brush.dynamicsControlSize !== 0 && brush.dynamicsControlSize !== 2) ||
+        !(floor >= 0 && floor < 1) || !Number.isFinite(floor) || !(sizeJitterPct > 0 && sizeJitterPct <= 100) ||
+        !(spacingPct > 0 && spacingPct <= 100) || (brush.flowPct !== undefined && brush.flowPct !== 1) ||
+        (brush.opacity !== undefined && brush.opacity !== 1) || !tip.rgba || brush._rawGbrBpp === 4) return null;
+    const {w,h,rgba} = tip;
+    const range = (1 - floor) * sizeJitterPct / 100;
+    if (Math.min(w, h) * range < 4) return null;
+    const data = new Uint8Array(w * h);
+    let mass = 0, count = 0, peak = 0;
+    for (let i = 0; i < data.length; i++) {
+      const v = data[i] = rgba[4 * i + 3];
+      if (v) {mass += v; count++; peak = Math.max(peak, v);}
+    }
+    const area = 1 - range + range * range / 3;
+    if (mass * area < 255 + count / 2 || peak * area < 2) return null;
+    let dose = area;
+    if (brush.scatterOn && brush.scatterPct > 0) {
+      // A broad spray can already deposit more ink than the same stamp
+      // moving down one narrow track. In that case keep its original tone.
+      const spread = 1 + 2 * brush.scatterPct / 100;
+      const repeats = 100 / Math.max(1, Math.round(spacingPct));
+      const mean = mass / (255 * Math.max(w, h) ** 2);
+      const line = -spread * Math.expm1(repeats * Math.log1p(-mean * area / spread));
+      if (!(line > 0 && line < -Math.expm1(repeats * Math.log1p(-mean)))) return null;
+      const gain = -Math.expm1(Math.log1p(-line) / repeats) / mean;
+      dose = Math.sqrt(area * gain);
+    }
+    const mid = centeredMask(data, w, h, 1 - range / 2);
+    const low = centeredMask(data, w, h, 1 - range);
+    const weight = (v,i) => (v + 4 * Math.min(v,mid[i]) + Math.min(v,low[i])) / 6;
+    let integral = 0;
+    for (let i = 0; i < data.length; i++) integral += weight(data[i],i);
+    // Reallocate the part clipped by holes as a convex mixture with the
+    // original stamp. Preserve every nonzero sample and its upper bound.
+    const target = mass * dose;
+    const mix = target > integral ? (target - integral) / (mass - integral) : 0;
+    const gain = Math.min(1, target / integral);
+    const out = new Uint8Array(rgba);
+    for (let i = 0; i < data.length; i++) {
+      if (data[i]) out[4 * i + 3] = Math.max(1, Math.round(mix * data[i] + (1 - mix) * gain * weight(data[i],i)));
+    }
+    return out;
+  }
+
+  function scaledCoverage(rgba, flow, desired, marked) {
+    // Keep at least one fully covered pixel's worth of ink where available.
+    // At 255 or more nonzero pixels the per-pixel floor already does this.
+    // A smaller stamp can lose half a byte per pixel to rounding.
+    const clickFloor = marked.count >= 255 ? 0 : (255 + marked.count / 2) / marked.sum;
+    const gain = Math.max(desired, 2 / marked.peak, clickFloor);
+    if (!(gain < flow)) return null;
+    const out = new Uint8Array(rgba);
+    let changed = false;
+    for (let i = 3; i < out.length; i += 4) {
+      if (!out[i]) continue;
+      out[i] = Math.max(1, Math.round(out[i] * gain));
+      if (out[i] < Math.round(rgba[i] * flow)) changed = true;
+    }
+    return changed ? out : null;
+  }
+
+  // A narrow, direction-following roller can be nearly transparent and
+  // still leave disjoint marks. Its contact length is the short axis.
+  // At a step at least that wide the stroke cap applies once per stamp.
+  function rollerOpacityMask(brush) {
+    const {tip, opacity, flowPct:flow, spacingPct} = brush;
+    if (brush.source !== 'bru' || brush.bruRotationMode !== 1 || brush.dynamicsControlAngle !== 6 ||
+        brush.angle || brush.angleJitterDeg || brush.sizeJitterPct || brush.spacingJitterPct ||
+        brush.scatterOn || brush.dualOn || brush.flowJitterPct || brush.opacityJitterPct ||
+        brush.roundness !== 100 || (brush.pressureSize && brush.minSizeRatio !== 1) ||
+        brush._rawGbrBpp === 4 || !tip?.rgba || !(opacity > 0 && opacity < 1) ||
+        !(flow > 0 && flow <= 1 && spacingPct > 0 && spacingPct <= 50) ||
+        tip.w * 100 > tip.h * Math.min(spacingPct, Math.round(spacingPct))) return null;
+    let sum = 0, peak = 0, count = 0;
+    for (let i = 3; i < tip.rgba.length; i += 4) {
+      const v = tip.rgba[i];
+      if (v) { sum += v; peak = Math.max(peak, v); count++; }
+    }
+    return sum ? scaledCoverage(tip.rgba, flow, opacity * flow, {sum, peak, count}) : null;
+  }
+
+  function strokeOpacityMask(brush, singleGbr = false) {
+    const gain = strokeOpacityGain(brush, singleGbr);
+    if (gain === null || !brush.tip.rgba) return null;
+    const { opacity, flowPct:flow } = brush;
+    const { rgba } = brush.tip;
+    const lut = new Uint8Array(256);
+    for (let v = 1; v <= 255; v++) {
+      const before = Math.max(1, Math.round(v * flow));
+      // Keep all nonzero support. Also bound the single-click error:
+      // |after - opacity*before| must be no larger than |before - opacity*before|.
+      const clickFloor = Math.ceil((2 * opacity - 1) * before);
+      lut[v] = Math.min(before, Math.max(1, clickFloor, Math.round(v * gain)));
+    }
+    const out = new Uint8Array(rgba);
+    let changed = false;
+    for (let i = 3; i < rgba.length; i += 4) {
+      const v = rgba[i];
+      if (!v) continue;
+      out[i] = lut[v];
+      if (out[i] < Math.max(1, Math.round(v * flow))) changed = true;
+    }
+    return changed ? out : null;
+  }
+
   // A pipe's name is a single line, a GBR name is a C string. The GTP
   // reference must use that embedded name, not the sanitized disk name.
   // Only use an unambiguous pair within one directory (or one ZIP layer).
@@ -264,12 +547,12 @@
 
   // Read a bounded subset of GimpConfig. Never evaluate an expression, follow
   // a path, or let a nested property shadow one on the paint tool.
-  function readToolPreset(bytes, name) {
-    if (!bytes || !bytes.length || bytes.length > 65536) return null;
+  function readConfig(bytes, limit) {
+    if (!bytes || !bytes.length || bytes.length > limit) return null;
     const text = util.utf8Decode(bytes);
     const token = /\s+|#[^\r\n]*|[()]|"(?:[^"\\]|\\.)*"|[^\s()#"]+/gy;
     const stack = [[]];
-    let offset = 0;
+    let offset = 0, spacingToken = null;
     while (offset < text.length) {
       const hit = token.exec(text);
       if (!hit) return null;
@@ -284,7 +567,12 @@
       } else if (value === ')') {
         if (stack.length < 2 || !row.length) return null;
         stack.pop();
-      } else row.push(value);
+      } else {
+        if (stack.length === 3 && stack[1][0] === 'tool-options' && row.length === 1 && row[0] === 'brush-spacing') {
+          spacingToken = {start:hit.index, end:offset};
+        }
+        row.push(value);
+      }
     }
     if (stack.length !== 1) return null;
     function props(rows) {
@@ -299,7 +587,75 @@
       const args = map.get(key);
       return args && args.length === 1 && typeof args[0] === 'string' ? args[0] : null;
     }
-    const root = props(stack[0]), tool = root.get('tool-options');
+    return {root:props(stack[0]), props, scalar, text, spacingToken};
+  }
+
+  // Dynamics are a separate GIMP resource. A round preview is only a
+  // carrier for a dynamics file, never a tip extracted from the file.
+  const dynamicOutputs = ['opacity','size','angle','color','force','hardness','aspect-ratio','spacing','rate','flow','jitter'];
+  const dynamicSensors = ['pressure','velocity','direction','tilt','wheel','random','fade'];
+  function parseGdyn(bytes) {
+    const file = readConfig(bytes, 1024 * 1024);
+    const invalid = () => { throw new Error('GIMP 动态文件无效或超出读取限制'); };
+    if (!file) invalid();
+    const {root, props, scalar} = file;
+    const quoted = scalar(root,'name');
+    if (!quoted || quoted.length > 1024 || !quoted.startsWith('"') || !quoted.endsWith('"')) invalid();
+    const name = quoted.slice(1,-1).replace(/\\(["\\])/g,'$1');
+    if (!name.trim()) invalid();
+    const active = [], warnings = ['GIMP 动态文件不含笔尖、尺寸和间距，预览使用示意圆笔'];
+    let count = 0, curves = false;
+    for (const output of dynamicOutputs) {
+      const rows = root.get(output + '-output');
+      if (!rows) continue;
+      const p = props(rows);
+      if (!p.size) invalid();
+      for (const sensor of dynamicSensors) {
+        const key = 'use-' + sensor;
+        if (!p.has(key)) continue;
+        const value = scalar(p,key);
+        if (value !== 'yes' && value !== 'no') invalid();
+        count++;
+        if (value === 'yes') {
+          active.push(output + '/' + sensor);
+          if (p.has(sensor + '-curve')) curves = true;
+        }
+      }
+    }
+    if (!count) invalid();
+    const on = key => active.includes(key);
+    const pressureSize = on('size/pressure'), pressureOpacity = on('opacity/pressure');
+    const brush = {name, source:'gdyn', sizePx:30, spacingPct:10, roundness:100, hardness:1,
+      opacity:1, pressureSize, pressureOpacity, pressure:pressureSize || pressureOpacity,
+      pressureFlow:on('flow/pressure'), angleFollowStroke:on('angle/direction'),
+      dynamicsControlAngle:on('angle/direction') ? 6 : 0, _rawGdyn:new Uint8Array(bytes)};
+    const other = active.filter(k => !['size/pressure','opacity/pressure','flow/pressure','angle/direction'].includes(k));
+    if (other.length || curves) warnings.push('仅原样保存 .gdyn 时保留原生曲线及其他联动' + (other.length ? '（' + other.join('、') + '）' : ''));
+    return {brushes:[brush], warnings};
+  }
+
+  function writeGdyn(b) {
+    const name = String(b.name || 'Dynamics').replace(/[\x00-\x1f\x7f]/g,' ').trim().slice(0,200) || 'Dynamics';
+    const lines = ['# GIMP dynamics file', '', '(name ' + JSON.stringify(name) + ')'];
+    const follow = b.angleFollowStroke === true ||
+      (b.angleFollowStroke !== false && b.dynamicsControlAngle === 6);
+    const bindings = {size:b.pressureSize, opacity:b.pressureOpacity, flow:b.pressureFlow};
+    for (const output of dynamicOutputs) {
+      const enabled = output === 'angle' ? follow && 'direction' : bindings[output] && 'pressure';
+      lines.push('(' + output + '-output');
+      for (const key of dynamicSensors) lines.push('    (use-' + key + ' ' + (key === enabled ? 'yes' : 'no') + ')');
+      lines[lines.length - 1] += ')';
+    }
+    lines.push('', '# end of GIMP dynamics file', '');
+    return {bytes:util.utf8Encode(lines.join('\n')), count:1,
+      warnings:['.gdyn 是独立动态资源，需在 GIMP 中另选笔尖。重建仅保留大小、不透明度、流量的压感开关及方向跟随，不含原生曲线和最小值。']};
+  }
+
+  function readToolPreset(bytes, name) {
+    const config = readConfig(bytes, 65536);
+    if (!config) return null;
+    const {root, props, scalar, text, spacingToken} = config;
+    const tool = root.get('tool-options');
     if (!tool || scalar(root,'use-brush') !== 'yes') return null;
     const airbrush = tool[0] === '"GimpAirbrushOptions"';
     if (!airbrush && tool[0] !== '"GimpPaintOptions"') return null;
@@ -307,6 +663,7 @@
     const toolId = airbrush ? '"gimp-airbrush-tool"' : '"gimp-paintbrush-tool"';
     if (scalar(opt,'tool') !== toolId || scalar(opt,'brush') !== JSON.stringify(name)) return null;
     const values = {};
+    const warnings = [];
     function set(key, dest, low, high, scale) {
       if (!opt.has(key)) return true;
       const raw = scalar(opt,key), n = Number(raw);
@@ -320,32 +677,86 @@
     if (scalar(opt,'brush-link-spacing') === 'no' && !set('brush-spacing','spacingPct',0.01,50,100)) return null;
     if (scalar(opt,'brush-link-angle') === 'no' && !set('brush-angle','angle',-180,180,1)) return null;
     if (scalar(opt,'brush-link-aspect-ratio') === 'no' && opt.has('brush-aspect-ratio')) {
-      // A negative aspect compresses X. IR roundness only compresses Y.
-      if (!set('brush-aspect-ratio','roundness',0,20,5)) return null;
-      values.roundness = 100 - values.roundness;
+      // A negative aspect in [-20, 0) compresses X; IR roundness only represents Y compression.
+      // Keep the rest of the preset instead of rejecting the whole .gtp.
+      const raw = scalar(opt, 'brush-aspect-ratio'), n = Number(raw);
+      if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw) || !(n >= -20 && n <= 20)) return null;
+      if (n < 0) {
+        warnings.push('GIMP 工具预设含负纵横比（brush-aspect-ratio=' + raw + '，横向压缩），通用圆度仅表示纵向压缩，已忽略纵横比并保留其余参数。');
+      } else {
+        values.roundness = 100 - n * 5;
+      }
     }
+    if (scalar(opt,'brush-link-hardness') === 'no' && !set('brush-hardness','hardness',0,1,1)) return null;
+    // GimpPaintOptions calls the UI's “Smooth stroke” switch use-smoothing.
+    // Retain read compatibility with presets exported before round 866.
+    const smoothing = scalar(opt,'use-smoothing');
+    if (smoothing === 'no') values.smoothingStrength = 0;
+    else if (smoothing === 'yes') {
+      if (!set('smoothing-quality','smoothingStrength',1,100,0.01)) return null;
+      if (!opt.has('smoothing-quality')) values.smoothingStrength = 0.2;
+    } else if (!opt.has('use-smoothing') && scalar(opt,'smooth-stroke') === 'yes' &&
+               !set('smooth-stroke-quality','smoothingStrength',1,100,0.01)) return null;
     if (scalar(opt,'use-jitter') === 'yes' && opt.has('jitter-amount')) {
       if (!set('jitter-amount','scatterPct',0,50,100)) return null;
       values.scatterOn = values.scatterPct > 0;
     }
-    return Object.keys(values).length ? values : null;
+    return (Object.keys(values).length || warnings.length) ? {values, text, spacingToken, warnings} : null;
+  }
+
+  // Only replace the validated paint-tool property, leaving comments,
+  // unknown options and nested properties in the original preset intact.
+  function patchToolSpacing(bytes, name, spacing) {
+    const tool = readToolPreset(bytes, name);
+    if (!tool || !tool.spacingToken || tool.values.spacingPct === undefined) return null;
+    const {start, end} = tool.spacingToken;
+    const step = Number(Math.max(0.01, Math.min(50, spacing / 100)).toFixed(10));
+    return util.utf8Encode(tool.text.slice(0, start) + step + tool.text.slice(end));
   }
 
   function applyToolPreset(result, bytes) {
-    if (!bytes) return result;
-    const values = readToolPreset(bytes, result.pipeName || result.brushes[0].name);
-    if (!values) result.warnings.push('GIMP 工具预设与笔尖不匹配、无支持的画笔参数或内容无效，已保留笔尖本身的参数。');
-    else for (const brush of result.brushes) {
-      Object.assign(brush, values);
-      brush._gimpTool = bytes;
-      brush._rawBrushState = util.brushFingerprint(brush);
+    if (!bytes || !result.brushes.length) return result;
+    const tool = readToolPreset(bytes, result.pipeName || result.brushes[0].name);
+    if (!tool) result.warnings.push('GIMP 工具预设与笔尖不匹配、无支持的画笔参数或内容无效，已保留笔尖本身的参数。');
+    else {
+      if (tool.warnings && tool.warnings.length) result.warnings.push(...tool.warnings);
+      for (const brush of result.brushes) {
+        Object.assign(brush, tool.values);
+        brush._gimpTool = bytes;
+        brush._rawBrushState = util.brushFingerprint(brush);
+      }
     }
     return result;
   }
 
   function resourceName(value, pipe) {
     const name = String(value || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim() || 'brush';
-    return pipe ? name : util.cutUtf16(name, 120);
+    if (!pipe) return util.cutUtf16(name, 120);
+    // Match the byte limit used by parseGih without splitting a UTF-8 character.
+    const bytes = util.utf8Encode(name);
+    if (bytes.length <= PIPE_LINE_BYTES) return name;
+    let end = PIPE_LINE_BYTES;
+    while ((bytes[end] & 0xc0) === 0x80) end--;
+    return util.utf8Decode(bytes.subarray(0, end)).trimEnd();
+  }
+
+  // GIMP gimpbrush-load.c sets the two bitmap axes to half-width and
+  // half-height. gimpbrushcore.c samples a uniform radius and random
+  // direction. For square tips its RMS is jitter * diameter / (2√3).
+  // Match the same static RMS R/√6 as the unpaired GIH frames below.
+  function sparseStampSettings(b, opts = {}, tip) {
+    if (b?.source !== 'procreate' || opts.scatter !== undefined ||
+        opts.scatterScale !== undefined || (opts.sizeScale !== undefined && opts.sizeScale !== 1) ||
+        !(b.sizePx >= 1 && b.sizePx <= MAX_DIM)) return;
+    const pc = isNode ? require('./procreate.js') : root.BC.procreate;
+    const step = pc.sparseLateralPitchPx(b,opts);
+    if (!step) return;
+    if (opts.gimpPreset) {
+      if (step <= 50*b.sizePx) return {spacingPct:100*step/b.sizePx, scatterPct:Math.SQRT2*b.scatterPct};
+    } else if (tip?.w === Math.round(b.sizePx) && tip.w === tip.h && step <= 10*tip.w) {
+      // A standalone GBR stores an integer percentage of its actual bitmap.
+      return {spacingPct:Math.round(100*step/tip.w)};
+    }
   }
 
   // GIMP 2.10 and 3.0: GimpContext.opacity is a fraction, whereas
@@ -367,6 +778,12 @@
     const round = Number.isFinite(brush.roundness) ? Math.max(5, Math.min(100, brush.roundness)) : 100;
     const jitter = brush.scatterOn && Number.isFinite(brush.scatterPct)
       ? Math.max(0, Math.min(50, brush.scatterPct / 100)) : 0;
+    const hasHardness = Number.isFinite(brush.hardness);
+    const hardness = hasHardness ? Math.max(0, Math.min(1, brush.hardness)) : 1;
+    const smoothOn = Number.isFinite(brush.smoothingStrength) && brush.smoothingStrength > 0.001;
+    const smoothClamped = smoothOn ? Math.max(0, Math.min(1, brush.smoothingStrength)) : 0;
+    const smoothQuality = smoothOn ? Math.max(1, Math.min(100, Math.round(smoothClamped * 100))) : 20;
+    const smoothWeight = smoothOn ? Math.round(10 + smoothClamped * 190) : 50;
     const airbrush = Number.isFinite(brush.flowPct);
     const tool = airbrush ? 'airbrush' : 'paintbrush';
     const quote = JSON.stringify(name);
@@ -380,8 +797,11 @@
       '    (opacity ' + decimal(opacity) + ')',
       '    (brush-link-size no)', '    (brush-link-spacing no)',
       '    (brush-link-angle no)', '    (brush-link-aspect-ratio no)',
+      ...(hasHardness ? ['    (brush-link-hardness no)', '    (brush-hardness ' + decimal(hardness) + ')'] : []),
       '    (brush-angle ' + decimal(degrees) + ')', '    (brush-aspect-ratio ' + decimal((100-round)/5) + ')',
       '    (use-jitter ' + (jitter > 0 ? 'yes' : 'no') + ')', '    (jitter-amount ' + decimal(jitter) + ')',
+      ...(smoothOn ? ['    (use-smoothing yes)', '    (smoothing-quality ' + smoothQuality + ')',
+        '    (smoothing-factor ' + smoothWeight + ')'] : []),
       '    (brush-size ' + decimal(size) + ')', '    (brush-spacing ' + decimal(step) + '))',
       '(use-fg-bg no)', '(use-opacity-paint-mode yes)', '(use-brush yes)',
       '(use-dynamics no)', '(use-gradient no)', '(use-pattern no)',
@@ -427,7 +847,7 @@
     }
     const out = [];
     for (const tok of src.tokens) {
-      if (!tok.key) { out.push(String(n)); continue; }       /* 首段裸数字 = cell 数 */
+      if (!tok.key) { out.push(out.length ? tok.value : String(n)); continue; }
       let v = tok.value;
       switch (tok.key) {
         case 'ncells': v = String(n); break;
@@ -444,9 +864,7 @@
       }
       out.push(tok.key + ':' + v);
     }
-    /* 源里没有的项一律不补：v1 风格的短头部（只有 ncells/dim/rank0/sel0）本身就是合法的，
-       补上 cellwidth/cellheight/step 会让头部与原文件不再一致。只兜底 ncells。 */
-    if (!src.map.ncells) out.unshift('ncells:' + n);
+    // 首项必须是裸数字。短头部没有 ncells 时也不要在计数前插入字段。
     return out.join(' ');
   }
 
@@ -473,11 +891,8 @@
       : (srcParams && srcParams.map.step !== undefined ? srcParams.map.step : spacing);
     // 原生白色 RGBA 印章也必须保留颜色，不能变成使用前景色的灰度蒙版。
     const bpp = px.every(t => t.bpp === 4) ? 4 : 1;
-    /* cell 头的版本：整组同源自 v1 pipe 时写回 v1（否则头长度会从 20+N 变 28+N） */
-    const srcVer = g0 && brushes.every(function (b) { return b && b._cellVersion === 1; }) ? 1 : 2;
-    const cellVersion = (srcParams && srcVer === 1) ? 1 : 2;
     const LF = new Uint8Array([0x0a]);
-    const line1 = util.utf8Encode(String(pipeName || 'brushconv'));
+    const line1 = util.utf8Encode(resourceName(pipeName || 'brushconv', true));
     const line2 = util.utf8Encode(pipeHeaderLine(n, w, h, step, sel, srcParams, sameLayout));
     const parts = [line1, LF, line2, LF];
     for (let i = 0; i < n; i++) {
@@ -490,11 +905,374 @@
         for (let k = 0; k < data.length; k++) data[k] = t.data[k * 4 + 3];
       }
       const cellSpacing = Math.max(1, Math.min(1000, Math.round(brushes[i].spacingPct === undefined ? 10 : brushes[i].spacingPct)));
+      // v1 没有间距字段。仅需写入新间距的原生 v1 帧升级为 v2，保留其余帧的版本。
+      const cellVersion = srcParams && brushes[i]._cellVersion === 1 && cellSpacing === V1_SPACING ? 1 : 2;
       const cellName = (brushes[i]._cellName !== undefined && brushes[i]._nameAuto !== undefined &&
         brushes[i].name === brushes[i]._nameAuto) ? brushes[i]._cellName : brushes[i].name;
       parts.push(buildGbrPixels(cellName, t.w, t.h, cellSpacing, bpp, data, cellVersion));
     }
     return util.concat(parts);
+  }
+
+  // With geometric size jitter S uniform in [0,2], visible ink is
+  // weighted by S². One equivalent diameter preserves the second moment
+  // of the ink (E[S⁴]/E[S²]); adjust the dose back to E[S²]. The two
+  // radii reproduce the second and fourth moments of uniform transverse
+  // scatter scaled by S. A random GIH cannot follow the stroke normal.
+  function sparseSprayCells(b, opts, aspect, alpha) {
+    const {w,h,bpp,data} = pixelsOf(b);
+    const d = Math.max(w,h), spread = b.scatterPct / 200;
+    const pitch = d * b.spacingPct * aspect / 100;
+    if (bpp !== 1 || d < 6 || data.length !== w*h ||
+        !(spread > 0 && spread <= 2.5 && pitch > 0 && pitch <= d && alpha > 0 && alpha < 1)) return null;
+    const mass = data.reduce((sum,v) => sum+v, 0);
+    if (mass > w*h*255*.15 || mass*alpha < 8) return null;
+    const scale = Math.sqrt(12/5), r2 = (2/3) * (d*spread*scale)**2;
+    const draws = [];
+    let side = 0;
+    for (let i=0; i<4; i++) {
+      // Put the outer ring on diagonals with axis-aligned tips. This
+      // reduces padding and the pitch error from integer GIH spacing.
+      const phase = i*Math.PI/4, r = Math.sqrt(r2*(1+(i%2 ? 1 : -1)*Math.sqrt(3/7)));
+      const dx = r*Math.cos(phase), dy = r*Math.sin(phase);
+      const turn = 3*(i+1)*Math.PI/4, c = Math.cos(turn), s = Math.sin(turn);
+      // Include the footprint of the interpolation filter.
+      side = Math.max(side, 2*Math.abs(dx)+scale*((w+1)*Math.abs(c)+(h+1)*Math.abs(s)),
+        2*Math.abs(dy)+scale*((h+1)*Math.abs(c)+(w+1)*Math.abs(s)));
+      draws.push({dx,dy,c,s});
+    }
+    side = Math.ceil(side);
+    const budget = 4*1024*1024;
+    if (8*side*side > budget && opts.scatterCells === undefined) {
+      // Four equidistant angles still preserve the second moment.
+      const delta = Math.sqrt(r2/2);
+      draws.length = 0;
+      draws.push({dx:delta,dy:delta,c:0,s:-1},{dx:-delta,dy:delta,c:-1,s:0});
+    }
+    const limit = Math.min(opts.maxTipSize || 2048, 2048, Math.floor(Math.sqrt(budget/(2*draws.length))));
+    if (side > limit || pitch*100 < side) return null;
+    const step = Math.round(100*pitch/side);
+    side = Math.max(side, Math.min(limit, Math.round(100*pitch/step)));
+    const gain = alpha * (4/3) / (scale*scale) * (side*step/100) / pitch;
+    if (!(gain > 0 && gain < 1)) return null;
+    const cells = [];
+    const pixel = (x,y) => x>=0 && x<w && y>=0 && y<h ? data[y*w+x] : 0;
+    const mid = (side-1)/2;
+    // A one-level change in a tiny mask may disappear on interpolation.
+    const quantum = data.some(v=>v*gain>=2) ? 1 : 2;
+    for (const {dx,dy,c,s} of draws) {
+      const mask = new Uint8Array(side*side);
+      let residual = 0, peak = 0;
+      for (let y=0; y<side; y++) for (let x=0; x<side; x++) {
+        const u = (w-1)/2 + ((x-mid-dx)*c+(y-mid-dy)*s)/scale;
+        const v = (h-1)/2 + ((y-mid-dy)*c-(x-mid-dx)*s)/scale;
+        if (u<=-1 || u>=w || v<=-1 || v>=h) continue;
+        const ix=Math.floor(u), iy=Math.floor(v), fx=u-ix, fy=v-iy;
+        const top=pixel(ix,iy)*(1-fx)+pixel(ix+1,iy)*fx;
+        const bottom=pixel(ix,iy+1)*(1-fx)+pixel(ix+1,iy+1)*fx;
+        // Carry rounding error so pale small tips do not lose their ink.
+        const sample=gain*(top*(1-fy)+bottom*fy)+residual;
+        const level=mask[y*side+x]=quantum*Math.round(sample/quantum);
+        residual=sample-level;
+        peak=Math.max(peak,level);
+      }
+      if (peak < 2) return null;
+      cells.push(mask);
+    }
+    // Opposite frames are exact mirrors through the centre, including
+    // quantization, so the mean stamp retains its original anchor.
+    return cells.concat(cells.map(m=>m.slice().reverse())).map((mask,i)=>({
+      name:(b.name || 'brush')+' #'+(i+1), spacingPct:step, stratified:true,
+      shortSidePitch:true, tip:{w:side,h:side,data:mask}
+    }));
+  }
+
+  // Single-frame targets need at least three particles to keep the
+  // projected variance balanced on both axes.
+  function fixedParticleGroup(b, opts = {}) {
+    if (b?.source !== 'csp' || !b._cspStroke?.fixedSpray || !(b._cspStroke.sprayBias <= 0) ||
+        opts.bakeDualBlendLegacy || opts.dualBakeGuard === false || opts.gihDirection) return;
+    const csp = isNode ? require('./csp.js') : root.BC.csp;
+    const spray = csp.adobeFixedSpray(b, opts);
+    if (!spray || spray.count < 3) return;
+    const layout = fixedParticleLayout(b, spray, opts);
+    if (!layout) return;
+    return {spray, layout, radius:(layout.side-layout.width)/2};
+  }
+
+  function fixedSpraySettings(b, opts = {}) {
+    if (!opts.gimpPreset) return;
+    const group = fixedParticleGroup(b, opts);
+    if (!group) return;
+    const {spray, layout, radius} = group;
+    const {side, width, spacingPct} = layout;
+    // For hemisphere radius R the mean squared displacement is 2R²/3.
+    // With group jitter uniform from 0 to J, solve (R-J)² + J²/3 = 2R²/3.
+    const jitter = radius*(3-Math.sqrt(5))/4;
+    const ring = radius-jitter;
+    if (2*ring*Math.sin(Math.PI/spray.count) < Math.SQRT2*(width+1)) return;
+    return {sizePx:side, spacingPct, scatterPct:200*jitter/side, scatterOn:jitter>0,
+      opacity:b.opacity, flowPct:b.flowPct, ring, layout, spray};
+  }
+
+  function fixedParticleLayout(b, spray, opts) {
+    const side = Math.round(spray.area), count = spray.count, p = spray.particle;
+    const n = opts.scatterCells === undefined ? 8 : opts.scatterCells;
+    const ratio = b.roundness / 100, spacingPct = spray.interval * p / side;
+    const {w,h} = b.tip;
+    if (![4,8].includes(n) || side > Math.min(2048, opts.maxTipSize || 2048) ||
+        side*side*n > 4*1024*1024 || w !== h || w < 8*p || !(ratio > 0 && ratio <= 1) ||
+        p*ratio < 1 || spacingPct < 1 || spacingPct > 1000 || p*Math.sqrt(count) > side/2) return;
+    let width = Math.ceil(p*Math.hypot(1,ratio));
+    width += (side-width) & 1;
+    return {side, count, p, n, ratio, spacingPct, width};
+  }
+
+  // CSP sprays place several particles per interval. Integrate a dense
+  // source alpha mask into a much smaller particle. The importer excludes
+  // reversed patterns and dynamic thickness and particle controls.
+  function fixedParticleCells(b, spray, opts = {}, single) {
+    opts = opts || {};
+    const layout = single?.layout || fixedParticleLayout(b, spray, opts);
+    if (!layout) return;
+    const {side, count, p, n, ratio, spacingPct, width} = layout;
+    const {w,h,rgba} = b.tip;
+    const angle = spray.angle * Math.PI / 180, cos = Math.cos(angle), sin = Math.sin(angle);
+    const coverage = new Float64Array(width*width);
+    const dose = single || opts.gimpPreset ? 1 : b.opacity*b.flowPct;
+    const gain = 255 * dose / spray.peak * (p/w) * (p/h) * ratio;
+    for (let y=0; y<h; y++) {
+      const v = ((y+.5)/h-.5)*p;
+      for (let x=0; x<w; x++) {
+        const a = rgba[(y*w+x)*4+3];
+        if (!a) continue;
+        const u = ((x+.5)/w-.5)*p*ratio;
+        const i = Math.floor(width/2 + u*cos - v*sin);
+        const j = Math.floor(width/2 + u*sin + v*cos);
+        coverage[j*width+i] += a*gain;
+      }
+    }
+    const mask = Uint8ClampedArray.from(coverage);
+    if (!mask.some(Boolean)) return;
+    if (single) {
+      const data = new Uint8Array(side*side), mid = (side-width)/2;
+      for (let j=0; j<count; j++) {
+        const phase = (2*j+.5)*Math.PI/count;
+        const x = mid + Math.round(single.ring*Math.cos(phase));
+        const y = mid + Math.round(single.ring*Math.sin(phase));
+        for (let row=0; row<width; row++)
+          data.set(mask.subarray(row*width,(row+1)*width),(y+row)*side+x);
+      }
+      return [{...single,tip:{w:side,h:side,data}}];
+    }
+    // Approximate a wide spray by projecting equally weighted points on a
+    // hemisphere. This gives a uniform transverse range in any direction.
+    // Opposite frames balance the centroid without mirroring the artwork.
+    const cells = [], pairs = n/2, radius = (side-width)/2;
+    for (let k=0; k<pairs; k++) {
+      for (const sign of [-1,1]) {
+        const data = new Uint8Array(side*side);
+        for (let j=0; j<count; j++) {
+          const z = (j+(k+.5)/pairs)/count, r = radius*Math.sqrt(1-z*z);
+          const phase = k*Math.PI/pairs + j*Math.PI*(3-Math.sqrt(5));
+          const left = radius + sign*Math.round(r*Math.cos(phase));
+          const top = radius + sign*Math.round(r*Math.sin(phase));
+          for (let y=0; y<width; y++) for (let x=0; x<width; x++) {
+            const i = (top+y)*side+left+x;
+            data[i] += Math.round((255-data[i])*mask[y*width+x]/255);
+          }
+        }
+        cells.push({name:(b.name || 'brush')+' #'+(cells.length+1),spacingPct,tip:{w:side,h:side,data}});
+      }
+    }
+    return cells;
+  }
+
+  // Opposite pairs of regular polygons keep each group centred. Samples
+  // on a sphere projected into the brush plane have uniform marginals
+  // on every axis. Correct the midpoint variance of the sampled heights.
+  function groupedSprayCells(b, opts, cap, scale, outline) {
+    const spread = b.scatterPct / 100, count = b.scatterCount, pitch = b.spacingPct / 100;
+    if (!(cap > 0 && cap < 1 && scale > 0 && scale <= 1 && pitch > 0 && pitch <= scale &&
+          spread >= scale && spread <= 5 && Number.isInteger(count) && count >= 2 && count <= 8)) return null;
+    const {w,h,bpp,data} = pixelsOf(b);
+    if (bpp !== 1 || w !== h || w < 8 || data.length !== w*h) return null;
+    let width = w - 2 * Math.round(w * (1-scale) / 2);
+    if (width < 4) return null;
+    // A per-tip texture may fill even the transparent corners of a
+    // procedural disk. Preserve the estimated stamp area when clipping
+    // that texture to the actual source footprint.
+    const area = m => m.reduce((a,v) => a+v, 0) / 255;
+    let shape;
+    if (outline) {
+      const tip = pixelsOf({tip:outline});
+      if (tip.bpp !== 1 || tip.w !== tip.h || tip.data.length !== tip.w*tip.h) return null;
+      const fill = area(tip.data) / (tip.w*tip.h);
+      if (!(fill > 0 && fill <= 1)) return null;
+      width += 2 * Math.round(width * (1/Math.sqrt(fill) - 1) / 2);
+      if (width > w) return null;
+      shape = util.resizeMaskArea(tip.data, tip.w, tip.h, width, width);
+    }
+    const mask = width === w ? new Uint8Array(data) : util.resizeMaskArea(data, w, h, width, width);
+    if (area(mask) < width*width*.9) return null;
+    if (shape) {
+      for (let i=0; i<mask.length; i++) mask[i] = Math.round(mask[i]*shape[i]/255);
+    }
+    const coverage = shape ? area(mask)/(w*w) : (width/w)**2;
+    const layers = count * coverage / (pitch * spread);
+    if (layers < 1 || layers > 32) return null;
+    // Distribute the optical depth over the expected number of hits.
+    const gain = -Math.expm1(Math.log1p(-cap) / layers);
+    if (gain < .05) return null;
+    const radius = w * spread / 2, side = width + 2 * Math.ceil(radius);
+    for (const n of opts.scatterCells === undefined ? [8,4] : [opts.scatterCells]) {
+      if (n !== 8 && n !== 4) continue;
+      const limit = Math.min(opts.maxTipSize || 2048, 2048, Math.floor(Math.sqrt(4 * 1024 * 1024 / n)));
+      let step = Math.round(b.spacingPct * w / side);
+      if (side > limit || step < 1) continue;
+      let size = Math.round(b.spacingPct * w / step);
+      size += (size - width) & 1;
+      // After widening the disk, the nearest integer percentage can be
+      // too large. Extra transparent space at the next lower percentage
+      // can retain the same nominal pitch without clipping the new tip.
+      if (shape && size < side && step > 1) {
+        let padded = Math.round(b.spacingPct * w / (step-1));
+        padded += (padded - width) & 1;
+        if (padded >= side && padded <= limit && padded <= side*1.1) {
+          step--;
+          size = padded;
+        }
+      }
+      if (size < side || size > limit || size > side * 1.1) size = side;
+      const rings = n / 2, cells = [];
+      for (let i = 0; i < rings; i++) {
+        const z = (i+.5) / Math.sqrt(rings*rings-.25);
+        const r = radius * Math.sqrt(1-z*z);
+        const phase = (i+.5) * Math.PI / (count*rings);
+        for (const sign of [-1,1]) {
+          const frame = new Uint8Array(size*size);
+          for (let j = 0; j < count; j++) {
+            const theta = phase + j * 2 * Math.PI / count;
+            const x0 = (size-width)/2 + sign*Math.round(r*Math.cos(theta));
+            const y0 = (size-width)/2 + sign*Math.round(r*Math.sin(theta));
+            for (let y=0; y<width; y++) for (let x=0; x<width; x++) {
+              const idx = (y0+y)*size+x0+x;
+              frame[idx] += Math.round((255-frame[idx])*gain*mask[y*width+x]/255);
+            }
+          }
+          if (!frame.some(Boolean)) return null;
+          cells.push({name:(b.name || 'brush')+' #'+(cells.length+1), spacingPct:b.spacingPct,
+            stratified:true,grouped:true,tip:{w:size,h:size,data:frame}});
+        }
+      }
+      return cells;
+    }
+    return null;
+  }
+
+  // A pipe can pick one cell at random on each impression. Use opposite
+  // offsets in pairs, with centred, equally probable samples of both axes.
+  // (2i+1)/sqrt(n²-1), with either sign, has second moment 1/3. On a
+  // one-axis brush the pipe cannot rotate the offsets with the path, so
+  // split its radial variance over both axes instead of doubling it.
+  function adobeSprayCells(b, tip, opts, pitch) {
+    if (b.source !== 'abr' || b.dualOn || b.hasTexture || tip.bpp !== 1 ||
+        b.dynamicsControlScatter !== 0 || b.dynamicsControlCount !== 0 ||
+        typeof b.scatterBothAxes !== 'boolean' || !(b.scatterPct > 0 && b.scatterPct <= 500) ||
+        b._abrSampledMainInterpolate === false || b._abrComputedMain?.interpolate === false ||
+        opts.fidelity === false || opts._limitGihFrames || opts.spacingOverride > 0 ||
+        opts.scatter !== undefined || !(pitch > 0 && pitch <= 1000)) return null;
+    const radius = Math.max(tip.w,tip.h) * b.scatterPct / 100;
+    if (radius < 2) return null;
+    const floor = b._abrSizeFloor;
+    const range = b.dynamicsControlSize === 0 && floor >= 0 && floor < 1 &&
+      b.sizeJitterPct > 0 && b.sizeJitterPct <= 100 ? (1 - floor) * b.sizeJitterPct / 100 : 0;
+    // Photoshop 27.2 measured ±36° at 10% (50% reaches full ±180° / ±π).
+    const angle = b.dynamicsControlAngle === 0 && b.angleJitterDeg > 0 && b.angleJitterDeg <= 100
+      ? Math.min(Math.PI, b.angleJitterDeg * Math.PI / 50) : 0;
+    return pairedSprayCells(b, tip, opts, pitch, radius, range, angle);
+  }
+
+  function procreateSprayCells(b, tip, opts) {
+    if (b.source !== 'procreate' || tip.bpp !== 1 || tip.w !== tip.h ||
+        opts._limitGihFrames || opts.scatter !== undefined || Math.round(b.sizePx) !== tip.w) return null;
+    const pc = isNode ? require('./procreate.js') : root.BC.procreate;
+    const step = pc.sparseLateralPitchPx(b, opts);
+    if (!step) return null;
+    // iPad lateral displacement is concentrated near the path (RMS R/√6).
+    // The paired frames below sample a uniform interval (RMS r/√3).
+    // Preserve the total squared offset, not a full interval on each axis.
+    const radius = b.sizePx * b.scatterPct / 100 / Math.SQRT2;
+    if (radius < 2) return null;
+    const cells = pairedSprayCells(b, tip, opts, 100*step/tip.w, radius, 0, 0);
+    if (cells) for (const cell of cells) cell.pitchPx = step;
+    return cells;
+  }
+
+  function pairedSprayCells(b, tip, opts, pitch, radius, range, angle) {
+    const {w,h,data} = tip, d = Math.max(w,h);
+    for (const n of opts.scatterCells === undefined ? [8,4] : [opts.scatterCells]) {
+      if (n !== 8 && n !== 4) continue;
+      const pairs = n / 2, unit = radius / Math.sqrt((n * n - 1) * (b.scatterBothAxes ? 1 : 2));
+      // Opposite positions get the same diameter to keep their mass
+      // centred. Interleave the diameters so size does not grow with radius.
+      const draws = [];
+      let side = d;
+      for (let i = 0; i < pairs; i++) {
+        const dx = Math.round((2*i+1) * unit);
+        const dy = (i%2 ? -1 : 1) * Math.round((2*(i^1)+1) * unit);
+        const index = i%2 ? pairs-i : i;
+        const fraction = .5 + (index + .5 - pairs/2) / Math.sqrt(pairs*pairs-1);
+        const scale = 1 - range * fraction;
+        const sw = w - 2 * Math.round(w * (1 - scale) / 2);
+        const sh = h - 2 * Math.round(h * (1 - scale) / 2);
+        if (sw < 1 || sh < 1) break;
+        const turn = angle * (2*i+1) / Math.sqrt(n*n-1);
+        const cos = Math.cos(turn), sin = Math.sin(turn);
+        const reachX = angle ? Math.ceil(Math.abs(cos)*sw + Math.abs(sin)*sh) + 2 : sw;
+        const reachY = angle ? Math.ceil(Math.abs(sin)*sw + Math.abs(cos)*sh) + 2 : sh;
+        side = Math.max(side, reachX + 2*dx, reachY + 2*Math.abs(dy));
+        draws.push({dx,dy,sw,sh,cos,sin});
+      }
+      const cap = Math.min(opts.maxTipSize || 2048, 2048, Math.floor(Math.sqrt(4 * 1024 * 1024 / n)));
+      if (draws.length !== pairs || side > cap || pitch*d < side) continue;
+      // Where possible let the extra transparent margin absorb the
+      // rounding error of GIMP's integer spacing, preserving physical pitch.
+      const nearest = Math.floor(pitch*d/side);
+      const exact = Math.round(pitch*d/nearest);
+      if (exact <= cap && exact <= side * 1.25) side = Math.max(side,exact);
+      const cw = side - ((side - w) & 1), ch = side - ((side - h) & 1);
+      const cells = [];
+      for (const {dx,dy,sw,sh,cos,sin} of draws) {
+        const mask = sw===w && sh===h ? data : util.resizeMaskArea(data,w,h,sw,sh);
+        const pixel = (x,y) => x>=0 && x<sw && y>=0 && y<sh ? mask[y*sw+x] : 0;
+        for (const sign of [-1,1]) {
+          const frame = new Uint8Array(cw * ch);
+          const mx=(cw-1)/2+sign*dx, my=(ch-1)/2+sign*dy;
+          if (!angle) {
+            const left = mx-(sw-1)/2, top = my-(sh-1)/2;
+            for (let j=0;j<sh;j++) frame.set(mask.subarray(j*sw,(j+1)*sw),(top+j)*cw+left);
+          } else {
+            const reach = Math.ceil(Math.hypot(sw,sh)/2)+1;
+            for (let y=Math.max(0,Math.floor(my-reach));y<=Math.min(ch-1,my+reach);y++) {
+              for (let x=Math.max(0,Math.floor(mx-reach));x<=Math.min(cw-1,mx+reach);x++) {
+                const u=(sw-1)/2+cos*(x-mx)+sign*sin*(y-my);
+                const v=(sh-1)/2-sign*sin*(x-mx)+cos*(y-my);
+                const ix=Math.floor(u),iy=Math.floor(v), fx=u-ix,fy=v-iy;
+                const above=pixel(ix,iy)*(1-fx)+pixel(ix+1,iy)*fx;
+                const below=pixel(ix,iy+1)*(1-fx)+pixel(ix+1,iy+1)*fx;
+                frame[y*cw+x]=Math.round(above*(1-fy)+below*fy);
+              }
+            }
+          }
+          if (!frame.some(Boolean)) return null;
+          cells.push({name:(b.name || 'brush') + ' #' + (cells.length+1),spacingPct:b.spacingPct,
+            stratified:true,sizeVariation:range>0,angleVariation:angle>0,tip:{w:cw,h:ch,data:frame}});
+        }
+      }
+      return cells;
+    }
+    return null;
   }
 
   /* 【第189轮】把一个笔尖拆成 N 个「偏移副本」当 pipe 的 cell，用 sel0:random 在落笔时
@@ -503,12 +1281,14 @@
      代价：GIMP 里这支笔刷的显示尺寸会变成放大后的画布（GIMP 按 cell 尺寸当笔刷尺寸），
      所以半径上限压在笔尖的 0.5 倍，避免糊成一大团。
      偏移用确定性伪随机：同一支笔刷每次导出结果一致，测试才能断言。 */
-  function scatterCells(brush, opts) {
+  function scatterCells(brush, opts, pitch = brush.spacingPct) {
     opts = opts || {};
     const tip = pixelsOf(brush);
     const w = tip.w, h = tip.h;
     const pct = Number(brush.scatterPct);
     if (!(pct > 0) || !(w > 0 && h > 0)) return null;
+    const spray = adobeSprayCells(brush, tip, opts, pitch) || procreateSprayCells(brush, tip, opts);
+    if (spray) return spray;
     const n = Math.max(2, Math.min(8, Math.round(opts.scatterCells || 4)));
     const ratio = Math.min(0.5, (pct / 100) * 0.5);
     const r = Math.max(1, Math.round(Math.max(w, h) * ratio));
@@ -543,7 +1323,98 @@
     return cells;
   }
 
-  const api = { isGbr, parseGbr, parseGih, writeGbr, writeGih, patchGihSpacing, scatterCells, resourceName, writeToolPreset, pairTools, applyToolPreset };
+  // Keep the parity of both axes so the ink centre cannot move by half
+  // a pixel between neighbouring size levels.
+  function centeredMask(data, w, h, scale) {
+    const x = Math.round(w * (1 - scale) / 2), y = Math.round(h * (1 - scale) / 2);
+    if (!x && !y) return data;
+    const sw = w - 2 * x, sh = h - 2 * y;
+    const mask = new Uint8Array(w * h);
+    if (sw > 0 && sh > 0 && scale > 0) {
+      const small = util.resizeMaskArea(data, w, h, sw, sh);
+      for (let row = 0; row < sh; row++) mask.set(small.subarray(row * sw, (row + 1) * sw), (row + y) * w + x);
+    }
+    return mask;
+  }
+
+  // BRU f36 enables pressure size, f50 is the minimum diameter fraction,
+  // and f138 sets the influence. Only map the full linear range. Keep
+  // the canvas fixed because GIMP sizes each frame to the brush diameter.
+  function pressureCells(brush, opts) {
+    const ratio = brush.minSizeRatio;
+    if (brush.source !== 'bru' || brush.pressureSize !== true || brush.pressure === false ||
+        opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off') ||
+        brush.bruPressureSizeInfluence !== 100 || !(ratio > 0 && ratio < 1) ||
+        brush.scatterOn || brush.dualOn || brush._rawGbrBpp === 4) return null;
+    const { w, h, data } = pixelsOf(brush);
+    const range = Math.max(w, h) * (1 - ratio);
+    const count = w * h <= 512 * 512 && range >= 14 ? 8 : 4;
+    if (w * h * count > 4 * 1024 * 1024 || Math.min(w, h) * ratio < 1 || range < 6) return null;
+    const cells = [];
+    for (let i = 0; i < count; i++) {
+      const scale = ratio + (1 - ratio) * i / (count - 1);
+      const mask = centeredMask(data, w, h, scale);
+      if (!mask.some(Boolean)) return null;
+      cells.push({name:(brush.name || 'brush') + ' #' + (i + 1), spacingPct:brush.spacingPct,
+        tip:{w,h,data:mask}});
+    }
+    return cells;
+  }
+
+  // GIMP 3, Animated Brushes: angular rank zero is up, then clockwise.
+  // A horizontal stroke uses rank N/4, so it must receive the original
+  // rightward stamp including its fixed angle and mirrors.
+  function angularCells(brush, opts) {
+    const follows = brush.source === 'procreate'
+      ? brush.bruRotationMode === 1 && brush._params?.shapeRotation === 1
+      : brush.source === 'abr' && brush.bruRotationMode !== 0 &&
+        // Photoshop 2026 direction is 7. Keep the existing IR alias 6.
+        (brush.dynamicsControlAngle === 7 || brush.dynamicsControlAngle === 6);
+    if (!follows || brush.angleFollowStroke === false || brush.angleJitterDeg ||
+        brush.flipXJitter || brush.flipYJitter || brush.scatterOn || brush.dualOn ||
+        !(brush.spacingPct > 0 && brush.spacingPct <= 100) ||
+        brush._abrSampledMainInterpolate === false || brush._rawGbrBpp === 4) return null;
+    const { w, h, data } = pixelsOf(brush), size = Math.max(w, h);
+    const cx = (w - 1) / 2, cy = (h - 1) / 2;
+    // Pad to the rotating ink bounds, not just the current frame. Keep
+    // centres aligned and avoid expanding a stamp with transparent corners.
+    let radius2 = 0;
+    for (let i = 0; i < data.length; i++) {
+      if (!data[i]) continue;
+      const x = Math.abs(i % w - cx) + .5, y = Math.abs(Math.floor(i / w) - cy) + .5;
+      radius2 = Math.max(radius2, x * x + y * y);
+    }
+    let side = Math.max(size, Math.ceil(2 * Math.sqrt(radius2)));
+    side += (side - size) & 1;
+    // Limit an automatic pipe to 4 MiB of uncompressed grey masks.
+    const count = side <= 512 ? 16 : 8;
+    if (!radius2 || side > (opts.maxTipSize || 2048) || side * side * count > 4 * 1024 * 1024) return null;
+    const spacingPct = brush.spacingPct * size / side;
+    if (spacingPct < .5 || (opts.spacingOverride > 0 && size !== side)) return null;
+    const mid = (side - 1) / 2;
+    const pixel = (x,y) => x >= 0 && y >= 0 && x < w && y < h ? data[y * w + x] : 0;
+    const cells = [];
+    for (let i = 0; i < count; i++) {
+      const radians = (i / count - .25) * 2 * Math.PI;
+      const cos = Math.cos(radians), sin = Math.sin(radians);
+      const mask = new Uint8Array(side * side);
+      for (let y = 0; y < side; y++) for (let x = 0; x < side; x++) {
+        const u = cx + cos * (x - mid) + sin * (y - mid);
+        const v = cy - sin * (x - mid) + cos * (y - mid);
+        const left = Math.floor(u), top = Math.floor(v);
+        const fx = u - left, fy = v - top;
+        const a = pixel(left, top) * (1 - fx) + pixel(left + 1, top) * fx;
+        const b = pixel(left, top + 1) * (1 - fx) + pixel(left + 1, top + 1) * fx;
+        mask[y * side + x] = Math.round(a * (1 - fy) + b * fy);
+      }
+      if (!mask.some(Boolean)) return null;
+      cells.push({name:(brush.name || 'brush') + ' #' + (i + 1), spacingPct,
+        tip:{w:side,h:side,data:mask}});
+    }
+    return cells;
+  }
+
+  const api = { parseGdyn, writeGdyn, isGbr, parseGbr, parseGih, writeGbr, writeGih, writtenFrame, patchGihSpacing, patchToolSpacing, scatterCells, groupedSprayCells, fixedParticleGroup, fixedSpraySettings, fixedParticleCells, sparseSprayCells, angularCells, pressureCells, resourceName, sparseStampSettings, writeToolPreset, pairTools, applyToolPreset, rollerOpacityMask, strokeOpacityMask, strokeOpacityGain, grainOpacityMask, scatterDoseMask, sizeJitterMask };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { gimp: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

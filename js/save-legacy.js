@@ -168,17 +168,28 @@
   async function saveViaAndroid(name, bytes, mime, onChunk) {
     var BN = window.BrushNative;
     if (!BN) return null;
+    function nativeError(fallback) {
+      try {
+        if (typeof BN.lastSaveError === 'function') {
+          var detail = String(BN.lastSaveError() || '').trim();
+          if (detail) return 'ERROR: ' + detail;
+        }
+      } catch (ignored) { }
+      return 'ERROR: ' + fallback;
+    }
     try {
       if (typeof BN.beginFile === 'function') {
         if (!BN.beginFile(name, mime || 'application/octet-stream')) {
+          var beginErr = nativeError('beginFile');
           if (typeof BN.abortFile === 'function') BN.abortFile();
-          return 'ERROR: beginFile';
+          return beginErr;
         }
         var CHUNK = 700000;
         for (var off = 0; off < bytes.length; off += CHUNK) {
           if (!BN.appendChunk(base64FromBytes(bytes.subarray(off, off + CHUNK)))) {
+            var chunkErr = nativeError('appendChunk');
             if (typeof BN.abortFile === 'function') BN.abortFile();
-            return 'ERROR: appendChunk';
+            return chunkErr;
           }
           if (onChunk) onChunk(Math.min(1, (off + CHUNK) / bytes.length));
           await sleep(0);
@@ -203,12 +214,22 @@
     prepareDownload: prepareDownload,
     releaseDownloads: releaseDownloads,
     prepareShare: prepareShare,
-    /* 供「结果文件」面板在真实点按手势里重试下载：手机浏览器只肯在用户手势内接受下载，
-       自动触发的那次经常被拦（夸克等）。 */
+    /* 供「结果文件」面板在真实点按手势里重试下载：复用 prepareDownload(file).url 避免重复分配大 Blob。 */
     downloadOne: function (file) {
       if (!file || !file.data || !file.data.length) return false;
-      var link = downloadLinks.get(file);
-      downloadFile(link ? link.name : file.name, file.data, mimeFor(file.name));
+      var hadPrepared = downloadLinks.has(file);
+      var info = prepareDownload(file);
+      if (!info) return false;
+      clickAnchor(info.url, info.name);
+      if (!hadPrepared) {
+        var url = info.url;
+        setTimeout(function () {
+          try {
+            if (downloadLinks.get(file) === info) downloadLinks.delete(file);
+            URL.revokeObjectURL(url);
+          } catch (e) { /* ignore */ }
+        }, 180000);
+      }
       return true;
     },
     openOne: function (file) {
@@ -277,10 +298,40 @@
         var dir = window.BrushDesktop.getOutputFolder ? await window.BrushDesktop.getOutputFolder() : null;
         if (!dir) dir = await window.BrushDesktop.chooseFolder();
         if (!dir) return null;
+        var hasStreamSession = typeof window.BrushDesktop.writeBegin === 'function' &&
+          typeof window.BrushDesktop.writeChunk === 'function' &&
+          typeof window.BrushDesktop.writeCommit === 'function';
         for (i = 0; i < files.length; i++) {
           progress(i / files.length, '正在写入 ' + (i + 1) + '/' + files.length + '：' + files[i].name);
           var bytes = files[i].data;
-          if (typeof window.BrushDesktop.writeFileBytes === 'function') {
+          if (hasStreamSession) {
+            var started = await window.BrushDesktop.writeBegin(dir, files[i].name);
+            if (!started || !started.ok || !started.sessionId) {
+              throw new Error(String((started && started.error) || '文件写入未开始'));
+            }
+            var sessionId = started.sessionId;
+            var committed = false;
+            try {
+              var SCHUNK = 1024 * 1024;
+              for (var soff = 0; soff < bytes.length; soff += SCHUNK) {
+                var chunkRes = await window.BrushDesktop.writeChunk(sessionId, bytes.subarray(soff, soff + SCHUNK));
+                if (!chunkRes || !chunkRes.ok) {
+                  throw new Error(String((chunkRes && chunkRes.error) || '文件写入未完成'));
+                }
+                progress((i + Math.min(1, (soff + SCHUNK) / Math.max(1, bytes.length))) / files.length, '正在写入：' + files[i].name);
+                await sleep(0);
+              }
+              var commitRes = await window.BrushDesktop.writeCommit(sessionId);
+              if (!commitRes || !commitRes.ok) {
+                throw new Error(String((commitRes && commitRes.error) || '文件提交失败'));
+              }
+              committed = true;
+            } finally {
+              if (!committed && typeof window.BrushDesktop.writeAbort === 'function') {
+                try { await window.BrushDesktop.writeAbort(sessionId); } catch (ignored) { }
+              }
+            }
+          } else if (typeof window.BrushDesktop.writeFileBytes === 'function') {
             var CHUNK = 1024 * 1024;
             for (var off = 0; off < bytes.length || off === 0; off += CHUNK) {
               var w = await window.BrushDesktop.writeFileBytes(dir, files[i].name, bytes.subarray(off, off + CHUNK), off > 0, off + CHUNK >= bytes.length);

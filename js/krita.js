@@ -31,6 +31,13 @@
   // Krita may keep ColorRate while the user has switched engines. Pixel
   // and Spray do not consume the Color Smudge engine's Color Rate option.
   function dormantSmudgeEngine(id) { return id === 'paintbrush' || id === 'spraybrush'; }
+  // Pixel Build-up paints at full flow. A stored Wash level of zero
+  // must not turn a visible preset into a blank brush in another engine.
+  function dormantPixelFlow(brush, opts) {
+    const saved = brush?._rawParsedFlags?.dormantFlow;
+    return brush?.source === 'krita' && brush.paintop === 'paintbrush' &&
+      Number.isFinite(saved) && brush.flowPct === saved && opts?.flowPct === undefined;
+  }
   function colorRateForKritaWrite(brush) {
     const stored = brush._rawParsedFlags?.dormantColorRate;
     if (brush.source === 'krita' && !brush.smudgeOn && dormantSmudgeEngine(brush.paintop) && Number.isFinite(stored)) return stored;
@@ -165,6 +172,26 @@
     return {w:g.w, h:g.h, mask};
   }
 
+  // A full dab minus a white-backed black pattern retains the pattern's
+  // alpha. Keep the source RGBA for native export and apply Invert later.
+  function subtractCoverage(brush) {
+    const flags = brush._rawParsedFlags, g = brush._grainRgba;
+    const cutoff = flags?.gradedSubtractAlpha || flags?.tiledSubtractAlpha;
+    if (!brush.hasTexture || (!flags?.neutralSubtractTexture && !cutoff) ||
+        !g || g.rgba?.length !== g.w * g.h * 4) return null;
+    const gray = new Uint8Array(g.w * g.h);
+    let varies = false;
+    for (let i = 0; i < gray.length; i++) {
+      const p = i * 4, a = g.rgba[p+3];
+      // Do not reinterpret an opaque or replacement colour image as an
+      // alpha mask. The verified rectangular cutoff case includes luma.
+      if (!flags.tiledSubtractAlpha && a && (g.rgba[p] || g.rgba[p+1] || g.rgba[p+2])) return null;
+      gray[i] = cutoff ? fullSubtractLevel(g.rgba, p) : a;
+      if (gray[i] !== gray[0]) varies = true;
+    }
+    return varies ? gray : null;
+  }
+
   function tiledSubtractSide(g) {
     if (!g || !(g.w > 0) || !(g.h > 0) || g.w === g.h || g.rgba?.length !== g.w * g.h * 4) return 0;
     const side = Math.max(g.w, g.h);
@@ -252,6 +279,9 @@
     const spikes = spikesAttr !== null && /^\+?\d+$/.test(spikesAttr.trim()) ? Number(spikesAttr) : NaN;
     const maskSpikes = knownMaskShape && (knownMaskGenerator || generator === null || generator === 'default') &&
       validMaskSpikes(spikes) && spikes !== 2 ? spikes : undefined;
+    const hfade = spacingAttr(maskAttrs, 'hfade'), vfade = spacingAttr(maskAttrs, 'vfade');
+    const radialFade = generator === 'gauss' && maskType === 'circle' && spikes === 2 &&
+      hfade?.trim() && vfade?.trim() && Number(hfade) === Number(vfade) ? Number(hfade) : undefined;
     const edgeFlag = spacingAttr(maskAttrs, 'antialiasEdges');
     // KisMaskGenerator::fromXML defaults to off for an omitted edge flag
     // on its known generators; unknown generators take a different fallback.
@@ -268,13 +298,12 @@
       randomness: attr(attrs, 'randomness'),
       type: attr(maskAttrs, 'type') || attr(attrs, 'type'),
       maskType: knownMaskGenerator || maskSpikes !== undefined ? maskType : attr(maskAttrs, 'type'),
-      maskGenerator: knownMaskGenerator ? {id:generator, softnessCurve} : undefined,
+      maskGenerator: knownMaskGenerator ? {id:generator, softnessCurve, radialFade} : undefined,
       maskSpikes,
       brushType: spacingAttr(attrs, 'type'),
       diameter: spacingAttr(maskAttrs, 'diameter'),
       ratio: spacingAttr(maskAttrs, 'ratio'),
-      hfade: spacingAttr(maskAttrs, 'hfade'),
-      vfade: spacingAttr(maskAttrs, 'vfade'),
+      hfade, vfade,
       maskAntialiasEdges: knownEdgeFlag ? edgeFlag?.trim() === '1' : undefined,
       filename: attr(attrs, 'filename') || attr(maskAttrs, 'filename'),
       scale: spacingAttr(attrs, 'scale'),
@@ -293,12 +322,12 @@
     return bd.hfade && bd.hfade.trim() && Number.isFinite(Number(bd.hfade)) ? 'mask' : 'unmapped';
   }
 
-  function bundleHardnessMode(brush, opts) {
+  function bundleHardnessMode(brush, opts, source = brush) {
     if (brush._rawXml && (!opts || (opts.fidelity !== false && !opts.forceRebuild))) {
       return definitionHardnessMode(parseBrushDefinition(paramOf(brush._rawXml, 'brush_definition')));
     }
-    // makeKritaBundle 会先把带副笔尖的双笔合成图像，哪怕主笔没有采样图。
-    return brush.tip || (brush.dualOn && brush.dualTip) ? 'image' : 'mask';
+    // Independent masking retains the procedural main brush; static baking replaces it with a PNG.
+    return brush.tip || (brush.dualOn && brush.dualTip && !abrMask(brush, opts, source)) ? 'image' : 'mask';
   }
 
   // 只把可逆的单传感器、两个端点还原成标量。复合/非线性曲线留给原始 XML，
@@ -308,9 +337,11 @@
     const sensor = params[key + 'Sensor'];
     const enabled = params[key + 'UseCurve'];
     if (!sensor || (enabled && !/^(true|1)$/i.test(enabled.text))) return null;
-    const id = /<params\b[^>]*\bid="(pressure|fuzzy|fuzzystroke)"/.exec(sensor.raw);
+    const id = /<params\b[^>]*\bid="(pressure|fuzzy|fuzzystroke|drawingangle|ascension|declination)"/.exec(sensor.raw);
     const data = /<curve>([^<]*)<\/curve>/.exec(sensor.raw);
     if (!id || !data || /<ChildSensor\b/.test(sensor.raw)) return null;
+    if ((id[1] === 'drawingangle' || id[1] === 'ascension') && key !== 'Rotation') return null;
+    if (id[1] === 'declination' && key !== 'Size' && key !== 'Opacity') return null;
     const common = params[key + 'commonCurve'], same = params[key + 'UseSameCurve'];
     const text = common && (!same || /^(true|1)$/i.test(same.text)) ? common.text : data[1];
     const pts = text.trim().replace(/;$/, '').split(';').map(s => s.split(','));
@@ -346,7 +377,8 @@
       if (!raw.includes('<curve>') && params['Custom' + key] && enabled('Custom' + key)) text = value('Curve' + key);
       if (same && params[key + 'commonCurve']) text = value(key + 'commonCurve');
       const pairs = String(text || '0,0;1,1;').trim().replace(/;$/, '').split(';').map(row => row.split(','));
-      if (pairs.every(p => p.length === 2 && p[0].trim() && p[1].trim())) {
+      if (pairs.every(p => (p.length === 2 || (p.length === 3 && p[2] === 'is_corner')) &&
+          p[0].trim() && p[1].trim())) {
         const curve = sanitizeCurvePoints(pairs);
         if (active) pts = curve;
         if (same && curve) shared = curvePointsText(curve);
@@ -361,31 +393,167 @@
     };
   }
 
+  // Pixel Fuzzy (Dab) and Fuzzy Stroke use different clocks. Only a linear
+  // per-dab curve has a scalar equivalent in the shared brush model.
+  function readTipJitter(params, size, opacityInfo) {
+    const out = {};
+    // Pixel Mirror is one option with two axis switches. Accept the explicit
+    // identity curve in Block_textured_1 and the shared curve with an empty
+    // Fuzzy sensor in j)_WaterC_Flat_Decay_Tilt. A pressure mix, custom
+    // response or per-stroke sensor is not a random mirror on every dab.
+    const enabled = key => /^(true|1)$/i.test(params[key]?.text || '');
+    if (enabled('PressureMirror') && enabled('MirrorUseCurve') &&
+        Number(params.MirrorValue?.text) === 1) {
+      const sensor = linearSensor(params, 'Mirror');
+      const shared = enabled('MirrorUseSameCurve') && params.MirrorcommonCurve?.text === '0,0;1,1;' &&
+        /<params\s+id="fuzzy"\s*\/>/.test(params.MirrorSensor?.raw || '');
+      if (shared || (sensor?.id === 'fuzzy' && sensor.start === 0 && sensor.end === 1)) {
+        if (enabled('HorizontalMirrorEnabled')) out.flipXJitter = true;
+        if (enabled('VerticalMirrorEnabled')) out.flipYJitter = true;
+      }
+    }
+    const rotation = linearSensor(params, 'Rotation');
+    const strength = Number(params.RotationValue?.text ?? 1);
+    if (/^(true|1)$/i.test(params.PressureRotation?.text || '') && strength > 0 && strength <= 1) {
+      const identity = s => s?.start === 0 && s.end === 1;
+      const line = s => identity(s) && s.id === 'drawingangle' &&
+        !/\b(?:lockedAngleMode|angleOffset)\s*=\s*["'](?!0["'])/.test(params.RotationSensor.raw);
+      if (identity(rotation) && rotation.id === 'fuzzy') out.angleJitterDeg = strength * 180;
+      if (line(rotation) && strength === 1) out.dynamicsControlAngle = 6;
+      if (identity(rotation) && rotation.id === 'ascension' && strength === 1) {
+        out.shapeAzimuth = true;
+        out.bruRotationMode = 5;
+      }
+      // Recognize only a pair of independent, linear per-dab sensors. A
+      // locked heading, a pressure child or a shared custom curve is distinct.
+      if (!rotation && params.RotationSensor) {
+        const group = pixelSensorInfo(params, 'Rotation', true);
+        if (group.list && !group.same && group.nodes.length === 2) {
+          const sensors = group.nodes.map(child => linearSensor({
+            RotationSensor:{raw:child.replace(/ChildSensor/g, 'params')},
+            RotationUseCurve:params.RotationUseCurve
+          }, 'Rotation'));
+          if (sensors.some(line) && sensors.some(s => identity(s) && s.id === 'fuzzy')) {
+            out.angleJitterDeg = strength * 180;
+            out.dynamicsControlAngle = 6;
+          } else if (sensors.some(s => identity(s) && s.id === 'ascension')) {
+            out.shapeAzimuth = true;
+            out.bruRotationMode = 5;
+            const fz = sensors.find(s => s && s.id === 'fuzzy');
+            if (fz && fz.end > fz.start) out.angleJitterDeg = clamp((fz.end - fz.start) * 180, 0, 180);
+          }
+        }
+      }
+    }
+    const readAxisSensor = (info, key, targetId) => {
+      if (!info?.other || info.strength !== 1) return null;
+      const single = linearSensor(params, key);
+      if (single?.id === targetId) return single;
+      if (info.list && !info.same && Number(params[key + 'curveMode']?.text ?? 0) === 0) {
+        for (const node of info.nodes) {
+          const s = linearSensor({ [key + 'Sensor']: { raw: node.replace(/ChildSensor/g, 'params') } }, key);
+          if (s?.id === targetId) return s;
+        }
+      }
+      return null;
+    };
+    if (size?.other && size.strength === 1) {
+      let range = linearSensor(params, 'Size');
+      // With separate pressure and random curves Krita multiplies their
+      // responses. Do not read a shared curve, stroke random or speed as size jitter.
+      if (size.list && !size.same && size.pressure && size.nodes.length === 2 &&
+          Number(params.SizecurveMode?.text ?? 0) === 0) {
+        const other = size.nodes.find(node => node !== size.pressure);
+        if (other) range = linearSensor({SizeSensor:{raw:other.replace(/ChildSensor/g, 'params')}}, 'Size');
+      }
+      if (range?.id === 'fuzzy' && range.start < 1 && range.end === 1)
+        out.sizeJitterPct = (1 - range.start) * 100;
+      const declSz = readAxisSensor(size, 'Size', 'declination');
+      if (declSz && declSz.start < 1 && declSz.end === 1) out.tiltSizeDyn = clamp(1 - declSz.start, 0, 1);
+    }
+    const fuzzyOp = readAxisSensor(opacityInfo, 'Opacity', 'fuzzy');
+    if (fuzzyOp && fuzzyOp.start < 1 && fuzzyOp.end === 1)
+      out.opacityJitterPct = clamp((1 - fuzzyOp.start) * 100, 0, 100);
+    const declOp = readAxisSensor(opacityInfo, 'Opacity', 'declination');
+    if (declOp && declOp.start < 1 && declOp.end === 1) out.tiltOpacityDyn = clamp(1 - declOp.start, 0, 1);
+    return out;
+  }
+
   function readColorJitter(params) {
     const out = {};
     const clocks = {}, scopes = new Set();
     let strongest = 0;
+    const PRESSURE_FIELDS = { h: 'colorPressureHue', s: 'colorPressureSaturation', v: 'colorPressureBrightness', Mix: 'colorPressureSecondary' };
     for (const [key, field] of COLOR_AXES) {
       const flag = params['Pressure' + key], strength = params[key + 'Value'];
       if (!flag || !/^(true|1)$/i.test(flag.text)) continue;
-      const s = linearSensor(params, key);
-      if (!s || s.id === 'pressure' || (strength && Number(strength.text) !== 1)) continue;
-      const perTip = s.id === 'fuzzy';
-      if (key === 'Mix') {
-        const type = params['ColorSource/Type'];
-        if ((type && type.text !== 'plain') || s.end !== 1) continue;
-      } else if (Math.abs(s.start + s.end - 1) > 0.000002) continue;
-      if (s.start >= s.end) continue;
-      const amount = s.end - s.start;
-      clocks[field] = perTip;
-      scopes.add(perTip);
-      out.colorDynamicsOn = true;
-      out[field] = amount;
-      // Single-clock destinations retain the amplitude of every readable axis,
-      // while choosing the scope of the strongest axis (tie: per dab).
-      if (amount > strongest + 0.000001 || (Math.abs(amount - strongest) <= 0.000001 && (perTip || !strongest))) {
-        strongest = amount;
-        out.colorPerTip = perTip;
+      if (strength && Number(strength.text) !== 1) continue;
+      const single = linearSensor(params, key);
+      const list = [];
+      if (single) list.push(single);
+      else if (params[key + 'Sensor']) {
+        const group = pixelSensorInfo(params, key, true);
+        if (group.list && !group.same) {
+          for (const node of group.nodes) {
+            const sub = linearSensor({ [key + 'Sensor']: { raw: node.replace(/ChildSensor/g, 'params') }, [key + 'UseCurve']: params[key + 'UseCurve'] }, key);
+            if (sub) list.push(sub);
+          }
+        }
+      }
+      // Recover the effective amounts of a centered multiplicative pair.
+      // An unrelated native curve must not be recentered or counted twice.
+      if ((key === 's' || key === 'v') && list.length === 2 &&
+          Number(params[key + 'curveMode']?.text ?? 0) === 0) {
+        const fuzzy = list.find(s => s.id === 'fuzzy' || s.id === 'fuzzystroke');
+        const pressure = list.find(s => s.id === 'pressure');
+        if (pressure && fuzzy?.end === 1 && fuzzy.start < 1) {
+          const center = (1 + fuzzy.start) / 2;
+          if (Math.abs(pressure.start * center - 0.5) < 0.000002) {
+            pressure.start = 0.5;
+            pressure.end *= center;
+            const span = 1 - fuzzy.start;
+            fuzzy.start = (1 - span) / 2;
+            fuzzy.end = (1 + span) / 2;
+          }
+        }
+      }
+      for (const s of list) {
+        if (s.id === 'pressure') {
+          if (key === 'Mix') {
+            const type = params['ColorSource/Type'];
+            if (!type || type.text === 'plain') {
+              // Mix 为前景权重。旧预设的上升曲线在高压时回到前景色。
+              const reversed = s.end === 1 && s.start < 1 - 0.001;
+              if (reversed || (s.start === 1 && s.end < 1 - 0.001)) {
+                out.colorPressureOn = true;
+                out[PRESSURE_FIELDS[key]] = Math.abs(s.end - s.start);
+                if (reversed) out.colorPressureSecondaryReversed = true;
+              }
+            }
+          } else if (Math.abs(s.start - 0.5) < 0.02 && s.end > s.start + 0.001) {
+            out.colorPressureOn = true;
+            out[PRESSURE_FIELDS[key]] = clamp((s.end - 0.5) * 2, 0, 1);
+          }
+          continue;
+        }
+        if (s.id !== 'fuzzy' && s.id !== 'fuzzystroke') continue;
+        const perTip = s.id === 'fuzzy';
+        if (key === 'Mix') {
+          const type = params['ColorSource/Type'];
+          if ((type && type.text !== 'plain') || s.end !== 1) continue;
+        } else if (Math.abs(s.start + s.end - 1) > 0.000002) continue;
+        if (s.start >= s.end) continue;
+        const amount = s.end - s.start;
+        clocks[field] = perTip;
+        scopes.add(perTip);
+        out.colorDynamicsOn = true;
+        out[field] = amount;
+        // Single-clock destinations retain the amplitude of every readable axis,
+        // while choosing the scope of the strongest axis (tie: per dab).
+        if (amount > strongest + 0.000001 || (Math.abs(amount - strongest) <= 0.000001 && (perTip || !strongest))) {
+          strongest = amount;
+          out.colorPerTip = perTip;
+        }
       }
     }
     if (scopes.size > 1) out._kritaColorClocks = { perTip: out.colorPerTip, fields: clocks };
@@ -396,6 +564,109 @@
   // Only the definition and that role's own requiredBrushFile identify it.
   const MASK_PREFIX = 'MaskingBrush/Preset/';
   const MAX_SAVED_TIP = 16 * 1024 * 1024, MAX_SAVED_TIPS = 64 * 1024 * 1024;
+  function abrTexture(brush, opts) {
+    if (brush.source !== 'abr' || !brush._rawPreset || !brush.hasTexture || !brush._patternPixels?.data?.length ||
+        opts?.fidelity === false || opts?.noTextureBake === true) return undefined;
+    return ir?.abrTextureToKrita(brush.textureBlendMode);
+  }
+  function readTextureMode(params) {
+    const mode = params['Texture/Pattern/TexturingMode']?.text;
+    const soft = params['Texture/Pattern/UseSoftTexturing']?.text;
+    if ((soft !== 'true' && !(soft === 'false' && (mode === '14' || mode === '15'))) ||
+        params['Texture/Strength/UseCurve']?.text !== 'false') return undefined;
+    return ir?.kritaTextureToAbr(mode);
+  }
+  function abrMask(brush, opts, source = brush) {
+    const d = brush.dualBrush, tip = brush.dualTip;
+    if (brush.source !== 'abr' || !brush._rawPreset || !brush.dualOn ||
+        !d?._abrNativeSampledDiameter || !d.enabled || !tip || brush.dualSubBrush ||
+        opts?.fidelity === false || opts?.dualBake === false || opts?.noDualBake ||
+        opts?.bakeDualBlendLegacy || opts?.dualBakeGuard === false) return null;
+    const scatter = d.useScatter ? d.scatterPct : 0;
+    const ratio = d.diameter / brush.sizePx;
+    const op = ir?.DUAL_BLEND?.toKritaMask(brush.dualBlendMode);
+    // With an oversized Overlay mask a static centre crop can nearly erase
+    // a flat bristle. Keep the geometric approximation, paper and mask separate.
+    const bristle = !brush.tip && brush.className === 'dBrush' && brush.bristle?.shape === 5 &&
+      brush.bristle.physics && brush.hardness === brush.bristle.stiffness &&
+      brush.hasTexture && brush.textureBlendMode === 'Hght' && !!brush._patternPixels?.data?.length &&
+      op === 'overlay' && ratio >= 1 && !scatter && d.count === 1 && d.spacing >= 2;
+    // Masking forces Wash. A Photoshop Rpt flag has no transferable timing
+    // data. Never reinterpret a user change to the accumulation setting.
+    if (!op || d.blend !== brush.dualBlendMode || (brush.buildUp && !brush._rawNormalized?.buildUp) ||
+        (!brush.tip && !bristle && (!brush._abrComputedMain || brush.hasTexture || brush.sizePx > 4000)) ||
+        (d.useScatter && (!Number.isInteger(d.count) || d.count < 1 || d.count > 16 || d.countJitterPct || d._abrScatterControl)) ||
+        brush._abrSampledDualInterpolate === false ||
+        d.flipX || d.flipY || !(d.roundness >= 5 && d.roundness <= 100) || !Number.isFinite(d.angle ?? 0) ||
+        !(d.spacing >= 1 && d.spacing <= 1000 && scatter >= 0 && scatter <= 1000) ||
+        !(ratio > 0 && ratio <= 10 && d.diameter <= 5000) ||
+        ![1, 2].includes(tip.bpp) || !(tip.w > 0 && tip.h > 0 && tip.w * tip.h <= 16777216) ||
+        tip.data?.length !== tip.w * tip.h * tip.bpp) return null;
+    const count = d.useScatter ? d.count : 1;
+    if ((bristle || d.flip || count > 1 || d.roundness !== 100 || (d.angle || 0) !== 0 || d.spacing < 2) &&
+        source._rawDualState !== util.brushFingerprint({
+      dualBrush:source.dualBrush, dualOn:source.dualOn, dualBlendMode:source.dualBlendMode
+    })) return null;
+    // Masking has no Count control. With a two-dab Multiply scatter, clipping
+    // a 1.5% average step to 2% retains more ink than a static overlap.
+    // Do not apply this to denser burn masks: they can go blank at low pressure.
+    const step = d.spacing / count;
+    const clipped = count === 2 && step >= 1.5 && step < 2 && op === 'multiply' && !!brush.tip;
+    if (count > 1 && (!scatter || (step < 2 && !clipped) || opts?.spacingOverride > 0)) return null;
+    if ((bristle || clipped) &&
+        source._rawDualTipState !== util.brushFingerprint({ tip:source.dualTip })) return null;
+    // KisBrush::setSpacing enforces 0.02. Round only an original, continuous
+    // single-dab mask up to that value; never change an explicit override.
+    if (d.spacing < 2 && (scatter || opts?.spacingOverride > 0)) return null;
+    const range = ir.directionalMaskScatter(source, opts);
+    const calibrated = range !== undefined && source.scatterPct === brush.scatterPct &&
+      source._rawNormalized && source._rawBrushState === util.brushFingerprint(
+        {...source, name:source._rawNormalized.name}, new WeakMap());
+    return { op, ratio, scatter, count, spacing:Math.max(2, step),
+      ...(calibrated ? {primaryScatter:range} : {}),
+      ...(bristle ? {bristle:true} : {}), ...(clipped ? {spacingClipped:true} : {}) };
+  }
+
+  // Only expose a second tip when the XML really selects a supported PNG
+  // alpha mask. Animated/pressure-dependent masks keep their native resource.
+  function readPixelMask(params, file, sizePx, decode) {
+    const get = key => params[MASK_PREFIX + key]?.text;
+    const raw = params[MASK_PREFIX + 'brush_definition']?.raw;
+    const def = parseBrushDefinition(raw);
+    const ratio = Number(params['MaskingBrush/MasterSizeCoeff']?.text);
+    const spacing = Number(def?.spacing) * 100;
+    const scatter = get('PressureScatter') === 'true' ? Number(get('ScatterValue')) * 100 : 0;
+    const axisX = get('Scattering/AxisX'), axisY = get('Scattering/AxisY');
+    const mode = params['MaskingBrush/MaskingCompositeOp']?.text;
+    const blend = ir?.DUAL_BLEND?.fromKritaMask(mode);
+    const rawAngle = def?.angle === undefined || def.angle === null || def.angle === '' ? 0 : Number(def.angle);
+    if (!blend || !['true','false'].includes(get('PressureMirror')) ||
+        file?.kind !== 'png' || params.PaintOpAction?.text !== '2' ||
+        params['MaskingBrush/UseMasterSize']?.text !== 'true' || !(ratio > 0 && ratio <= 10) ||
+        !(spacing >= 2 && spacing <= 1000 && scatter >= 0 && scatter <= 1000) ||
+        def?.type !== 'png_brush' || def.version !== '2' || !def.filename || !Number.isFinite(rawAngle) ||
+        spacingAttr(raw, 'brushApplication') !== '0' || spacingAttr(raw, 'useAutoSpacing') !== '0' ||
+        ['PressureSize','PressureRotation','OpacityUseCurve','FlowUseCurve',
+          'ScatterUseCurve'].some(key => get(key) !== 'false') ||
+        Number(get('FlowValue')) !== 1 || Number(get('OpacityValue')) !== 1 ||
+        (scatter > 0 && axisX !== 'true' && !(axisX === 'false' && axisY === 'true'))) return null;
+    const ratioOn = get('PressureRatio') === 'true';
+    const roundness = ratioOn ? Number(get('RatioValue')) * 100 : 100;
+    if (ratioOn ? get('RatioUseCurve') !== 'false' || !(roundness >= 5 && roundness <= 100)
+        : get('PressureRatio') !== 'false') return null;
+    const mirror = get('PressureMirror') === 'true';
+    if (mirror && !(get('MirrorUseCurve') === 'true' && get('HorizontalMirrorEnabled') === 'true' &&
+        get('VerticalMirrorEnabled') === 'false' && get('MirrorValue') === '1' &&
+        get('MirrorUseSameCurve') === 'true' && get('MirrorcommonCurve') === '0,0;1,1;' &&
+        /^(?:<!DOCTYPE params>\s*)?<params\s+id="fuzzy"\s*\/>$/.test(params[MASK_PREFIX + 'MirrorSensor']?.raw?.trim() || ''))) return null;
+    const dualTip = decode(file.bytes);
+    const maskAngle = Math.abs(rawAngle) < 1e-9 ? 0 : rawAngle * 180 / Math.PI;
+    return {dualOn:true, dualTip, dualSizeRatio:ratio, dualBlendMode:blend,
+      dualBrush:{enabled:true, blend, diameter:sizePx * ratio, spacing, angle:maskAngle, roundness,
+        ...(mirror ? {flipXJitter:true} : {}), count:1, useScatter:scatter > 0,
+        scatterPct:scatter, bothAxes:axisX === 'true' && axisY === 'true'}};
+  }
+
   function tipReference(params, prefix) {
     const def = params[prefix + 'brush_definition'];
     const brush = def && parseBrushDefinition(def.raw);
@@ -494,6 +765,7 @@
   }
 
   function parseKpp(bytes, fileName, resourceMap, pool) {
+    if (!bytes || !png.isPng(bytes)) throw new Error('不是有效的 Krita .kpp 笔刷（非 PNG 文件）');
     const warnings = [];
     const chunks = png.readTextChunks(bytes);
     const xml = chunks.preset || '';
@@ -539,7 +811,7 @@
       sizePx = radiusHit && isFinite(radiusHit.value) ? radiusHit.value : 0;
       if (/radius/i.test(radiusHit ? radiusHit.key : '')) sizePx = sizePx * 2;
     }
-    if (!isFinite(sizePx) || !sizePx) sizePx = 40;
+    if (!isFinite(sizePx) || sizePx <= 0) sizePx = 40;
     sizePx = clamp(sizePx, 1, 4000);
 
     if (!isFinite(spacingPct)) {
@@ -636,10 +908,17 @@
     // or false there); EraserMode=true is also honoured for engines that use it.
     const eraserFlag = !!(params.EraserMode && /^(true|1)$/i.test(params.EraserMode.text.trim()) ||
       (params.CompositeOp && /\berase\b/i.test(params.CompositeOp.text.trim())));
+    const rawCompositeOp = params.CompositeOp ? params.CompositeOp.text.trim() : '';
+    const canvasBlendMode = !eraserFlag && rawCompositeOp && !/^normal$/i.test(rawCompositeOp) && ir && ir.CANVAS_BLEND
+      ? ir.CANVAS_BLEND.fromAny(rawCompositeOp, 'krita') : undefined;
 
     const textureOn = !!(params['Texture/Pattern/Enabled'] && /^(true|1)$/i.test(params['Texture/Pattern/Enabled'].text));
     const textureInvert = !!(params['Texture/Pattern/Invert'] && /^(true|1)$/i.test(params['Texture/Pattern/Invert'].text));
     const strength = params['Texture/Strength/Value'], textureScale = params['Texture/Pattern/Scale'];
+    // In a Pixel preset the option switch controls the scalar too. Krita
+    // uses full strength when it is off. Older KPPs can omit the switch.
+    const disabledStrength = isPixel && textureOn && /^(?:false|0)$/i.test(params['PressureTexture/Strength/']?.text || '');
+    const textureMode = textureOn && readTextureMode(params);
     const texN = (key, value) => !params['Texture/Pattern/' + key] || Number(params['Texture/Pattern/' + key].text) === value;
     const texOff = key => !params[key] || /^(?:false|0)$/i.test(params[key].text);
     const offsetRandom = axis => {
@@ -707,9 +986,22 @@
       } else if (grain && gradedSubtract) {
         tiledSubtractAlpha = tiledSubtractSide(grain) > 0;
       }
-      const brightness = params['Texture/Pattern/Brightness'], contrast = params['Texture/Pattern/Contrast'];
-      if ((brightness && brightness.value !== 0) || (contrast && contrast.value !== 1))
-        warnings.push('Krita纹理亮度/对比度采用原生刻度，跨格式暂不映射其调色效果');
+    }
+    // Krita 5.3.5, Multiply, neutral point 0.5. R871 gray ramps:
+    // alpha = .5 + (gray - .5 - brightness) * contrast. The shared
+    // linear adjustment adds its offset *after* applying contrast.
+    const textureTone = {};
+    if (textureOn) {
+      const b = params['Texture/Pattern/Brightness']?.value ?? 0;
+      const c = params['Texture/Pattern/Contrast']?.value ?? 1;
+      if (b !== 0 || c !== 1) {
+        if (!textureInvert && texN('NeutralPoint',0.5) && texN('TexturingMode',0) &&
+            Number.isFinite(b) && Math.abs(b) <= 1 && Number.isFinite(c) && c >= 0 && c <= 3) {
+          textureTone.textureBrightness = Math.round(-b * c * 1e8) / 1e6 || 0;
+          textureTone.textureContrast = Math.round((c - 1) * 1e8) / 1e6;
+          if (c > 2 || Math.abs(b * c) > 1) warnings.push('Krita纹理调色超出部分目标软件的 ±100% 范围，导出时可能截断');
+        } else warnings.push('Krita纹理的反相、混合方式或调色刻度未标定，跨格式未带入亮度和对比度');
+      }
     }
 
     function normalizeKritaTipRgba(w, h, rgba, toMask) {
@@ -896,11 +1188,14 @@
     for (const fam of extraCurveFamilies) {
       const gate = params[fam.gate];
       if (!gate || !/^(true|1)$/i.test(gate.text.trim())) continue;
+      if (fam.key === 'TextureStrength' && /^(?:false|0)$/i.test(params['Texture/Strength/UseCurve']?.text || '')) continue;
+      if (fam.key === 'Scatter' && /^(?:false|0)$/i.test(params.ScatterUseCurve?.text || '')) continue;
       const pts = parseKritaCurve(fam.sensor);
       if (pts) kritaCurves[fam.key] = pts;
     }
+    const jitter = isPixel ? readTipJitter(params, pixelSize, pixelOpacity) : {};
     if (pixelSize) {
-      if (pixelSize.other) warnings.push(sizeDyn
+      if (pixelSize.other && !jitter.sizeJitterPct) warnings.push(sizeDyn
         ? 'Krita：大小由多种传感器共同控制，跨格式只近似保留压力分量。'
         : 'Krita：大小由非压力传感器控制，跨格式未将它当作笔压。');
       if (!pixelSize.strength) warnings.push('Krita：大小强度为零，其他格式可能按最小非零笔径写出。');
@@ -918,7 +1213,13 @@
       curve[0].x === 0 && curve[1].x === 1 && curve[1].y === 1;
     const minOpacityRatio = !opDyn ? 1 : singleLine ? curve[0].y :
       op && op.id === 'pressure' && op.end === 1 ? op.start : undefined;
+    const fuzzyCentre = jitter.angleJitterDeg > 0 && jitter.angleJitterDeg < 180 &&
+      !jitter.dynamicsControlAngle && !nativeTips?.maskOn &&
+      (bd?.brushType === 'png_brush' || bd?.brushType === 'auto_brush');
+    if (fuzzyCentre) angle = oppositeAngle(angle);
     const color = paintop && paintop[1] === 'paintbrush' ? readColorJitter(params) : {};
+    const mask = isPixel && nativeTips?.maskOn && (isAutoBrush || (tip && (nativeTips.embedded || nativeTips.main?.bytes))) &&
+      readPixelMask(params, nativeTips.mask, sizePx, decodeKritaTipPng);
     return {
       _rawXml: rawXml,
       _rawKppName: (fileName || 'brush.kpp'),
@@ -926,12 +1227,15 @@
         _rawKritaTips: nativeTips,
         // Keep an immutable input snapshot separate from cross-format clamps.
         // Other Krita controls remain editable without rewriting raw geometry.
-        _rawKritaGeometry: {sizePx, spacingPct, angle, roundness:roundnessPct, hardness,
+        _rawKritaGeometry: {sizePx, spacingPct, angle, fuzzyCentre, roundness:roundnessPct, hardness,
           maskType: bd ? bd.maskType : undefined,
           maskVFade: bd && Number.isFinite(parseFloat(bd.vfade)) ? parseFloat(bd.vfade) : undefined},
         _rawXml: rawXml,
         _rawKppName: (fileName || 'brush.kpp'),
         ...(isAutoBrush && bd.maskGenerator ? {_rawKritaMaskGenerator:bd.maskGenerator} : {}),
+        ...(isAutoBrush && /^(true|1)$/i.test(params.PressureSharpness?.text || '') &&
+          /^(false|0)$/i.test(params.SharpnessUseCurve?.text || '') &&
+          Number(params.SharpnessValue?.text) === 1 ? { _kritaFullSharpness: true } : {}),
         ...(isAutoBrush && bd.maskSpikes !== undefined ? {_rawKritaMaskSpikes:bd.maskSpikes} : {}),
         /* 解析出来的开关原值：写回时用来判断「这个布尔是源里本来就有的，还是用户改的」。
            PressureSize/PressureOpacity 在 Krita 里可以由 *UseCurve + *Sensor 曲线表达，
@@ -945,11 +1249,19 @@
             /^[12]$/.test(params.PaintOpAction?.text || '') &&
             (!params['MaskingBrush/Enabled'] || /^(?:false|0)$/i.test(params['MaskingBrush/Enabled'].text))
             ? params.PaintOpAction.text : undefined,
+          // Preserve the authored value and only project it at foreign export.
+          // Unknown modes and active secondary masks are deliberately excluded.
+          dormantFlow: isPixel && (!params.PaintOpAction || params.PaintOpAction.text === '1') &&
+            (!params['MaskingBrush/Enabled'] || /^(?:false|0)$/i.test(params['MaskingBrush/Enabled'].text)) &&
+            params.FlowValue && params.FlowValue.value === flowPct && flowPct < 1 ? flowPct : undefined,
           dormantColorRate: dormantColorRate && params.ColorRateValue && Number.isFinite(params.ColorRateValue.value) ? colorRateVal : undefined,
           neutralSubtractTexture: neutralSubtractTexture || undefined,
           ...(gradedSubtractAlpha ? {gradedSubtractAlpha:true} : {}),
           ...(tiledSubtractAlpha ? {tiledSubtractAlpha:true} : {}),
           pixelFlow: pixelFlow ? {
+            // A stored Flow curve can be checked in Build-up but does not
+            // modulate Pixel dabs there. Preserve it for native replay only.
+            wash: params.PaintOpAction?.text === '2',
             other: pixelFlow.other, curve: pixelFlow.pts && curvePointsText(pixelFlow.pts)
           } : undefined,
           pressureFlow: pixelFlow ? pixelFlow.active : undefined,
@@ -962,6 +1274,8 @@
           pressureSize: !!sizeDyn,
           pressureOpacity: !!opDyn,
           scatterOn: scatterPctVal > 0.01 || scatterCountVal > 1,
+          staticMaskScatter: mask && scatterFlagReal && axisX && axisY &&
+            boolParam('ScatterUseCurve') === false ? scatterPctVal : undefined,
           scatterAxes: scatterAxes || undefined,
           scatterBothAxes: scatterBothVal,
           eraser: eraserFlag
@@ -980,9 +1294,11 @@
         angle: angle,
         roundness: roundnessPct,
         hasTexture: textureOn,
-        textureDepth: strength && isFinite(strength.value) ? clamp(strength.value, 0, 1) : 0.5,
+        textureDepth: disabledStrength ? 1 : strength && isFinite(strength.value) ? clamp(strength.value, 0, 1) : 0.5,
         textureScale: textureScale && isFinite(textureScale.value) ? textureScale.value : 1,
         textureInverted: textureInvert,
+        ...textureTone,
+        ...(grain && textureMode ? {textureBlendMode:textureMode} : {}),
         _grainRgba: grain,
         ...(rawLinkedPattern ? {_rawKritaLinkedPattern:rawLinkedPattern} : {}),
         ...(textureOffset ? {_kritaTextureOffset:textureOffset} : {}),
@@ -1006,8 +1322,10 @@
         smudgeAmount: dormantColorRate ? 0 : colorRateVal,
         source: 'krita',
         eraser: eraserFlag,
+        ...(paintop?.[1] === 'paintbrush' && params.PaintOpAction?.text === '1' ? { buildUp: true } : {}),
+        ...(canvasBlendMode && canvasBlendMode !== 'normal' ? { canvasBlendMode: canvasBlendMode } : {}),
         paintop: paintop ? paintop[1] : ''
-      }, color)],
+      }, color, jitter, mask || {})],
       warnings: warnings
     };
   }
@@ -1326,9 +1644,29 @@
     xml = disablePixelAuxPressureAxis(xml, params, 'Darken');
     xml = disablePixelAuxPressureAxis(xml, params, 'Scatter');
     xml = disablePixelAuxPressureAxis(xml, params, 'Rotation');
+    if (/^(true|1)$/i.test(params.PressureRatio?.text || ''))
+      xml = disablePixelAuxPressureAxis(xml, params, 'Ratio');
     xml = disablePixelAuxPressureAxis(xml, params, 'Spacing');
     if (/^(true|1)$/i.test(params['Texture/Pattern/Enabled']?.text || '')) {
       xml = disablePixelAuxPressureAxis(xml, params, 'Texture/Strength/');
+    }
+    return xml;
+  }
+
+  function disableNativeAuxPressure(xml, brush) {
+    xml = disableMaskPressure(xml);
+    if (brush.paintop === 'paintbrush') xml = disablePixelAuxPressure(xml);
+    else if (brush.source === 'krita' && brush.paintop === 'colorsmudge') {
+      const params = collectParams(xml);
+      if (params.paintop?.text === 'colorsmudge') {
+        // Leave unchecked/neutral amounts dormant and preserve non-pressure sensors.
+        for (const key of ['SmudgeRate', 'ColorRate']) {
+          const text = params[key + 'Value']?.text || '';
+          if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) continue;
+          const strength = Number(text);
+          if (strength > 0 && strength <= 1) xml = disablePixelAuxPressureAxis(xml, params, key);
+        }
+      }
     }
     return xml;
   }
@@ -1338,20 +1676,38 @@
   // and false maps to X-only (same meaning as the old Scatter/Y=0).
   function scatterAxesFor(brush, was) {
     if (brush.scatterBothAxes !== false) return { x: true, y: true };
+    // KisScatterOption uses motion coordinates. Photoshop's single axis
+    // offsets marks perpendicular to the stroke on both primary and mask.
+    if (brush.source === 'abr' && brush._rawPreset) return { x:false, y:true };
     const native = was && was.scatterAxes;
     if (native && (!!native.x !== !!native.y) && was.scatterBothAxes === brush.scatterBothAxes) {
       return { x: !!native.x, y: !!native.y };
     }
     return { x: true, y: false };
   }
-  function rebuiltPixelPaintingMode(brush) {
+  function rebuiltPixelPaintingMode(brush, pressureOff) {
     const mode = brush.source === 'krita' && brush.paintop === 'paintbrush' &&
       brush._rawParsedFlags?.pixelPaintingMode;
-    return mode === '1' || mode === '2' ? mode : undefined;
+    if (mode === '1' || mode === '2') return mode;
+    if (brush.source !== 'krita' && safePaintop(brush.paintop) === 'paintbrush' && brush.buildUp === true &&
+        !((Number.isFinite(brush.flowPct) && brush.flowPct < 1) ||
+          rebuildPoints(brush, 'Flow', pressureOff) || defaultFlowEnabled(brush, pressureOff))) {
+      return '1';
+    }
+    return undefined;
   }
 
-  function pixelPaintingModeRows(brush, cdata) {
-    const mode = rebuiltPixelPaintingMode(brush);
+  // Krita Pixel applies independent Flow in Wash (2). With an omitted
+  // mode an auto tip behaves like Build-up (1): changing FlowValue and
+  // its pressure sensor has no effect even on isolated dabs. Keep native
+  // presets, including missing/unknown modes, and non-Pixel engines alone.
+  function pixelPaintingModeRows(brush, cdata, pressureOff) {
+    let mode = rebuiltPixelPaintingMode(brush, pressureOff);
+    if (brush.source !== 'krita' && safePaintop(brush.paintop) === 'paintbrush' &&
+        ((Number.isFinite(brush.flowPct) && brush.flowPct < 1) ||
+          rebuildPoints(brush, 'Flow', pressureOff) || defaultFlowEnabled(brush, pressureOff))) {
+      mode = '2';
+    }
     return mode === undefined ? [] : [['PaintOpAction', 'string', cdata(mode)]];
   }
 
@@ -1370,6 +1726,46 @@
   function rebuiltMaskSpikes(brush) {
     const spikes = brush.source === 'krita' && !brush.tip && brush._rawKritaMaskSpikes;
     return validMaskSpikes(spikes) ? spikes : 2;
+  }
+
+  // Krita 5.3.5 Gaussian Auto Brush. The alpha profile measured at three
+  // matched fade settings is a normalized difference of two error functions.
+  // Return a circular sample; the Adobe descriptor applies angle and ratio.
+  function gaussSampleTip(brush, n, opts = {}) {
+    // With a live PAT the target applies the pattern for each stamp.
+    // Preserve the calibrated edge there; a second fade reduces coverage.
+    if (brush.hasTexture && opts.textureMode === 'pattern') return null;
+    const generator = brush._rawKritaMaskGenerator;
+    const h = brush.hardness;
+    if (brush.source !== 'krita' || brush.paintop !== 'paintbrush' || brush.tip ||
+        generator?.id !== 'gauss' || generator.radialFade !== h ||
+        !Number.isFinite(h) || h < 0 || h >= 1 || brush.maskVFade !== h ||
+        brush.maskType !== 'circle' || brush.maskAntialiasEdges !== false ||
+        (brush.maskSpikes !== undefined && brush.maskSpikes !== 2) ||
+        opts.referenceFrame === 'legacy' || opts.forceRebuild || opts.fidelity === false) return null;
+    // Abramowitz and Stegun 7.1.26, sufficient for an 8-bit mask.
+    function erf(x) {
+      const t = 1 / (1 + 0.3275911 * Math.abs(x));
+      const p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t -
+        0.284496736) * t + 0.254829592) * t;
+      return Math.sign(x) * (1 - p * Math.exp(-x * x));
+    }
+    const edge = 1 - 0.6761 * (1 - h), width = 0.3824 * (1 - h);
+    const scale = 255 / (2 * erf(edge / width));
+    // At full fixed sharpness Krita 5.3.5 fills the generator's support,
+    // even where the unsharpened 8-bit Gaussian would quantize to zero.
+    const binary = brush._kritaFullSharpness && !brush.hasTexture && !brush.dualOn;
+    const rgba = new Uint8Array(n * n * 4).fill(255);
+    for (let y = 0; y < n; y++) {
+      const dy = (2 * y + 1) / n - 1;
+      for (let x = 0; x < n; x++) {
+        const dx = (2 * x + 1) / n - 1;
+        const r = Math.sqrt(dx * dx + dy * dy);
+        const alpha = r >= 1 ? 0 : binary ? 255 : scale * (erf((edge + r) / width) + erf((edge - r) / width));
+        rgba[(y * n + x) * 4 + 3] = clamp(Math.round(alpha), 0, 255);
+      }
+    }
+    return { w: n, h: n, rgba };
   }
 
   function rebuiltMaskGeneratorAttrs(brush) {
@@ -1429,6 +1825,10 @@
       // Read the nested Brush element before stripping any markup.
       const defBody = defParam.replace(/&lt;/g, '<').replace(/&quot;/g, '"');
       const geometry = brush._rawKritaGeometry;
+      // The native patch retains the source sensor. Use its original
+      // centre even when other controls have been edited.
+      const degrees = Number.isFinite(brush.angle) ? brush.angle : 0;
+      const angleRad = (geometry?.fuzzyCentre ? oppositeAngle(degrees) : degrees) * Math.PI / 180;
       function edited(key) {
         const value = brush[key];
         if (!Number.isFinite(value)) return false;
@@ -1463,7 +1863,6 @@
         const nativeAuto = brush._rawParsedFlags && brush._rawParsedFlags.nativeAutoTip;
         ratio = Math.max(nativeAuto ? 0.01 : 0.05, Math.min(1, ratio));
         const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 1 : brush.hardness));
-        const angleRad = (isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180;
         let inner = defParam;
         inner = inner.replace(/<(?:Brush|MaskGenerator)\b[^>]*>/g, function (tag) {
           let t = tag;
@@ -1493,7 +1892,6 @@
           xml = xml.replace(defParam, function () { return inner; });
         }
       } else if (edited('spacingPct') || edited('angle')) {
-        const angleRad = (isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180;
         const inner = defParam.replace(/<Brush\b[^>]*>/g, function (tag) {
           let t = tag;
           t = patchSpacing(t);
@@ -1511,8 +1909,9 @@
     xml = upsertNum(xml, 'OpacityValue', opacity, 1, 3);
     xml = upsertNum(xml, 'FlowValue', flow, 1, 3);
     if (!Number.isFinite(brush._rawParsedFlags?.dormantColorRate)) xml = upsertNum(xml, 'ColorRateValue', smudge, 0, 3);
-    const pressureSize = brush.pressureSize === undefined ? !!brush.pressure : !!brush.pressureSize;
-    const pressureOpacity = !!brush.pressureOpacity;
+    const pressureOff = !!(opts && opts.pressureOff);
+    const pressureSize = pressureOff ? false : (brush.pressureSize === undefined ? !!brush.pressure : !!brush.pressureSize);
+    const pressureOpacity = pressureOff ? false : !!brush.pressureOpacity;
     const was = brush._rawParsedFlags || {};
     if (was.pixelSize) {
       xml = patchPixelPressure(xml, brush, was, 'Size', pressureSize);
@@ -1528,7 +1927,7 @@
       xml = upsertBool(xml, 'PressureOpacity', pressureOpacity, false, was.pressureOpacity);
       if (curvePairConsistent(xml, 'PressureOpacity', 'OpacityUseCurve')) xml = upsertBool(xml, 'OpacityUseCurve', pressureOpacity, false, was.pressureOpacity);
     }
-    if (was.pixelFlow) xml = patchPixelPressure(xml, brush, was, 'Flow', brush.pressureFlow ?? was.pressureFlow);
+    if (was.pixelFlow) xml = patchPixelPressure(xml, brush, was, 'Flow', pressureOff ? false : (brush.pressureFlow ?? was.pressureFlow));
     if (brush.eraser !== undefined) {
       // Only touch eraser params when the eraser state actually changed: a native
       // eraser may carry CompositeOp=erase with EraserMode absent/false, and an
@@ -1565,15 +1964,48 @@
     return xml;
   }
 
+  // Read the primary before bundle assembly replaces a procedural dual
+  // with its image. A direct KPP write still has the original pair here.
+  function projectBruTransfer(item, opts) {
+    if (item?.source !== 'bru' || item.kritaCurves || item.pressureCurve ||
+        safePaintop(item.paintop) !== 'paintbrush') return item;
+    const transfer = ir.bruLinkedTransfer(item, opts, util.brushFingerprint);
+    if (!(transfer?.gain > 0)) return item;
+    return {...item, pressureFlow:true, pressureOpacity:!transfer.flowOnly,
+      kritaCurves:{Flow:sizeLine(1-transfer.gain)}};
+  }
+
+  // Rebuilt Size and Opacity curves also read the brush flags directly.
+  // Keep non-pressure sensors and the original brush intact on direct writes.
+  function presetInput(item, opts) {
+    const pressureOff = opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off');
+    const split = ir.separateFlowAxes(projectBruTransfer(item, opts));
+    const brush = pressureOff ? { ...split, pressure:false, pressureSize:false, pressureOpacity:false, pressureFlow:false } : split;
+    // Native Procreate shapeAngle is clockwise. Krita writes positive
+    // angles counterclockwise. Keep the handoff in the native PC frame
+    // for direct KPP, direct bundles and the application exporter alike.
+    const signed = split.source === 'procreate' && split._rawArchive?.length &&
+      split.tip && !split.dualOn && !split.dualSubBrush && !split.flipX && !split.flipY &&
+      !split._params?.shapeAzimuth && !split._params?.shapeRoll && !split._params?.shapeRandomise &&
+      safePaintop(split.paintop) === 'paintbrush' && Number.isFinite(split.angle) && split.angle &&
+      opts.referenceFrame !== 'legacy' && opts.fidelity !== false && !opts.forceRebuild;
+    return {brush:signed ? {...brush, angle:-split.angle} : brush, pressureOff};
+  }
+
   /* Krita 5 preset writer: modern schema, circle/ellipse mask from brush params. */
-  function writeKpp(brush) {
+  function writeKpp(item, opts) {
+    opts = opts || {};
+    const {brush, pressureOff} = presetInput(item, opts);
     /* 保真优先：源就是 .kpp 时从它的 XML 出发（只改已知字段），否则才用模板重建。
        判据与 writeBundle 一致：_rawXml 存在且没有明确要求重建。 */
-    const preserveOnForce = brush && brush.forceRebuild === true && !brush.tip && !brush.hasTexture && !brush.dualOn;
-    const rawXml = brush && brush._rawXml && brush.fidelity !== false &&
-      (brush.forceRebuild !== true || preserveOnForce)
-      ? rawPresetXml(brush) : null;
+    const forceRebuild = !!(opts.forceRebuild === true || brush?.forceRebuild === true);
+    const lowFidelity = opts.fidelity === false || brush?.fidelity === false;
+    const preserveOnForce = forceRebuild && !brush.tip && !brush.hasTexture && !brush.dualOn;
+    let rawXml = brush && brush._rawXml && !lowFidelity && (!forceRebuild || preserveOnForce)
+      ? rawPresetXml(brush, { pressureOff }) : null;
     if (rawXml) {
+      if (opts.noTextureBake === true) rawXml = setParam(rawXml, 'Texture/Pattern/Enabled', 'false');
+      if (pressureOff) rawXml = disableNativeAuxPressure(rawXml, brush);
       let tip = brush.tip || null;
       const preview = png.encode(PREVIEW, PREVIEW, makePreview(tip));
       return png.injectText(preview, { version: '2.2', preset: asciiEntities(rawXml) });
@@ -1583,11 +2015,11 @@
     const spacing = presetSpacing(brush, 0.01);
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
     const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 1 : brush.hardness));
-    const angleRad = (isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180;
+    const angleRad = rebuiltTipRadians(brush);
     let ratio = brush.roundness === undefined ? 1 : brush.roundness / 100;
     ratio = Math.max(0.05, Math.min(1, ratio));
-    const pressureSize = !!brush.pressureSize;
-    const pressureOpacity = !!brush.pressureOpacity;
+    const pressureSize = !pressureOff && !!brush.pressureSize;
+    const pressureOpacity = !pressureOff && !!brush.pressureOpacity;
     const soft = Math.max(0, Math.min(1, 1 - hardness));
 
     const cdata = function (s) { return '<![CDATA[' + s + ']]>'; };
@@ -1599,18 +2031,18 @@
       '<MaskGenerator ratio="' + num(ratio, 1) + '" antialiasEdges="' + rebuiltMaskAntialiasEdges(brush) + '" spikes="' + rebuiltMaskSpikes(brush) + '" vfade="' + num(vfade, 1) +
       '" diameter="' + num(diameter, 40) + '"' + rebuiltMaskGeneratorAttrs(brush) + ' hfade="' + num(hardness, 1) + '" type="' + rebuiltMaskType(brush) + '"/> </Brush> ';
 
-    const compositeOp = brush.eraser ? 'erase' : 'normal';
+    const compositeOp = canvasCompositeOp(brush);
     const params = [
       ['paintop', 'string', cdata(safePaintop(brush.paintop))],
       ['brush_definition', 'string', cdata(brushDef)],
-      ...pixelPaintingModeRows(brush, cdata),
+      ...pixelPaintingModeRows(brush, cdata, pressureOff),
       ['Texture/Pattern/Enabled', 'string', cdata('false')],
       ['CompositeOp', 'string', cdata(compositeOp)],
       ['EraserMode', 'string', cdata(brush.eraser ? 'true' : 'false')],
       ['OpacityValue', 'string', cdata(num(opacity, 1))],
       ['FlowValue', 'string', cdata(num(brush.flowPct === undefined ? 1 : brush.flowPct, 1))],
       ['ColorRateValue', 'string', cdata(num(colorRateForKritaWrite(brush), 0))],
-      ...scatterRowsFor(brush, scatterAxesFor(brush, brush._rawParsedFlags), cdata),
+      ...scatterRowsFor(brush, scatterAxesFor(brush, brush._rawParsedFlags), cdata, pressureOff),
       ['Scatter/Count', 'string', cdata(String(Math.max(1, Math.min(16, Math.round(brush.scatterCount || 1)))))],
       ['PaintOpSettings/ignoreSpacing', 'string', cdata('false')],
       ['Sharpness/softness', 'string', cdata(num(soft, 0))],
@@ -1621,7 +2053,7 @@
       ['requiredBrushFile', 'string', cdata('')],
       ['requiredBrushFilesList', 'string', cdata('')]
     ];
-    curveRowPush(params, brush, curve);
+    curveRowPush(params, brush, curve, pressureOff);
     let xml = '<Preset name="' + name + '" paintopid="' + safePaintop(brush.paintop) + '"> ';
     for (const p of params) {
       xml += '<param name="' + p[0] + '" type="' + p[1] + '">' + p[2] + '</param> ';
@@ -1629,8 +2061,9 @@
     xml += '</Preset>';
 
     let tip = brush.tip || null;
+    xml = writePixelTipDynamics(xml, brush, pressureOff);
     const preview = png.encode(PREVIEW, PREVIEW, makePreview(tip));
-    return png.injectText(preview, { version: '2.2', preset: asciiEntities(writeColorJitter(xml, brush)) });
+    return png.injectText(preview, { version: '2.2', preset: asciiEntities(writeColorJitter(xml, brush, pressureOff)) });
   }
 
   function xmlEsc(s) {
@@ -1697,7 +2130,9 @@
       const y = Array.isArray(p) ? Number(p[1]) : Number(p && p.y);
       if (!isFinite(x) || !isFinite(y)) return null;
       if (x < -1e-3 || x > 1.001 || y < -1e-3 || y > 1.001) return null;
-      pts.push({ x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) });
+      const point = { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
+      if (Array.isArray(p) ? p[2] === 'is_corner' : p.corner === true) point.corner = true;
+      pts.push(point);
     }
     pts.sort(function (a, b) { return a.x - b.x; });
     const out = [];
@@ -1714,7 +2149,9 @@
   }
   function curvePointsText(pts) {
     const fmt = function (v) { return String(Math.round(v * 1e6) / 1e6); };
-    return pts.map(function (p) { return fmt(p.x) + ',' + fmt(p.y) + ';'; }).join('');
+    return pts.map(function (p) {
+      return fmt(p.x) + ',' + fmt(p.y) + (p.corner === true ? ',is_corner' : '') + ';';
+    }).join('');
   }
   function curveSensorInner(pts, id) {
     return '<!DOCTYPE params> <params id="' + (id || 'pressure') + '"> <curve>' + curvePointsText(pts) + '</curve> </params> ';
@@ -1724,13 +2161,14 @@
     const got = [];
     for (const seg of String(text || '').split(';')) {
       const ab = seg.split(',');
-      if (ab.length !== 2) continue;
+      if (ab.length !== 2 && !(ab.length === 3 && ab[2] === 'is_corner')) continue;
       const x = Number(ab[0]), y = Number(ab[1]);
-      if (isFinite(x) && isFinite(y)) got.push({ x: x, y: y });
+      if (isFinite(x) && isFinite(y)) got.push({ x: x, y: y, corner: ab.length === 3 });
     }
     if (got.length !== pts.length) return false;
     for (let i = 0; i < pts.length; i++) {
-      if (Math.abs(got[i].x - pts[i].x) > 1e-5 || Math.abs(got[i].y - pts[i].y) > 1e-5) return false;
+      if (got[i].corner !== (pts[i].corner === true) ||
+          Math.abs(got[i].x - pts[i].x) > 1e-5 || Math.abs(got[i].y - pts[i].y) > 1e-5) return false;
     }
     return true;
   }
@@ -1747,16 +2185,32 @@
       const p = sanitizeCurvePoints(kc[prefix]);
       if (p) return p;
     }
-    if (!kc && prefix === 'Size') {
-      const p = sanitizeCurvePoints(brush.pressureCurve);
-      if (p) return p;
-    }
+    // BRU f163 / GoPaint 全局曲线 / Procreate dynamicsPressureOverall 优先作为无单轴曲线时的全局回退。
+    // Procreate 专用单轴曲线仍优先于全局曲线；像素画笔将下限复合进曲线 y 值。
     const key = PROCREATE_CURVE_KEY[prefix];
     if (key) {
       const all = brush.procreatePressureCurves;
       if (all && all[key]) {
         const p = sanitizeCurvePoints(all[key]);
         if (p) return p;
+      }
+    }
+    const isGlobalCurveSource = ['bru', 'gopaint', 'procreate'].includes(brush.source);
+    if (!kc && (prefix === 'Size' || (prefix === 'Opacity' && isGlobalCurveSource))) {
+      const globalSrc = (Array.isArray(brush.pressureCurve) && brush.pressureCurve.length >= 2) ? brush.pressureCurve
+        : (isGlobalCurveSource && Array.isArray(brush.gopaintPressureCurve) && brush.gopaintPressureCurve.length >= 2
+            ? brush.gopaintPressureCurve.map(pt => ({ x: Number(pt.x) / 255, y: Number(pt.y) / 255 }))
+            : (isGlobalCurveSource ? brush.procreatePressureCurves?.dynamicsPressureOverall : null));
+      const pts = sanitizeCurvePoints(globalSrc);
+      if (pts) {
+        const linear = pts.length === 2 && Math.abs(pts[0].x) < 1e-5 && Math.abs(pts[0].y) < 1e-5 &&
+          Math.abs(pts[1].x - 1) < 1e-5 && Math.abs(pts[1].y - 1) < 1e-5;
+        if (!linear) {
+          const min = prefix === 'Size' ? brush.minSizeRatio : brush.minOpacityRatio;
+          if (isGlobalCurveSource && Number.isFinite(min) && min >= 0 && min <= 1 && safePaintop(brush.paintop) === 'paintbrush')
+            return pts.map(p => ({ ...p, y: min + (1 - min) * p.y }));
+          return pts;
+        }
       }
     }
     return null;
@@ -1775,7 +2229,34 @@
     return num(clamp(brush.minSizeRatio === undefined ? 0.2 : brush.minSizeRatio, 0.01, 1), 0.2);
   }
 
-  function rebuildPoints(brush, prefix) {
+  // Photoshop prVr.Mnm is the fraction of the static flow left at
+  // minimum pressure. Pixel Flow uses a separate pressure sensor.
+  function abrFlowFloor(brush) {
+    if (brush.source !== 'abr' || brush.dynamicsControlFlow !== 2 || brush.pressureFlow === false ||
+        safePaintop(brush.paintop) !== 'paintbrush') return;
+    const min = brush.abrMinFlowRatio;
+    if (min === undefined) return 0;
+    if (Number.isFinite(min) && min >= 0 && min <= 1) return min;
+  }
+
+  function rebuildPoints(brush, prefix, pressureOff) {
+    if (prefix === 'Flow' && (pressureOff || brush.pressureFlow === false)) return null;
+    if (prefix === 'Flow' && ['procreate','gopaint','csp','mtd','bru'].includes(brush.source) &&
+        safePaintop(brush.paintop) === 'paintbrush') {
+      const flow = ir.flowResponse(brush);
+      if (flow && !brush.kritaCurves?.Flow) {
+        // Preserve each known control point. Smooth cubic interpolation can
+        // dip below zero between two positive values on a steep knee. The
+        // native corner flag gives a bounded piecewise-linear approximation.
+        if ((brush.source === 'csp' || brush.source === 'mtd') && flow.points.length > 2)
+          return flow.points.map((p, i, all) => i && i < all.length - 1 ? {...p,corner:true} : p);
+        return flow.points;
+      }
+    }
+    if (prefix === 'Flow' && brush.source === 'abr') {
+      const floor = abrFlowFloor(brush);
+      return !pressureOff && floor !== undefined ? sizeLine(floor) : null;
+    }
     const pts = sensorPointsFor(brush, prefix);
     if (!pts && prefix === 'Size' && safePaintop(brush.paintop) === 'paintbrush' && brush.pressureSize) {
       return sizeLine(Number.isFinite(brush.minSizeRatio) ? brush.minSizeRatio : 0);
@@ -1783,6 +2264,231 @@
     if (pts || prefix !== 'Opacity' || !brush.pressureOpacity) return pts;
     const min = brush.minOpacityRatio;
     return Number.isFinite(min) && min >= 0 && min <= 1 ? [{ x: 0, y: min }, { x: 1, y: 1 }] : null;
+  }
+
+  // Photoshop Shape Dynamics stores both jitter amounts in percent. An
+  // inactive group can still retain nonzero sliders in the raw descriptor.
+  function abrTipJitter(brush, field) {
+    if (brush.source !== 'abr' || safePaintop(brush.paintop) !== 'paintbrush') return 0;
+    const control = field === 'sizeJitterPct' ? brush.dynamicsControlSize : brush.dynamicsControlAngle;
+    if (brush._rawPreset && control == null) return 0;
+    const amount = brush[field];
+    return Number.isFinite(amount) && amount > 0 && amount <= 100 ? amount / 100 : 0;
+  }
+
+  // Pixel's Fuzzy strength is a fraction of ±180 degrees. Photoshop is
+  // percent-based, while the other inputs expose half-turn (0..180) or
+  // full-turn (0..360) angular ranges.
+  // A linked second tip can have its own frame, so don't rotate a flattened
+  // pair as one mark. Preserve an explicit turn-off of either direction alias.
+  function pixelTipSizeJitter(brush) {
+    if (safePaintop(brush.paintop) !== 'paintbrush') return 0;
+    if (brush.source === 'abr') return abrTipJitter(brush, 'sizeJitterPct');
+    const amount = brush.sizeJitterPct;
+    return Number.isFinite(amount) && amount > 0 && amount <= 100 ? amount / 100 : 0;
+  }
+
+  // Krita 5.3.5, Pixel. A lone Fuzzy (Dab) sensor rotates about
+  // the opposite end of the tip. For a partial arc this changes every
+  // stamp. Drawing Angle supplies its own centre. A full circle has
+  // no preferred heading, so leave its native slider in place.
+  function oppositeAngle(deg) {
+    const angle = deg % 360;
+    const opposite = angle < 0 ? angle + 180 : angle - 180;
+    // Six decimal radians in a preset round π to 3.141593.
+    return Math.abs(opposite) < .00003 ? 0 : opposite;
+  }
+
+  function rebuiltTipRadians(brush) {
+    const degrees = Number.isFinite(brush.angle) ? brush.angle : 0;
+    const {angle, follows} = pixelTipMotion(brush);
+    const halfTurn = angle > 0 && angle < 1 && !follows && !brush.dualOn && !brush.dualSubBrush;
+    return (halfTurn ? oppositeAngle(degrees) : degrees) * Math.PI / 180;
+  }
+
+  function pixelTipMotion(brush) {
+    const source = brush.source;
+    const single = !brush.dualOn && !brush.dualSubBrush;
+    const go = single && source === 'gopaint';
+    const pc = single && source === 'procreate';
+    const bru = single && source === 'bru';
+    const cspSingle = single && (source === 'csp' || source === 'mtd');
+    const kritaSingle = single && source === 'krita';
+    const imageSingle = single && source === 'image';
+    // Procreate imports can reach ±360°. Saturate at Krita's ±180°
+    // without dropping either the Fuzzy or the Drawing Angle sensor.
+    const halfExtra = pc || (single && ['ibispaint', 'prbr', 'infpainter','mypaint'].includes(source));
+    const fullTurn = single && source === 'sai2';
+    const pixel = safePaintop(brush.paintop) === 'paintbrush';
+    // Direct KPP and bundle entry points can bypass convert.forTarget.
+    const deg = pc ? ir.procreateRotationDegrees(brush) : brush.angleJitterDeg;
+    const canSpin = bru || cspSingle || kritaSingle || imageSingle || (go && brush._gopaintMappedMotion);
+    const angle = fullTurn && pixel && Number.isFinite(deg) && deg > 0 && deg <= 360
+      ? deg / 360
+      : halfExtra && pixel && Number.isFinite(deg) && deg > 0 && deg <= 360
+      ? Math.min(1, deg / 180)
+      : canSpin && pixel && Number.isFinite(deg) && deg > 0 && deg <= 180
+      ? deg / 180 : Math.min(1, 2 * abrTipJitter(brush, 'angleJitterDeg'));
+    const direction = pc ? ir.procreateDirectionAliases(brush) : brush;
+    const control = direction.dynamicsControlAngle;
+    const mode = direction.bruRotationMode;
+    const linkedCsp = (source === 'csp' || source === 'mtd') &&
+      brush._cspStroke?.lineShapeRgba && !brush.dualOn;
+    const ibisFollow = single && source === 'ibispaint' && brush.angleFollowStroke === true &&
+      mode !== 0 && control !== 0;
+    const follows = source === 'abr'
+      ? control === 6 || (control === 7 && mode !== 0)
+      : linkedCsp ? control === 6
+      : ibisFollow ? true
+      : (pc || go || bru || kritaSingle || imageSingle || fullTurn) && (control === 6 || (control == null && mode === 1)) &&
+        (mode == null || mode === 1);
+    return {angle, follows:pixel && follows && (!deg || angle > 0)};
+  }
+
+  // Photoshop's minimum roundness is independent of minimum diameter.
+  // A full starting ratio avoids compounding the fixed ellipse or applying a
+  // second squeeze to a composite tip. Jitter has a separate response.
+  function abrRatioPoints(brush) {
+    const floor = brush.minRoundnessRatio;
+    if (brush.source !== 'abr' || brush.dynamicsControlRoundness !== 2 ||
+        !Number.isFinite(floor) || floor < 0 || floor >= 1 || brush.roundness !== 100 ||
+        brush.roundnessJitterPct || brush.dualOn || brush.dualSubBrush ||
+        safePaintop(brush.paintop) !== 'paintbrush') return null;
+    // Non-soft Height and Linear Height threshold the dab. Squeezing a
+    // pressure-sized tip again after opacity and flow fall can erase light
+    // strokes in Krita. Keep that combination at its original aspect.
+    const mode = brush.hasTexture && ir?.abrTextureToKrita(brush.textureBlendMode);
+    if ((mode === 14 || mode === 15) && brush.pressureSize && brush.pressureOpacity &&
+        abrFlowFloor(brush) < 1) return null;
+    return sizeLine(floor);
+  }
+
+  // Krita 3 defaults Texture_hair (Size) and Block_fuzzy (Rotation).
+  // PressureSize/PressureRotation enable the option, not a pressure sensor.
+  // Keep the original size floor and curve on a separate pressure child.
+  function writePixelTipDynamics(xml, brush, pressureOff) {
+    const pixel = safePaintop(brush.paintop) === 'paintbrush';
+    const ratio = !pressureOff && abrRatioPoints(brush);
+    const roundJit = (pixel && brush.source !== 'abr' && !brush.dualOn && !brush.dualSubBrush &&
+      Number.isFinite(brush.roundnessJitterPct) && brush.roundnessJitterPct > 0 && brush.roundnessJitterPct <= 100)
+      ? brush.roundnessJitterPct / 100 : 0;
+    if (ratio || roundJit) {
+      const fuzzyRatio = roundJit ? sizeLine(1 - roundJit) : null;
+      xml = sampledRatio(xml, ratio ? 100 : (brush.roundness === undefined ? 100 : brush.roundness), true);
+      xml = setParamBool(xml, 'PressureRatio', true);
+      xml = setParamBool(xml, 'RatioUseCurve', true);
+      xml = setParamBool(xml, 'RatioUseSameCurve', !(ratio && fuzzyRatio));
+      if (ratio && fuzzyRatio) {
+        xml = setParam(xml, 'RatioSensor',
+          '<!DOCTYPE params> <params id="sensorslist"><ChildSensor id="pressure"><curve>' +
+          curvePointsText(ratio) + '</curve></ChildSensor><ChildSensor id="fuzzy"><curve>' +
+          curvePointsText(fuzzyRatio) + '</curve></ChildSensor></params>');
+      } else if (ratio) {
+        xml = setParam(xml, 'RatioSensor', curveSensorInner(ratio));
+      } else {
+        xml = setParam(xml, 'RatioSensor', curveSensorInner(fuzzyRatio, 'fuzzy'));
+      }
+      xml = setParam(xml, 'RatiocommonCurve', curvePointsText(ratio || fuzzyRatio));
+      xml = setParam(xml, 'RatiocurveMode', '0');
+    }
+    const size = pixelTipSizeJitter(brush);
+    const {angle, follows} = pixelTipMotion(brush);
+    const azimuth = pixel && !follows && !brush.dualOn && !brush.dualSubBrush &&
+      (brush.bruRotationMode === 5 || brush.shapeAzimuth === true);
+    // ABR's fixed flipX/flipY are already in the bitmap. Mirror jitter flags
+    // across sources map directly to Krita's fuzzy mirror sensor.
+    if (pixel && (brush.flipXJitter || brush.flipYJitter)) {
+      xml = setParamBool(xml, 'PressureMirror', true);
+      xml = setParamBool(xml, 'HorizontalMirrorEnabled', !!brush.flipXJitter);
+      xml = setParamBool(xml, 'VerticalMirrorEnabled', !!brush.flipYJitter);
+      xml = setParam(xml, 'MirrorSensor', '<!DOCTYPE params> <params id="fuzzy"/>');
+      xml = setParamBool(xml, 'MirrorUseCurve', true);
+      xml = setParamBool(xml, 'MirrorUseSameCurve', true);
+      xml = setParam(xml, 'MirrorcommonCurve', '0,0;1,1;');
+      xml = setParam(xml, 'MirrorcurveMode', '0');
+      xml = setParam(xml, 'MirrorValue', '1');
+    }
+    const abrTiltSizeFloor = pixel && brush.source === 'abr' && brush.dynamicsControlSize === 3 &&
+      Number.isFinite(brush.minSizeRatio) && brush.minSizeRatio >= 0 && brush.minSizeRatio < 1
+      ? brush.minSizeRatio : null;
+    if (size || abrTiltSizeFloor !== null) {
+      const children = [];
+      const pressure = pressureOff ? null : rebuildPoints(brush, 'Size');
+      if (!pressureOff && brush.pressureSize && pressure) {
+        children.push('<ChildSensor id="pressure"><curve>' + curvePointsText(pressure) + '</curve></ChildSensor>');
+      }
+      if (size) {
+        children.push('<ChildSensor id="fuzzy"><curve>' + curvePointsText(sizeLine(1 - size)) + '</curve></ChildSensor>');
+      }
+      if (abrTiltSizeFloor !== null) {
+        children.push('<ChildSensor id="declination"><curve>' + curvePointsText(sizeLine(abrTiltSizeFloor)) + '</curve></ChildSensor>');
+      }
+      const sensor = children.length > 1
+        ? '<!DOCTYPE params> <params id="sensorslist">' + children.join('') + '</params>'
+        : (size ? curveSensorInner(sizeLine(1 - size), 'fuzzy') : curveSensorInner(sizeLine(abrTiltSizeFloor), 'declination'));
+      xml = setParam(xml, 'PressureSize', 'true');
+      xml = setParam(xml, 'SizeSensor', sensor);
+      xml = setParam(xml, 'SizeUseCurve', 'true');
+      xml = setParam(xml, 'SizeUseSameCurve', children.length > 1 ? 'false' : 'true');
+      xml = setParam(xml, 'SizecurveMode', '0');
+    }
+    // 非 Krita 源的不透明度随机（及画世界等无不透明度随机时的流量随机近似）与倾斜不透明度（直立 x=1 恒为 1.0）
+    if (pixel && brush.source !== 'krita') {
+      const abrDormantOp = brush.source === 'abr' && brush._rawPreset && brush.dynamicsControlOpacity == null && !brush.opacityJitterPct;
+      const opJitPct = brush.opacityJitterPct === undefined && brush.source !== 'abr'
+        ? brush.flowJitterPct : brush.opacityJitterPct;
+      const opJit = !abrDormantOp && Number.isFinite(opJitPct) ? clamp(opJitPct / 100, 0, 1) : 0;
+      const tiltOp = Number.isFinite(brush.tiltOpacityDyn) && brush.tiltOpacityDyn > 0
+        ? Math.min(1, brush.tiltOpacityDyn)
+        : (brush.dynamicsControlOpacity === 3 && Number.isFinite(brush.minOpacityRatio) && brush.minOpacityRatio >= 0 && brush.minOpacityRatio < 1
+            ? Math.min(1, 1 - brush.minOpacityRatio) : 0);
+      if (opJit > 0 || tiltOp > 0) {
+        const opChildren = [];
+        if (!pressureOff && brush.pressureOpacity) {
+          const pPts = rebuildPoints(brush, 'Opacity', pressureOff) ||
+            sizeLine(Number.isFinite(brush.minOpacityRatio) ? brush.minOpacityRatio : 0);
+          opChildren.push('<ChildSensor id="pressure"><curve>' + curvePointsText(pPts) + '</curve></ChildSensor>');
+        }
+        if (opJit > 0) {
+          opChildren.push('<ChildSensor id="fuzzy"><curve>' + curvePointsText(sizeLine(1 - opJit)) + '</curve></ChildSensor>');
+        }
+        if (tiltOp > 0) {
+          opChildren.push('<ChildSensor id="declination"><curve>' + curvePointsText(sizeLine(1 - tiltOp)) + '</curve></ChildSensor>');
+        }
+        const opSensor = opChildren.length > 1
+          ? '<!DOCTYPE params> <params id="sensorslist">' + opChildren.join('') + '</params>'
+          : (opJit > 0 ? curveSensorInner(sizeLine(1 - opJit), 'fuzzy') : curveSensorInner(sizeLine(1 - tiltOp), 'declination'));
+        xml = setParam(xml, 'PressureOpacity', 'true');
+        xml = setParam(xml, 'OpacitySensor', opSensor);
+        xml = setParam(xml, 'OpacityUseCurve', 'true');
+        xml = setParam(xml, 'OpacityUseSameCurve', opChildren.length > 1 ? 'false' : 'true');
+        xml = setParam(xml, 'OpacitycurveMode', '0');
+      }
+    }
+    // KisCurveOption::rotationLikeValue adds strength-scaled Fuzzy to
+    // the absolute drawing angle. RotationValue does not scale the heading.
+    if (angle || follows || azimuth) {
+      xml = setParam(xml, 'PressureRotation', 'true');
+      const line = 'id="drawingangle" angleOffset="0" fanCornersEnabled="0" fanCornersStep="30" lockedAngleMode="0"';
+      // Ascension shares RotationValue with fuzzy, unlike an absolute drawing
+      // angle. Limit just the random input so the stylus still turns fully.
+      const axis = follows ? line : 'id="ascension"';
+      const jitter = azimuth && angle
+        ? curvePointsText([{x:0, y:(1 - angle) / 2}, {x:1, y:(1 + angle) / 2}])
+        : '0,0;1,1;';
+      const sensor = follows || azimuth
+        ? (angle
+            ? '<!DOCTYPE params> <params id="sensorslist"><ChildSensor ' + axis +
+              '><curve>0,0;1,1;</curve></ChildSensor><ChildSensor id="fuzzy" rotationModeEnabled="0"><curve>' +
+              jitter + '</curve></ChildSensor></params>'
+            : '<!DOCTYPE params> <params ' + axis + '><curve>0,0;1,1;</curve></params>')
+        : curveSensorInner(sizeLine(0), 'fuzzy');
+      xml = setParam(xml, 'RotationSensor', sensor);
+      xml = setParam(xml, 'RotationUseCurve', 'true');
+      xml = setParam(xml, 'RotationUseSameCurve', (follows || azimuth) ? 'false' : 'true');
+      xml = setParam(xml, 'RotationValue', angle && !azimuth ? fixedNum(angle, 6) : '1');
+    }
+    return xml;
   }
 
   const COLOR_AXES = [
@@ -1835,21 +2541,78 @@
     return sensors;
   }
 
+  function canvasCompositeOp(brush) {
+    if (brush.eraser) return 'erase';
+    const canon = ir && ir.CANVAS_BLEND ? ir.CANVAS_BLEND.fromBrush(brush) : undefined;
+    if (!canon || canon === 'normal') return 'normal';
+    return ir.CANVAS_BLEND.toKrita(canon) || 'normal';
+  }
+
+  function colorPressureSensors(brush, pressureOff) {
+    if (pressureOff || brush.source === 'krita' || brush.source === 'procreate' || safePaintop(brush.paintop) !== 'paintbrush') return [];
+    if (brush.colorPressureOn === false) return [];
+    const rawVal = irKey => (Number.isFinite(brush[irKey]) ? clamp(brush[irKey], 0, 1) : 0);
+    const abrMix = brush.source === 'abr' && brush.colorDynamicsOn !== false && brush.dynamicsControlColor === 2
+      ? clamp(1 - (Number.isFinite(brush.colorMinRatio) ? brush.colorMinRatio : 0), 0, 1) : 0;
+    const axes = [
+      // 画世界 f111 按整圈计，Krita 的 0.5 → 1 只能正向偏移半圈。
+      ['h', Math.min(1, rawVal('colorPressureHue') * (brush.source === 'bru' ? 2 : 1))],
+      ['s', rawVal('colorPressureSaturation')],
+      ['v', rawVal('colorPressureBrightness')],
+      ['Mix', Math.max(rawVal('colorPressureSecondary'), abrMix)]
+    ];
+    return axes.filter(([, amt]) => amt > 0.001).map(([key, amount]) => ({ key, amount }));
+  }
+
   // Krita 像素引擎：KisHSVOption 按 2*y-1 取有符号偏移（强度固定 1），
   // KisPlainColorSource::selectColor 的 Mix 是前景权重。按范围近似，非笔迹等效。
   // 依据 KDE/krita plugins/paintops/libpaintop/ 及 defaultpaintops/brush/KisBrushOpResources.cpp。
-  function writeColorJitter(xml, brush) {
-    for (const { key, amount, perTip } of colorJitterSensors(brush)) {
-      const sensor = perTip ? 'fuzzy' : 'fuzzystroke';
+  function writeColorJitter(xml, brush, pressureOff) {
+    const jitterMap = new Map(colorJitterSensors(brush).map(item => [item.key, item]));
+    const pressMap = new Map(colorPressureSensors(brush, pressureOff).map(item => [item.key, item]));
+    const keys = new Set([...jitterMap.keys(), ...pressMap.keys()]);
+    for (const key of keys) {
+      const jit = jitterMap.get(key);
+      const prs = pressMap.get(key);
       const mix = key === 'Mix';
-      const pts = [{ x: 0, y: mix ? 1 - amount : (1 - amount) / 2 }, { x: 1, y: mix ? 1 : (1 + amount) / 2 }];
       if (mix) xml = setParam(xml, 'ColorSource/Type', 'plain');
+      // 画世界 f114 随压力增加副色，在 Krita 应降低前景权重。
+      const pressurePoints = prs && (mix
+        ? (brush.source === 'bru' ? [{ x: 0, y: 1 }, { x: 1, y: 1 - prs.amount }] : sizeLine(1 - prs.amount))
+        : [{ x: 0, y: 0.5 }, { x: 1, y: 0.5 + prs.amount / 2 }]);
       xml = setParam(xml, 'Pressure' + key, 'true');
-      xml = setParam(xml, key + 'Sensor', curveSensorInner(pts, sensor));
       xml = setParam(xml, key + 'UseCurve', 'true');
-      xml = setParam(xml, key + 'UseSameCurve', 'true');
       xml = setParam(xml, key + 'curveMode', '0');
       xml = setParam(xml, key + 'Value', '1');
+      if (jit && prs) {
+        const jSensor = jit.perTip ? 'fuzzy' : 'fuzzystroke';
+        // For saturation and value, Krita multiplies the pressure response
+        // by the fuzzy factor. Center that product on the pressure-only
+        // result. The maximum is bounded by 1. Hue uses a rotation instead.
+        const scale = key === 's' || key === 'v';
+        // Share the available range proportionally if both effects cannot fit.
+        // Otherwise full jitter leaves both pressure endpoints stuck at 1.
+        const span = scale ? jit.amount / Math.max(1, jit.amount + prs.amount) : jit.amount;
+        const center = 1 - span / 2;
+        const jPts = mix || scale ? sizeLine(1 - span)
+          : [{ x: 0, y: (1 - jit.amount) / 2 }, { x: 1, y: (1 + jit.amount) / 2 }];
+        const pPts = scale
+          ? [{ x: 0, y: 0.5 / center }, { x: 1, y: Math.min(1, (0.5 + prs.amount / 2) / center) }]
+          : pressurePoints;
+        const combined = '<!DOCTYPE params> <params id="sensorslist"><ChildSensor id="' + jSensor + '"><curve>' +
+          curvePointsText(jPts) + '</curve></ChildSensor><ChildSensor id="pressure"><curve>' +
+          curvePointsText(pPts) + '</curve></ChildSensor></params>';
+        xml = setParam(xml, key + 'Sensor', combined);
+        xml = setParam(xml, key + 'UseSameCurve', 'false');
+      } else if (jit) {
+        const sensor = jit.perTip ? 'fuzzy' : 'fuzzystroke';
+        const pts = [{ x: 0, y: mix ? 1 - jit.amount : (1 - jit.amount) / 2 }, { x: 1, y: mix ? 1 : (1 + jit.amount) / 2 }];
+        xml = setParam(xml, key + 'Sensor', curveSensorInner(pts, sensor));
+        xml = setParam(xml, key + 'UseSameCurve', 'true');
+      } else {
+        xml = setParam(xml, key + 'Sensor', curveSensorInner(pressurePoints, 'pressure'));
+        xml = setParam(xml, key + 'UseSameCurve', 'true');
+      }
     }
     return xml;
   }
@@ -1871,23 +2634,33 @@
     return fields;
   }
 
+  function defaultFlowEnabled(brush, pressureOff) {
+    if (pressureOff) return false;
+    if (brush.pressureFlow !== undefined) return brush.pressureFlow === true;
+    if ((brush.source === 'prbr' || brush.source === 'infpainter') &&
+        brush._rawPrbrProps?.['dynamics-properties']?.['pressure - effects flow'] === true) return true;
+    // A stale GoPaint switch or invalid Photoshop minimum is not a
+    // request for the default full-strength pressure curve.
+    if (brush.source === 'gopaint' && brush.gopaintPropBase?.dynamicsControlFlow === 2)
+      return !!ir.flowResponse(brush);
+    if (brush.source === 'abr') return abrFlowFloor(brush) !== undefined;
+    return brush.dynamicsControlFlow === 2;
+  }
+
   /* 模板用：某条传感器的完整曲线族。
      `legacyFallback` 是改动前模板里那一行 Sensor 的 CDATA 兜底（直线）。传了它就意味着
      「这条传感器原来恒定发一行 Sensor」；OpacityUseCurve 必须跟随实际开关。 */
   function curveFamilyRows(brush, prefix, legacyFallback, pressureOff) {
     const flow = prefix === 'Flow' && nativeFlowFields(brush);
     if (flow) return Object.entries(flow).map(([key, value]) => [key, 'string', '<![CDATA[' + value + ']]>']);
-    const pts = rebuildPoints(brush, prefix);
+    const pts = rebuildPoints(brush, prefix, pressureOff);
     if (!pts && !legacyFallback) {
       // In the Pixel engine Flow is always checked. Without an explicit
       // UseCurve flag Krita applies its default pressure sensor, even if
       // the foreign source only supplied a fixed amount (KisKritaSensorPack).
       if (prefix === 'Flow' && safePaintop(brush.paintop) === 'paintbrush' &&
           (brush.source !== 'krita' || pressureOff)) {
-        const nativePrbrFlow = (brush.source === 'prbr' || brush.source === 'infpainter') &&
-          brush._rawPrbrProps?.['dynamics-properties']?.['pressure - effects flow'] === true;
-        const enabled = !pressureOff && (brush.pressureFlow === undefined
-          ? brush.dynamicsControlFlow === 2 || !!nativePrbrFlow : brush.pressureFlow === true);
+        const enabled = defaultFlowEnabled(brush, pressureOff);
         return [['FlowUseCurve', 'string', '<![CDATA[' + enabled + ']]>']];
       }
       return [];
@@ -1932,7 +2705,7 @@
     const spacing = presetSpacing(brush, 0.01);
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
     const hardness = Math.max(0, Math.min(1, brush.hardness === undefined ? 1 : brush.hardness));
-    const angleRad = fixedNum((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180, 6);
+    const angleRad = fixedNum(rebuiltTipRadians(brush), 6);
     let ratio = brush.roundness === undefined ? 1 : brush.roundness / 100;
     ratio = Math.max(0.05, Math.min(1, ratio));
     const pressureSize = !!brush.pressureSize;
@@ -1942,11 +2715,11 @@
     const brushDef = '<Brush spacing="' + spacing + '" autoSpacingCoeff="1" angle="' + angleRad +
       '" BrushVersion="2" type="auto_brush" density="1" useAutoSpacing="0" randomness="0"> ' +
       rebuiltMaskTag(brush, diameter, ratio, hardness) + ' </Brush> ';
-    const compositeOp = brush.eraser ? 'erase' : 'normal';
+    const compositeOp = canvasCompositeOp(brush);
     const params = [
       ['paintop', 'string', cdata(safePaintop(brush.paintop))],
       ['brush_definition', 'string', cdata(brushDef)],
-      ...pixelPaintingModeRows(brush, cdata),
+      ...pixelPaintingModeRows(brush, cdata, pressureOff),
       ['Texture/Pattern/Enabled', 'string', cdata('false')],
       ['CompositeOp', 'string', cdata(compositeOp)],
       ['EraserMode', 'string', cdata(brush.eraser ? 'true' : 'false')],
@@ -1967,14 +2740,14 @@
     let xml = '<Preset name="' + xmlEsc(brush.name || 'brush') + '" paintopid="' + safePaintop(brush.paintop) + '"> ';
     for (const p of params) xml += '<param name="' + p[0] + '" type="' + p[1] + '">' + p[2] + '</param> ';
     xml += '</Preset>';
-    return asciiEntities(writeColorJitter(xml, brush));
+    return asciiEntities(writeColorJitter(xml, brush, pressureOff));
   }
 
   /* Preset XML for a bundle preset that references an image-brush resource. */
   function bundlePresetXml(brush, gbrName) {
     const spacing = presetSpacing(brush, 0.005);
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
-    const angleRad = fixedNum((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180, 6);
+    const angleRad = fixedNum(rebuiltTipRadians(brush), 6);
     const pressureSize = !!brush.pressureSize;
     const pressureOpacity = !!brush.pressureOpacity;
     const cdata = function (s) { return '<![CDATA[' + s + ']]>'; };
@@ -1982,7 +2755,7 @@
     const brushDef = '<Brush type="gbr_brush" BrushVersion="2" ColorAsMask="1" spacing="' + spacing +
       '" BrightnessAdjustment="0" AdjustmentMidPoint="127" useAutoSpacing="0" filename="' + xmlEsc(gbrName) +
       '" angle="' + angleRad + '" scale="1" brushApplication="0" ContrastAdjustment="0" autoSpacingCoeff="1"/>';
-    const compositeOp = brush.eraser ? 'erase' : 'normal';
+    const compositeOp = canvasCompositeOp(brush);
     const params = [
       ['paintop', 'string', cdata(safePaintop(brush.paintop))],
       ['brush_definition', 'string', cdata(brushDef)],
@@ -2101,12 +2874,12 @@
   }
 
   /* Clone a real Krita png_brush preset and swap tip file / scale / spacing / opacity. */
-  function pngPresetXml(brush, tipName, tipWidth, tipHeight, patternName, patternBytes, pressureOff, preserveSmudge) {
+  function pngPresetXml(brush, tipName, tipWidth, tipHeight, pressureOff, preserveSmudge, opts) {
     const smudge = preserveSmudge ? rebuiltSampledColorSmudge(brush) : null;
     const tpl = smudge || loadPresetTemplate();
     const spacing = presetSpacing(brush, 0.005);
     const opacity = Math.max(0, Math.min(1, brush.opacity === undefined ? 1 : brush.opacity));
-    const angleRad = fixedNum((isFinite(brush.angle) ? brush.angle : 0) * Math.PI / 180, 6);
+    const angleRad = fixedNum(rebuiltTipRadians(brush), 6);
     const tipSide = Math.max(1, tipWidth || 200, tipHeight || tipWidth || 200);
     const size = isFinite(brush.sizePx) && brush.sizePx > 0 ? brush.sizePx : 40;
     const scale = size / tipSide;
@@ -2134,7 +2907,7 @@
       return asciiEntities(xml);
     }
     xml = sampledRatio(xml, brush.roundness, false);
-    const mode = rebuiltPixelPaintingMode(brush);
+    const mode = rebuiltPixelPaintingMode(brush, pressureOff);
     if (mode !== undefined) xml = setParamNum(xml, 'PaintOpAction', Number(mode), 0);
     const airbrush = brush.source === 'krita' && brush.paintop === 'paintbrush' && brush._rawParsedFlags?.pixelAirbrushTiming;
     if (airbrush) {
@@ -2142,7 +2915,7 @@
       xml = setParam(xml, 'PaintOpSettings/rate', airbrush);
     }
     xml = setParam(xml, 'EraserMode', brush.eraser ? 'true' : 'false');
-    xml = setParam(xml, 'CompositeOp', brush.eraser ? 'erase' : 'normal');
+    xml = setParam(xml, 'CompositeOp', canvasCompositeOp(brush));
     xml = setParam(xml, 'OpacityValue', fixedNum(opacity, 3));
     xml = setParam(xml, 'FlowValue', fixedNum(Math.max(0, Math.min(1, brush.flowPct === undefined ? 1 : brush.flowPct)), 3));
     const pressureSize=brush.pressureSize===undefined?!!brush.pressure:!!brush.pressureSize;
@@ -2166,8 +2939,13 @@
         for (const [key, value] of Object.entries(flow)) xml = setParam(xml, key, value);
         continue;
       }
-      const pts = rebuildPoints(brush, prefix);
-      if (!pts) continue;
+      const pts = rebuildPoints(brush, prefix, pressureOff);
+      if (!pts) {
+        if (prefix === 'Flow' && !smudge && safePaintop(brush.paintop) === 'paintbrush' &&
+            (brush.source !== 'krita' || pressureOff || brush.pressureFlow === false))
+          xml = setParam(xml, 'FlowUseCurve', String(defaultFlowEnabled(brush, pressureOff)));
+        continue;
+      }
       xml = setParam(xml, prefix + 'Sensor', curveSensorInner(pts));
       xml = setParam(xml, prefix + 'UseCurve', prefix === 'Size' ? String(pressureSize) : prefix === 'Opacity' ? String(pressureOpacity) : 'true');
       xml = setParam(xml, prefix + 'UseSameCurve', 'true');
@@ -2177,7 +2955,9 @@
     for (const [key, value] of Object.entries(rebuiltScatterCurves(brush, pressureOff))) xml = setParam(xml, key, value);
     if (brush.scatterOn !== undefined) {
       const axes = scatterAxesFor(brush, brush._rawParsedFlags);
-      xml = setParam(xml, 'ScatterValue', fixedNum(Math.max(0, Math.min(10, (brush.scatterOn ? (brush.scatterPct || 0) : 0) / 100)), 3));
+      const amount = brush._kritaMask?.primaryScatter ?? brush.scatterPct;
+      xml = setParam(xml, 'ScatterValue', fixedNum(Math.max(0, Math.min(10, (brush.scatterOn ? (amount || 0) : 0) / 100)),
+        brush._kritaMask?.primaryScatter !== undefined ? 6 : 3));
       xml = setParam(xml, 'PressureScatter', brush.scatterOn ? 'true' : 'false');
       if (brush.scatterOn) {
         xml = setParam(xml, 'Scattering/AxisX', axes.x ? 'true' : 'false');
@@ -2185,6 +2965,10 @@
       }
       if ((brush.scatterCount || 1) > 1) xml = setParam(xml, 'Scatter/Count', String(Math.round(brush.scatterCount)));
     }
+    return asciiEntities(writeColorJitter(xml, brush, pressureOff));
+  }
+
+  function writeBundlePattern(xml, brush, patternName, patternBytes, opts, grainPlan) {
     xml = setParam(xml, 'Texture/Pattern/Enabled', patternName ? 'true' : 'false');
     if (patternName) {
       // Native Krita KPP stores a base64 image inside a serialized QByteArray
@@ -2195,15 +2979,54 @@
       xml = setParam(xml, 'Texture/Pattern/Pattern', bytesToB64(util.utf8Encode(bytesToB64(patternBytes))), 'bytearray');
       xml = setParam(xml, 'Texture/Pattern/PatternMD5', bytesToB64(util.utf8Encode(bytesToB64(digest))), 'bytearray');
       xml = setParam(xml, 'Texture/Pattern/Scale', fixedNum((brush.textureScale === undefined ? 1 : brush.textureScale), 3));
-      xml = setParam(xml, 'Texture/Strength/Value', fixedNum(Math.max(0, Math.min(1, brush.textureDepth === undefined ? 0.5 : brush.textureDepth)), 3));
+      const strength = grainPlan?.strength ?? (brush.textureDepth === undefined ? 0.5 : brush.textureDepth);
+      xml = setParam(xml, 'Texture/Strength/Value', fixedNum(Math.max(0, Math.min(1, strength)), 3));
       xml = setParam(xml, 'Texture/Strength/UseCurve', 'false');
-      // The original image already includes explicit inversion. Native tone
-      // controls have a different range; retain neutral settings until calibrated.
+      // A generic bitmap can specify an amount too. An unchecked option
+      // ignores that value in Krita. Keep native effects and ABR blend
+      // mappings on their own paths, including unsupported native modes.
+      const staticPaper = brush.source !== 'krita' && brush.source !== 'abr' &&
+        Number.isFinite(brush.textureDepth) && opts?.fidelity !== false;
+      const mapped = staticPaper ? (grainPlan?.mode ?? ir?.textureModeToKrita(brush) ?? 0) : abrTexture(brush, opts);
+      // At zero strength Overlay still hardens soft edges and non-soft Height
+      // can suppress the entire nib. Soft Multiply preserves the original alpha.
+      const mode = brush.textureDepth === 0 && (mapped === 5 || mapped === 14 || mapped === 15) ? 0 : mapped;
+      if (mode !== undefined) {
+        // Krita 5.3: the unchecked strength option ignores Value and runs
+        // at 100%. UseCurve, independently, keeps the amount static.
+        xml = setParam(xml, 'PressureTexture/Strength/', 'true');
+        // KisMaskingBrushCompositeOp soft texturing attenuates the pattern.
+        // Non-soft Multiply scales the whole dab by the texture strength.
+        xml = setParam(xml, 'Texture/Pattern/TexturingMode', String(mode));
+        // Krita 5.3 manual, Texture > Soft Texturing: Photoshop Height
+        // and Linear Height use the non-soft strength calculation.
+        xml = setParam(xml, 'Texture/Pattern/UseSoftTexturing', String(mode !== 14 && mode !== 15));
+      }
+      // The image already includes explicit inversion.
+      const tone = grainPlan?.tone ?? patternTone(brush, opts);
       xml = setParam(xml, 'Texture/Pattern/Invert', 'false');
-      xml = setParam(xml, 'Texture/Pattern/Brightness', '0');
-      xml = setParam(xml, 'Texture/Pattern/Contrast', '1');
+      xml = setParam(xml, 'Texture/Pattern/Brightness', String(tone.b));
+      xml = setParam(xml, 'Texture/Pattern/Contrast', String(tone.c));
+      if (brush.textureOffsetJitter || (brush.bruTexRandOffsetPct || 0) > 0) {
+        xml = setParam(xml, 'Texture/Pattern/isRandomOffsetX', 'true');
+        xml = setParam(xml, 'Texture/Pattern/isRandomOffsetY', 'true');
+      }
     }
-    return asciiEntities(writeColorJitter(xml, brush));
+    return xml;
+  }
+
+  function patternTone(brush, opts) {
+    const b = brush.textureBrightness, c = brush.textureContrast;
+    const neutral = {b:0, c:1};
+    if (!['abr','krita','brush','procreate','sut','csp'].includes(brush.source) ||
+        (abrTexture(brush, opts) ?? 0) !== 0) return neutral;
+    const offset = Number.isFinite(b) ? b / 100 : 0;
+    const gain = Number.isFinite(c) ? 1 + c / 100 : 1;
+    // A constant non-midgray pattern or a slider outside the native
+    // range cannot be represented by these two controls. Bake it once.
+    if (gain < 0 || gain > 3 || Math.abs(offset) > gain)
+      return {...neutral, bake:g => clamp(Math.round(127.5 + offset * 255 + (g - 127.5) * gain), 0, 255)};
+    return {b:gain ? -offset / gain : 0, c:gain};
   }
 
   function makePatternPng(texture) {
@@ -2213,6 +3036,31 @@
       rgba[o] = v; rgba[o + 1] = v; rgba[o + 2] = v; rgba[o + 3] = 255;
     }
     return png.encode(texture.w, texture.h, rgba);
+  }
+
+  function writePixelMask(xml, brush, mainName, maskName, mask) {
+    const d = brush.dualBrush, tip = brush.dualTip;
+    const scale = d.diameter / Math.max(tip.w, tip.h);
+    const angleRad = fixedNum((Number.isFinite(d.angle) ? d.angle : 0) * Math.PI / 180, 6);
+    const def = '<Brush type="png_brush" brushApplication="0" ColorAsMask="1" BrushVersion="2" filename="' +
+      maskName + '" scale="' + scale + '" spacing="' + mask.spacing / 100 + '" angle="' + angleRad + '" useAutoSpacing="0"/>';
+    xml = setParam(xml, 'PaintOpAction', '2');
+    xml = setParam(xml, 'requiredBrushFilesList', mainName ? mainName + ';' + maskName : maskName);
+    xml = setParamBool(xml, 'MaskingBrush/Enabled', true);
+    xml = setParamBool(xml, 'MaskingBrush/UseMasterSize', true);
+    xml = setParam(xml, 'MaskingBrush/MasterSizeCoeff', String(mask.ratio));
+    xml = setParam(xml, 'MaskingBrush/MaskingCompositeOp', mask.op);
+    const fields = {brush_definition:def, requiredBrushFile:maskName, requiredBrushFilesList:maskName,
+      FlowValue:1, OpacityValue:1, FlowUseCurve:false, OpacityUseCurve:false,
+      PressureSize:false, SizeUseCurve:false, PressureRatio:false, PressureRotation:false, PressureMirror:false,
+      PressureScatter:mask.scatter > 0, ScatterUseCurve:false, ScatterValue:mask.scatter / 100,
+      'Scattering/AxisX':!mask.scatter || !!d.bothAxes, 'Scattering/AxisY':!!mask.scatter || !!d.bothAxes};
+    if (d.roundness !== 100) Object.assign(fields,{PressureRatio:true, RatioUseCurve:false, RatioValue:d.roundness / 100});
+    if (d.flip) Object.assign(fields,{PressureMirror:true, HorizontalMirrorEnabled:true, VerticalMirrorEnabled:false,
+      MirrorSensor:'<!DOCTYPE params> <params id="fuzzy"/>', MirrorUseCurve:true, MirrorUseSameCurve:true,
+      MirrorcommonCurve:'0,0;1,1;', MirrorcurveMode:0, MirrorValue:1});
+    for (const [key, value] of Object.entries(fields)) xml = setParam(xml, MASK_PREFIX + key, String(value));
+    return xml;
   }
 
   function presetPreviewPng(tip) {
@@ -2353,9 +3201,11 @@
     catch (e) { previewPng = png.encode(PREVIEW, PREVIEW, makePreview(null)); }
 
     for (const item of list) {
-      const brush = opts.pressure === false && item.pressureFlow ? { ...item, pressureFlow:false } : item;
+      const {brush, pressureOff} = presetInput(item, opts);
       const base = brush.name || 'brush';
-      const resourceId = util.md5(util.utf8Encode(util.brushFingerprint(brush))).slice(0, 20);
+      const fpBrush = (brush.source === 'krita' && brush.buildUp === true && brush._rawParsedFlags?.pixelPaintingMode === '1')
+        ? Object.assign({}, brush, { buildUp: undefined }) : brush;
+      const resourceId = util.md5(util.utf8Encode(util.brushFingerprint(fpBrush))).slice(0, 20);
       const asciiBase = 'bc_mask3_' + resourceId + '_' + (++bundleIndex);
       // 还原优先：源是 .kpp 时直接复用它的预设 XML（有图片笔尖时才写新资源并替换文件名）
       // 原生像素笔只重建主蒙版，保留预设中的喷枪、传感器等独立设置。
@@ -2365,7 +3215,7 @@
         /<MaskGenerator\b/.test(paramOf(brush._rawXml || '', 'brush_definition') || '');
       if (opts.fidelity !== false && (!opts.forceRebuild || rebuildMask) && brush._rawXml) {
         const scaleOverride=Number.isFinite(opts.sizeScale) && opts.sizeScale>0 && opts.sizeScale!==1;
-        let xml = rawPresetXml(brush, { skipDiameter: scaleOverride, rebuildMask }) || brush._rawXml;
+        let xml = rawPresetXml(brush, { skipDiameter: scaleOverride, rebuildMask, pressureOff }) || brush._rawXml;
         // rawPresetXml 已处理显式橡皮编辑。旧预设可能仅有 CompositeOp，不能再补一条 EraserMode=false。
         if (opts.noTextureBake === true) xml = setParam(xml, 'Texture/Pattern/Enabled', 'false');
         else if (brush._rawKritaLinkedPattern?.bytes) {
@@ -2407,30 +3257,19 @@
           });
           xml=setParam(xml,'brush_definition',patched);
         }
-        if (opts.pressure === false) {
-          xml = disableMaskPressure(xml);
-          if (brush.paintop === 'paintbrush') xml = disablePixelAuxPressure(xml);
-          else if (brush.source === 'krita' && brush.paintop === 'colorsmudge') {
-            const params = collectParams(xml);
-            if (params.paintop?.text === 'colorsmudge') {
-              // Leave unchecked/neutral amounts dormant and preserve non-pressure sensors.
-              for (const key of ['SmudgeRate', 'ColorRate']) {
-                const text = params[key + 'Value']?.text || '';
-                if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) continue;
-                const strength = Number(text);
-                if (strength > 0 && strength <= 1) xml = disablePixelAuxPressureAxis(xml, params, key);
-              }
-            }
-          }
+        if (pressureOff) {
+          xml = disableNativeAuxPressure(xml, brush);
         }
-        if(opts.pressure!==undefined) {
+        if (opts.pressure !== undefined || pressureOff) {
+          const pSize = pressureOff ? false : !!brush.pressureSize;
+          const pOp = pressureOff ? false : !!brush.pressureOpacity;
           if (!(brush._rawParsedFlags && brush._rawParsedFlags.pixelSize)) {
-            xml=setParam(xml,'PressureSize',String(!!brush.pressureSize));
-            xml=setParam(xml,'SizeUseCurve',String(!!brush.pressureSize));
+            xml = setParam(xml, 'PressureSize', String(pSize));
+            xml = setParam(xml, 'SizeUseCurve', String(pSize));
           }
           if (!(brush._rawParsedFlags && brush._rawParsedFlags.pixelOpacity)) {
-            xml=setParam(xml,'PressureOpacity',String(!!brush.pressureOpacity));
-            xml=setParam(xml,'OpacityUseCurve',String(!!brush.pressureOpacity));
+            xml = setParam(xml, 'PressureOpacity', String(pOp));
+            xml = setParam(xml, 'OpacityUseCurve', String(pOp));
           }
         }
         xml = writeTips(brush, xml, asciiBase + '_tip.png');
@@ -2450,20 +3289,41 @@
         const tipBytes = pngTipPng(tip);
         files.push({ name: 'brushes/' + tipName, data: tipBytes });
         manifest.push({ path: 'brushes/' + tipName, type: 'brushes', md5: util.md5(tipBytes) });
-        let patternName = null, patBytes = null;
-        if (brush.hasTexture && opts.noTextureBake !== true && brush._kritaPattern) {
-          patternName = asciiBase + '_tex.png';
-          patBytes = makePatternPng(brush._kritaPattern);
-          files.push({ name: 'patterns/' + patternName, data: patBytes });
-          manifest.push({ path: 'patterns/' + patternName, type: 'patterns', md5: util.md5(patBytes) });
-        } else if (brush.hasTexture && opts.noTextureBake !== true) {
-          warnings.push((brush.name || '未命名') + '：缺少纹理原图，Krita重建时禁用纹理');
-        }
-        xml = pngPresetXml(brush, tipName, tip.w, tip.h, patternName, patBytes, opts.pressure === false, opts.pressure === undefined);
+        xml = pngPresetXml(brush, tipName, tip.w, tip.h, pressureOff, !pressureOff && opts.pressure === undefined, opts);
       } else {
-        xml = circlePresetXml(brush, opts.pressure === false);
-        if (brush.hasTexture && opts.noTextureBake !== true) warnings.push((brush.name || '未命名') + '：Krita过程笔尖分支未附加纹理图');
+        xml = circlePresetXml(brush, pressureOff);
       }
+      let patternName = null, patBytes = null, grainPlan;
+      if (brush.hasTexture && opts.noTextureBake !== true && brush._kritaPattern) {
+        const grain = brush.textureBlendMode ?? (brush.source === 'procreate'
+          ? ir.procreateGrainName(brush.grainBlendMode) : undefined);
+        if (opts.fidelity !== false) grainPlan = ir.kritaFixedGrain(brush, grain);
+        const label = ir.kritaUnsupportedGrain(grain);
+        if (label && brush.textureDepth > 0 &&
+            (brush.source === 'procreate' || brush.source === 'gopaint')) {
+          const target = grainPlan?.label ?? '正片叠底';
+          warnings.push((brush.name || '未命名') + '：Krita 纹理没有「' + label + '」模式，已近似为' + target);
+        }
+        patternName = asciiBase + '_tex.png';
+        const texture = brush._kritaPattern;
+        // textureGray has already applied the source Invert switch. Only
+        // reverse the effective grain for modes with opposite polarity.
+        const bake = grainPlan?.invert ? g => 255 - g : patternTone(brush, opts).bake;
+        patBytes = makePatternPng(bake ? {...texture, gray:Uint8Array.from(texture.gray, bake)} : texture);
+        files.push({ name: 'patterns/' + patternName, data: patBytes });
+        manifest.push({ path: 'patterns/' + patternName, type: 'patterns', md5: util.md5(patBytes) });
+      } else if (brush.hasTexture && opts.noTextureBake !== true) {
+        warnings.push((brush.name || '未命名') + '：缺少纹理原图，Krita重建时禁用纹理');
+      }
+      xml = writeBundlePattern(xml, brush, patternName, patBytes, opts, grainPlan);
+      if (brush._kritaMask) {
+        const maskName = asciiBase + '_mask.png';
+        const maskBytes = pngTipPng(grayTip(brush.dualTip));
+        files.push({name:'brushes/' + maskName, data:maskBytes});
+        manifest.push({path:'brushes/' + maskName, type:'brushes', md5:util.md5(maskBytes)});
+        xml = writePixelMask(xml, brush, tip && asciiBase + '_tip.png', maskName, brush._kritaMask);
+      }
+      xml = writePixelTipDynamics(xml, brush, pressureOff);
       const kppName = asciiBase + '.kpp';
       const kppBytes = png.injectText(presetPreviewPng(brush.tip), { version: '2.2', preset: xml });
       files.push({ name: 'paintoppresets/' + kppName, data: kppBytes });
@@ -2493,7 +3353,7 @@
     return { bytes: bytes, count: list.length, files: all.length, warnings: warnings };
   }
 
-  const api = { isKpp, parseKpp, looseReferences, brushResourcePool, writeKpp, writeBundle, bundleHardnessMode, sensorPointsFor, colorJitterSensors, tiledSubtractGrain, staticBruSubtractEligible, staticBruSubtractMask };
+  const api = { isKpp, parseKpp, looseReferences, brushResourcePool, writeKpp, writeBundle, projectBruTransfer, bundleHardnessMode, dormantPixelFlow, sensorPointsFor, abrFlowFloor, abrTipJitter, pixelTipSizeJitter, pixelTipMotion, abrMask, abrTexture, gaussSampleTip, colorJitterSensors, subtractCoverage, tiledSubtractGrain, staticBruSubtractEligible, staticBruSubtractMask };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { krita: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

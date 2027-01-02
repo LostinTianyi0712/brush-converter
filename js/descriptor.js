@@ -10,13 +10,14 @@
 
   function Reader(bytes, pos) { this.b = bytes; this.p = pos || 0; }
   Reader.prototype = {
-    u8: function () { return this.b[this.p++]; },
-    u16: function () { const v = (this.b[this.p] << 8) | this.b[this.p + 1]; this.p += 2; return v; },
-    i32: function () { const b = this.b, p = this.p; this.p += 4; return (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]; },
-    u32: function () { const b = this.b, p = this.p; this.p += 4; return ((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]) >>> 0; },
-    f64: function () { const v = util().f64(this.b, this.p); this.p += 8; return v; },
-   f32be: function () { const v = new DataView(this.b.buffer, this.b.byteOffset + this.p, 4).getFloat32(0, false); this.p += 4; return v; },
-    raw: function (n) { const v = this.b.subarray(this.p, this.p + n); this.p += n; return v; },
+    need: function (n) { if (n < 0 || this.p + n > this.b.length) throw new Error('descriptor 数据截断'); },
+    u8: function () { this.need(1); return this.b[this.p++]; },
+    u16: function () { this.need(2); const v = (this.b[this.p] << 8) | this.b[this.p + 1]; this.p += 2; return v; },
+    i32: function () { this.need(4); const b = this.b, p = this.p; this.p += 4; return (b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]; },
+    u32: function () { this.need(4); const b = this.b, p = this.p; this.p += 4; return ((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]) >>> 0; },
+    f64: function () { this.need(8); const v = util().f64(this.b, this.p); this.p += 8; return v; },
+    f32be: function () { this.need(4); const v = new DataView(this.b.buffer, this.b.byteOffset + this.p, 4).getFloat32(0, false); this.p += 4; return v; },
+    raw: function (n) { this.need(n); const v = this.b.subarray(this.p, this.p + n); this.p += n; return v; },
     left: function () { return this.b.length - this.p; }
   };
 
@@ -35,14 +36,17 @@
   function readId(r) {
     const len = r.u32();
     if (len === 0) {
+      if (r.left() < 4) throw new Error('descriptor id 截断');
       const s = util().ascii(r.b, r.p, 4); r.p += 4; return s;
     }
     if (len > MAX_STR) throw new Error('descriptor id 过长');
+    if (len > r.left()) throw new Error('descriptor id 截断');
     const s = util().ascii(r.b, r.p, len); r.p += len;
     return s.replace(/\u0000+$/, '');
   }
 
   function readTypeTag(r) {
+    if (r.left() < 4) throw new Error('descriptor 类型标记截断');
     const s = util().ascii(r.b, r.p, 4); r.p += 4; return s;
   }
 
@@ -50,6 +54,7 @@
     const len = r.u32();
     if (len === 0) return '';
     if (len > MAX_STR) throw new Error('descriptor 字符串过长');
+    if (len * 2 > r.left()) throw new Error('descriptor 字符串截断');
     let s = '';
     for (let i = 0; i < len; i++) {
       const cu = (r.b[r.p] << 8) | r.b[r.p + 1];
@@ -65,13 +70,13 @@
     const items = [];
     for (let i = 0; i < n; i++) {
       const t = readTypeTag(r);
-      if (t === 'prop') items.push(['prop', readId(r), readId(r)]);
-      else if (t === 'Clss') items.push(['Clss', readId(r)]);
-      else if (t === 'Enmr') items.push(['Enmr', readId(r), readId(r), readId(r)]);
-      else if (t === 'rele') items.push(['rele', readId(r), readId(r)]);
+      if (t === 'prop') items.push(['prop', readUnicode(r), readId(r), readId(r)]);
+      else if (t === 'Clss') items.push(['Clss', readUnicode(r), readId(r)]);
+      else if (t === 'Enmr') items.push(['Enmr', readUnicode(r), readId(r), readId(r), readId(r)]);
+      else if (t === 'rele') items.push(['rele', readUnicode(r), readId(r), r.i32()]);
       else if (t === 'Idnt') items.push(['Idnt', r.i32()]);
       else if (t === 'indx') items.push(['indx', r.u32()]);
-      else if (t === 'name') items.push(['name', readId(r), readUnicode(r)]);
+      else if (t === 'name') items.push(['name', readUnicode(r), readId(r), readUnicode(r)]);
       else throw new Error('未知引用类型 ' + t);
     }
     return { type: 'ref', items };
@@ -85,7 +90,7 @@
       case 'doub': return r.f64();
       case 'TEXT': return readUnicode(r);
       case 'enum': return { type: 'enum', typeId: readId(r), value: readId(r) };
-      case 'UntF': return { type: 'unit', unit: util().ascii(r.b, r.p, 4), value: (r.p += 4, r.f64()) };
+      case 'UntF': return { type: 'unit', unit: readTypeTag(r), value: r.f64() };
       case 'VlLs': {
         const n = r.u32(); const arr = [];
     guardCount(r, n, 4, 'VlLs'); // 【第196轮】计数不得超出剩余字节（第189轮审查 P1-#3：52 字节 ABR 声明 1e8 项会卡死界面）
@@ -113,7 +118,7 @@
       case 'UnFl': {
         // PS 规范：4 字节单位签名（如 '#Pxl'）+ 单个大端 float32。
         // 旧实现把签名当 count、再按小端读 float32，纯读取路径必错。
-        const unit = util().ascii(r.b, r.p, 4); r.p += 4;
+        const unit = readTypeTag(r);
         const v = r.f32be();
         return { type: 'floatlist', items: [v], unit: unit };
       }
@@ -126,8 +131,10 @@
           const t = readTypeTag(r);
           if (t === 'UnFl') {
             // Adobe 怪癖：ObAr 内的 UnFl 是「单位签名 + count + count×大端 float64」
-            const unit = util().ascii(r.b, r.p, 4); r.p += 4;
-            const cnt = r.u32(); const arr = [];
+            const unit = readTypeTag(r);
+            const cnt = r.u32();
+            guardCount(r, cnt, 8, 'ObAr.UnFl');
+            const arr = [];
             for (let k = 0; k < cnt; k++) arr.push(r.f64());
             items.push({ tag: t, unit: unit, items: arr });
           } else {
@@ -173,7 +180,7 @@
   // unrelated item byte-for-byte, including its original charID/stringID form.
   function patchDescriptor(bytes, patches) {
     const r=new Reader(bytes,0),root=readDescriptorBody(r,0),u=util();
-    function id(key){const b=u.utf8Encode(key);return u.concat([be32(key.length===4?0:b.length),b]);}
+    function id(key){const b=u.utf8Encode(key);return u.concat([be32(b.length===4?0:b.length),b]);}
     function be32(n){return new Uint8Array([(n>>>24)&255,(n>>>16)&255,(n>>>8)&255,n&255]);}
     function apply(node,list){
       const parts=[],seen=new Set();
@@ -200,8 +207,8 @@
     const peek = r.u32();
     if (peek === 0) {
       const next = r.u32();
-      if (next === 0) { r.p += 4; }
-      else { r.p += next; }
+      if (next === 0) { r.need(4); r.p += 4; }
+      else { r.need(next); r.p += next; }
     } else if (peek === 1) {
       const ch = r.u16();
       if (ch === 0) { readId(r); }
@@ -214,6 +221,7 @@
       readUnicode(r); readId(r);
     }
     const count = r.u32();
+    guardCount(r, count, 8, 'descBlock');
     const root = { type: 'descriptor', name: '', classId: '', items: [] };
     for (let i = 0; i < count; i++) {
       const key = readId(r);

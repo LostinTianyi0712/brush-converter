@@ -49,16 +49,40 @@
     return brush.pressureSize === undefined ? !!brush.pressure : !!brush.pressureSize;
   }
 
+  // PS has just one set of dynamics. Prefer the original pen tail when
+  // present, but never replace a user's edits with saved touch/pen values.
+  function abrPencilTail(brush) {
+    const p = brush._params, base = brush._rawNormalized;
+    if (brush.source !== 'procreate' || brush._bruExtra || !base || !p ||
+        !['taperOn','taperStartLength','taperEndLength','taperSize','taperOpacity'].every(k => brush[k] === base[k]) ||
+        !(p.pencilTaperEndLength > 0) || !(p.pencilTaperSize > 0 || p.pencilTaperOpacity > 0)) return;
+    if (![p.pencilTaperSize,p.pencilTaperOpacity,p.pencilTaperStartLength,p.pencilTaperEndLength]
+        .every(n => Number.isFinite(n) && n >= 0 && n <= 1)) return;
+    return {size:p.pencilTaperSize, opacity:p.pencilTaperOpacity, end:p.pencilTaperEndLength};
+  }
+
   /* 锥度→PS渐隐（Fade）近似：ABR 没有锥度字段，用「渐隐」（控制码 1 + fStp 步数）
      模拟收笔时尺寸/不透明度衰减。ABR 每个笔尖属性只能挂一个控制源，
      笔压/倾斜已占用时不覆盖（优先保压感）。 */
   function abrTaperFade(brush) {
     if (!brush || !brush.taperOn) return { applied: false };
-    const srcCtlSize = brush.dynamicsControlSize == null ? (pressureSizeOn(brush) ? 2 : (brush.tiltSizeDyn > 0 ? 3 : 0)) : brush.dynamicsControlSize;
+    // Procreate stores the strength even if the taper has no length.
+    // Require explicit zeroes for both input devices. Older archives can
+    // omit the lengths and a user may have edited the normalized values.
+    const p = brush._params;
+    if (brush.source === 'procreate' && !brush._bruExtra &&
+        brush.taperStartLength === 0 && brush.taperEndLength === 0 &&
+        p?.taperStartLength === 0 && p.taperEndLength === 0 &&
+        p.pencilTaperStartLength === 0 && p.pencilTaperEndLength === 0)
+      return { applied: false, zeroLength: true };
+    const bruFullMinSizeNoop = brush.source === 'bru' && brush.minSizeRatio >= 0.999 && !brush.sizeJitterPct;
+    const srcCtlSize = brush.dynamicsControlSize == null ? (pressureSizeOn(brush) && !bruFullMinSizeNoop ? 2 : (brush.tiltSizeDyn > 0 ? 3 : 0)) : brush.dynamicsControlSize;
     const srcCtlOpacity = brush.dynamicsControlOpacity == null ? (brush.pressureOpacity ? 2 : (brush.tiltOpacityDyn > 0 ? 3 : 0)) : brush.dynamicsControlOpacity;
-    const taperSize = Math.max(0, Math.min(1, brush.taperSize === undefined ? 0.5 : brush.taperSize));
-    const taperOpacity = Math.max(0, Math.min(1, brush.taperOpacity === undefined ? 0.5 : brush.taperOpacity));
+    const pen = abrPencilTail(brush);
+    const taperSize = pen ? pen.size : Math.max(0, Math.min(1, brush.taperSize === undefined ? 0.5 : brush.taperSize));
+    const taperOpacity = pen ? pen.opacity : Math.max(0, Math.min(1, brush.taperOpacity === undefined ? 0.5 : brush.taperOpacity));
     const out = { applied: false };
+    if (pen) out.pen = pen;
     if (!srcCtlSize && taperSize > 0.001) {
       out.sizeCtl = 1;
       out.sizeSteps = Math.round(24 + 96 * taperSize);
@@ -81,6 +105,17 @@
       'flowPct','pressureCurve','pressureCurves','prop18'].some(function (key) { return opts[key] !== undefined; });
   }
 
+  // A scalar Variant patch cannot replace the linked material.layer.
+  // Compare content, including in-place byte edits and geometry, not object
+  // identity. Paper is stored outside the public brush fingerprint.
+  function sutTipMatches(b) {
+    return b._sutTipState === undefined || b._sutTipState === util.brushFingerprint({tip:b.tip});
+  }
+  function sutPaperMatches(b) {
+    return b._sutPaperState === undefined ||
+      b._sutPaperState === util.brushFingerprint({paper:b._patternPixels});
+  }
+
   // A SUT can contain current/initial variants. Preserve its private material
   // only when every parsed variant is selected and unchanged, including after
   // a Worker structured clone. A subset must never reintroduce hidden brushes.
@@ -91,7 +126,7 @@
     if (members.length !== group.count) return null;
     const indices = new Set();
     for (const b of members) {
-      if (!rawBrushUnchanged(b, opts)) return null;
+      if (!rawBrushUnchanged(b, opts) || !sutPaperMatches(b)) return null;
       indices.add(b._rawSutIndex);
     }
     return indices.size === group.count ? group : null;
@@ -105,7 +140,10 @@
     if (!group || !group.bytes) return null;
     const members = [];
     for (const b of list) {
-      if (b && b._rawSutGroup === group) members.push({ brush: b, index: b._rawSutIndex });
+      if (b && b._rawSutGroup === group) {
+        if (!sutTipMatches(b) || !sutPaperMatches(b)) return null;
+        members.push({ brush: b, index: b._rawSutIndex });
+      }
     }
     if (!members.length || members.length !== group.count ||
         new Set(members.map(m => m.index)).size !== group.count) return null;
@@ -123,10 +161,13 @@
       name: name || (filename || '').replace(/^.*[\\/]/,'').replace(/\.sut$/i,'') || 'brush',
       includeInitialVariants: !!options?.includeInitialVariants
     };
+    const pixelHashes = new WeakMap();
     result.brushes.forEach(function (b, i) {
       b._rawSutGroup = group;
       b._rawSutIndex = i;
-      b._rawBrushState = util.brushFingerprint(b);
+      b._rawBrushState = util.brushFingerprint(b, pixelHashes);
+      b._sutTipState = util.brushFingerprint({tip:b.tip}, pixelHashes);
+      b._sutPaperState = util.brushFingerprint({paper:b._patternPixels}, pixelHashes);
     });
     return result;
   }
@@ -316,6 +357,8 @@
   }
   function withSizeAndSpacing(brush, opts) {    opts = opts || {};
     const b = Object.assign({}, brush);
+    const pitch = gobrush.stampDistancePct(brush, opts);
+    if (pitch !== undefined) b.spacingPct = pitch;
     if (Number.isFinite(opts.sizeScale) && opts.sizeScale > 0) {
       b.sizePx = clampScaledSize((brush.sizePx || 40) * opts.sizeScale, clampScaledSize(brush.sizePx, 40));
       /* 第201轮：记下钳制后实际生效的倍数。原生 XML 透传的写端（Krita .kpp）不用 sizePx、而是直接给 XML 里的
@@ -336,17 +379,30 @@
   }
 
   function angleControlAliases(brush) {
+    // A CSP main-shape direction is attested for one linked material.
+    // Explicit zeroes, a replacement bitmap and compound shapes take priority.
+    const linked = (brush.source === 'csp' || brush.source === 'mtd') && brush._cspStroke?.lineShapeRgba;
+    if (linked && brush.dynamicsControlAngle === 6 &&
+        (brush.bruRotationMode === 0 || brush.tip?.rgba !== linked || brush.tipSource === 'grain' ||
+         brush.flipX || brush.flipY || brush.flipXJitter || brush.flipYJitter ||
+         brush.cspRibbon || brush.scatterOn || brush.angleJitterDeg > 0 || !sutTipMatches(brush))) {
+      return {...brush, dynamicsControlAngle:0};
+    }
     // Photoshop 2026 的 angleDynamics.bVTy=7 表示跟随笔迹方向。
     // 只补跨格式的朝向别名；原生 7 仍用于 ABR 原位修改和重建。
     if (brush.source === 'abr' && brush.dynamicsControlAngle === 7 && brush.bruRotationMode === undefined) {
       return {...brush, bruRotationMode:1};
     }
-    // Procreate exposes both target aliases. A changed control must not be
-    // overwritten by the unchanged snapshot of the other target's setting.
-    if (brush.source==='procreate' && brush._rawNormalized) {
-      const before=brush._rawNormalized;
-      if (brush.bruRotationMode!==before.bruRotationMode && brush.dynamicsControlAngle===before.dynamicsControlAngle) return Object.assign({},brush,{dynamicsControlAngle:brush.bruRotationMode===1?6:0});
-      if (brush.dynamicsControlAngle!==before.dynamicsControlAngle && brush.bruRotationMode===before.bruRotationMode) return Object.assign({},brush,{bruRotationMode:brush.dynamicsControlAngle===6?1:0});
+    if (brush.source === 'procreate') brush = ir.procreateDirectionAliases(brush);
+    if (brush.source === 'ibispaint') {
+      const wasFollowing = brush._ipvMeta?.trial?.followRotation;
+      if ((wasFollowing && (brush.bruRotationMode === 0 || brush.dynamicsControlAngle === 0)) ||
+          (wasFollowing !== false && brush.angleFollowStroke === false &&
+            (brush.bruRotationMode === 1 || brush.dynamicsControlAngle === 6)))
+        return {...brush, angleFollowStroke:false, bruRotationMode:0, dynamicsControlAngle:0};
+    }
+    if (brush.angleFollowStroke === true && brush.bruRotationMode === undefined && brush.dynamicsControlAngle === undefined) {
+      return Object.assign({}, brush, { bruRotationMode: 1, dynamicsControlAngle: 6 });
     }
     return brush;
   }
@@ -357,7 +413,7 @@
     const flow = brush.kritaCurves && brush.kritaCurves.Flow;
     // Do not repurpose a cached opacity curve when Pixel Flow is independent.
     // The model returns a panel percentage; bru.js encodes pct / 100 - 1.
-    if (pixel) return brush.pressureFlow ? hsjModel.curveToInfluencePct(flow) : undefined;
+    if (pixel) return brush.pressureFlow && pixel.wash ? hsjModel.curveToInfluencePct(flow) : undefined;
     return hsjModel.curveToInfluencePct(
       (brush.procreatePressureCurves && brush.procreatePressureCurves.dynamicsPressureOpacityCurve) || flow);
   }
@@ -368,6 +424,7 @@
     b.pressureSize = opts.pressure === undefined ? pressureSizeOn(brush) : !!opts.pressure;
     b.pressureOpacity = opts.pressure === false ? false : !!brush.pressureOpacity;
     if (opts.pressure === false && b.pressureFlow) b.pressureFlow = false;
+    if (opts.pressure === false && b.pressureSmudge) b.pressureSmudge = false;
     b.pressure = b.pressureSize || b.pressureOpacity;
     // Krita 的纹理随机偏移是两轴独立布尔，目标（Procreate/BRU f30/GoPaint）只有一个总开关；
     // 仅两轴相同时映射，且不覆盖显式/Procreate 原生的 textureOffsetJitter 偏好。
@@ -774,9 +831,16 @@
         (hsjModel.textureMeanOfPlain(plain) < 100 || hsjModel.grainStd(plain) >= 100) ? 64 : 128;
       if (plain && plain.w >= minW && plain.h >= minW && grainHasPattern(plain)) {
         const fixed = dense === 'spray';
+        // 第342/366轮：固定纸纹的画布周期为源图宽 × 比例 / √2，画世界则为图宽 × f24。
+        // 精简图库只保留最长边 512 px，无法按缩略图倒推原宽。保留它及散布喷纹的旧标定。
+        const fullPaper = fixed && !brush.scatterOn && !(brush.scatterCount > 1) &&
+          brush._params.textureApplication === 1 && brush._params.textureScale > 0 &&
+          !brush._patternPixels && !brush.textureRotation && !brush.grainRotationFollow &&
+          (brush.grainFromLibrary ? Math.max(plain.w, plain.h) > 512 : brush._rawGrain?.length);
         const period = fixed ? (plain.w >= 1024 ? 900 : 256)
           : Math.min(BRU_MAX_SIZE_PX, brush.sizePx * (opts.sizeScale || 1));
-        let scale = period * brush.textureScale / plain.w;
+        let scale = fullPaper ? Math.max(0.01, Math.min(20, brush.textureScale / Math.SQRT2))
+          : period * brush.textureScale / plain.w;
         // 关闭缩放跟随的滚动纸纹转为静态时，用笔径与画布参考周期的几何平均，兼顾小笔径与纹理尺度。
         if (dense === 'moving' && brush._params.textureZoom === 0 && !brush.grainRotationFollow &&
             brush.grainFromLibrary && brush.textureScale > 1) scale = Math.sqrt(period * 256) * brush.textureScale / plain.w;
@@ -849,16 +913,55 @@
     const lib = isNode ? require('./hsj-textures-lib.js') : (root.BC && root.BC.hsjTextureLib);
     const hit = lib && lib.matchKnown(plain.w, plain.h, plain.gray);
     if (hit) return { id:hit };
+    // 第625、366轮：PS 图案和画世界纹理周期均为原图宽 × 缩放。
+    // 密集落印烘焙后会填平纹理。按 TxtC 保留逐印或画布采样。
+    // 第876轮 D000–004、E000：逐笔尖反相在 50%～100% 深度均无墨。
+    // 将反相应用到独立灰度图一次，固定纸纹仍使用原图和原生开关。
+    // 加深族用正片叠底近似。逐印颜色加深受笔尖覆盖率影响大，仍走原烘焙路径。
+    if (brush.source === 'abr' && hsjModel.abrGrainLayer(brush, opts)) {
+      const noInvert = brush.abrTextureCoverage && !!brush.textureInverted;
+      if (noInvert) {
+        for (let i = 0; i < plain.gray.length; i++) plain.gray[i] = 255 - plain.gray[i];
+      }
+      return { custom:true, plain, noInvert, scale:brush.textureScale, grainLayer:true, abrPerTip:brush.abrTextureCoverage,
+        uiDepthOverride:brush.textureDepth, neutralTone:true };
+    }
+    // GoPaint has a 13-entry grain menu, independent of canvas blend.
+    // Retain the real image and its polarity once. BRU per-dab sampling
+    // approximates movement but cannot follow grain rotation or zoom.
+    if (brush.source === 'gopaint' && !brush.dualOn && !brush._bruExtra &&
+        !brush.gopaintGrainRotation && !brush.grainRotationFollow &&
+        !opts.forceRebuild && opts.fidelity !== false && opts.referenceFrame !== 'legacy' &&
+        brush.textureDepth > 0 && ir.bruGrainCode(brush) !== undefined &&
+        brush.textureScale >= .01 && brush.textureScale <= 20 &&
+        plain.gray.some(v => v !== plain.gray[0])) {
+      // R874. HSJ Pro produced no ink with per-tip Dodge/Subtract at
+      // 55, 85, 99 and 100%. Canvas sampling retained both f84 and depth.
+      const mode = ir.bruGrainCode(brush);
+      const perTip = brush.gopaintProps?.grainMode !== 1 && mode !== 5 && mode !== 9;
+      return {custom:true, plain, scale:brush.textureScale, grainLayer:true,
+        abrPerTip:perTip, uiDepthOverride:brush.textureDepth};
+    }
     if (brush.source !== 'procreate') return null;
     // 【第366轮 Phase 2】纹理缩放换算归口至 core/model-hsjpro.js（实测 tile_px = tex_w × f24）。
     const isTexturized = !!(brush._params && Number(brush._params.textureApplication) === 1);
     const isHiRes = plain.w >= 1024 && !!brush._params && !brush._bruExtra;
     const scale = hsjModel.computeTextureScale(brush, plain.w, opts);
     if (!(scale >= 0.01 && scale <= 20)) return null;
-    if (hsjModel.fixedGrainMask(brush, plain, opts)) {
-      // 无移动、无缩放跟随的高分辨率纸纹不应随笔径跨过 40px 而跳变。
-      const paperScale = isHiRes && brush._params.textureZoom === 0 && brush._params.textureMovement === 0
-        ? Math.min(20, 900 * brush.textureScale / plain.w) : scale;
+    // Procreate measures the diagonal, BRU f24 the side. Retain the
+    // existing wash calibration for edited, moving or replacement paper.
+    const fixed = fixedGrainScale(brush);
+    const measured = opts?.referenceFrame !== 'legacy' && opts?.textureScale === undefined &&
+      !opts?.forceRebuild && opts?.grainMode !== 'tip' && fixed >= .01 && fixed <= 20 &&
+      brush._params.textureScale === brush.textureScale && brush._grainRgba.w === plain.w &&
+      brush._rawGrainState === util.brushFingerprint({tip:brush._grainRgba});
+    const raster = measured && !brush.shapeFromLibrary && brush._rawShape?.length &&
+      !brush.shapeInverted && brush.roundness === 100 &&
+      brush._rawTipState === util.brushFingerprint({tip:brush.tip});
+    if (hsjModel.fixedGrainMask(brush, plain, opts, raster)) {
+      const paperScale = measured ? fixed :
+        isHiRes && brush._params.textureZoom === 0 && brush._params.textureMovement === 0
+          ? Math.min(20, 900 * brush.textureScale / plain.w) : scale;
       return { custom:true, scale:paperScale, plain, grainLayer:true, fixedPaperFill:true,
         uiDepthOverride:brush.textureDepth, neutralTone:true };
     }
@@ -1460,7 +1563,7 @@
     // Tilt is independent of pressure and static geometry. Save each
     // observed threshold verbatim; do not derive one angle from another.
     { keys: ['dynamicsTiltAngle', 'sizeTiltAngle', 'opacityTiltAngle', 'gradationTiltAngle', 'bleedTiltAngle'],
-      controls: ['tiltAngleDyn'], directTilt: 'tiltAngleDyn', range: [0, 1] },
+      controls: ['tiltAngleDeg'], range: [0, 1] },
     { keys: ['dynamicsTiltSize'], controls: ['tiltSizeDyn', 'tiltJitterPct', 'dynamicsControlSize'],
       directTilt: 'tiltSizeDyn', range: [0, 1] },
     { keys: ['dynamicsTiltOpacity'], controls: ['tiltOpacityDyn', 'dynamicsControlOpacity'],
@@ -1517,10 +1620,7 @@
       (!Number.isFinite(v) || v < group.range[0] || v > group.range[1] || (group.toggle && !Number.isInteger(v))));
   }
   function renderOverridden(group, brush, opts, keepSize) {
-    // Only control 3 drives angle from tilt. A BRU rotation alias (2/5/6)
-    // is resolved after the baseline is captured and is not a tilt edit.
-    return (group.directTilt === 'tiltAngleDyn' && brush.dynamicsControlAngle === 3) ||
-      (group.usesPressure && opts.pressure !== undefined) || (group.usesSize && !keepSize) ||
+    return (group.usesPressure && opts.pressure !== undefined) || (group.usesSize && !keepSize) ||
       (group.usesCurve && (opts.pressureCurve !== undefined || opts.pressureCurves !== undefined));
   }
   // Preserve only the observed native three-point curve: endpoints first,
@@ -2181,7 +2281,7 @@
       // bcPA normally shares its original f122 with bcPS. If the latter
       // was stripped, the newly parsed selector isn't evidence of the old
       // one. Project the verified native pair forward; never invert a tie
-      // (e.g. both Procreate 4 and 20 produce BRU Lighten).
+      // (e.g. both Procreate 18 and 19 produce BRU Darken).
       if (mode === undefined && checkChild && saved.state.link && saved.state.enabled === true &&
           saved.state.dualMode === undefined && !brush._pcScalar && brush.source === 'bru') {
         for (const layer of [brush, brush.dualSubBrush]) {
@@ -2467,30 +2567,28 @@
     return edit;
   }
 
-  function editedPressureFields(bytes, edit, bridge) {
+  function editedPressureFields(bytes, edit) {
     const fields = pbScan(bytes, 0, bytes.length);
     if (bytes.length && (!fields.length || fields[fields.length - 1].end !== bytes.length)) return null;
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const raw = {};
     for (const field of fields) {
-      if ((field.f === 110 || field.f === 124) && field.w === 0) raw[field.f] = field.value;
+      if (field.f === 110 && field.w === 0) raw[field.f] = field.value;
       if (field.f >= 111 && field.f <= 114 && field.w === 5) raw[field.f] = view.getFloat32(field.off, true);
     }
-    const enableHSV = pressureKeys.slice(0, 3).some(k => edit[k] > 0);
-    const enable = !raw[110] && (enableHSV || (!raw[124] && edit.colorPressureSecondary > 0));
+    // f110 controls all four colour channels. f124 only disables opacity smoothing.
+    const enable = !raw[110] && pressureKeys.some(k => edit[k] > 0);
     const replace = new Set(), extra = [];
     if (enable) {
       replace.add(110);
       extra.push(rawVarintField(110, 1));
     }
     pressureKeys.forEach((key, i) => {
-      const field = i + 111, active = raw[110] || (field === 114 && raw[124]);
-      // Activating one channel in Procreate must not also activate stale
-      // values in the old BRU. Preserve an already active f124 secondary.
-      const waking = enable && !active && (bridge || enableHSV);
-      if (edit[key] === undefined && !waking) return;
+      const field = i + 111;
+      // Enabling one channel must not reactivate stored values on the other axes.
+      if (edit[key] === undefined && !enable) return;
       const value = Math.fround(edit[key] || 0);
-      if (!waking && value === (active ? Math.max(0, Math.min(1, raw[field] || 0)) : 0)) return;
+      if (!enable && value === (raw[110] ? Math.max(0, Math.min(1, raw[field] || 0)) : 0)) return;
       replace.add(field);
       if (!value) return;
       const strength = new Uint8Array(4);
@@ -2747,6 +2845,9 @@
   }
   const PC_PAINT_MIX_WARNING = '画世界：为让 Procreate 载墨画笔在空白图层出墨，已保留混色参数并默认关闭混色。需要揉涂已有颜色时可手动开启。';
   function bruMixSettings(brush) {
+    const drag = ir.abrDragStrength(brush);
+    if (drag !== undefined && brush.bruMixLen === undefined)
+      return {on:true, amount:drag, defaults:true, dragOnly:true};
     const pc = brush.source === 'procreate', ex = pc && brush._bruExtra;
     const mix = brush.dynamicsMix, auto = pc && mix >= 0.5;
     const valid = v => Number.isFinite(v) && v >= 0 && v <= 1;
@@ -2856,6 +2957,47 @@
     return e;
   }
 
+  // F08_GRM_ZOOM (Procreate 5.4.15): 32px stripes on a 256px grain
+  // produced a 21.33px period at 120px. Follow-size roll uses the
+  // dab diagonal, not the width of a cropped pattern. Freeze the
+  // reference period at export diameter for targets without this control.
+  function rollingPaperScale(b) {
+    const p = b._params, g = b._grainRgba;
+    if (b.source !== 'procreate' || !b.hasTexture || b.dualOn || b.cspRibbon || b.scatterOn ||
+        b._bruExtra || b._patternPixels || !(g?.w >= 64) || g.h !== g.w ||
+        p?.textureApplication !== 0 || p.textureZoom !== 0 || p.textureMovement !== 1 ||
+        !(p.textureScale > 0) || b.textureRotation || b.grainRotationFollow ||
+        b.grainBlendMode !== 1 || b.textureDepth !== 1 || !(b.sizePx > 0) ||
+        !(b.textureScale > 0) || !Number.isFinite(b.textureScale) ||
+        b.textureScale !== b._rawNormalized?.textureScale ||
+        !(b._rawGrain?.length || b.grainFromLibrary)) return;
+    return b.sizePx * Math.SQRT2 * b.textureScale / g.w;
+  }
+
+  // On a 2048px embedded square grain, a 128px repeat at 1x measured
+  // 90.50px on iPad at both 295 and 1024px diameters. The texture is
+  // fixed to the canvas. Its period is independent of the tip diameter.
+  // Edited, restored and thumbnail-only materials have no such guarantee.
+  function fixedGrainScale(b) {
+    const p = b?._params, g = b?._grainRgba;
+    if (b?.source !== 'procreate' || !b.hasTexture || b.dualOn || b.cspRibbon ||
+        b._bruExtra || b._patternPixels || b.grainFromLibrary || !b._rawGrain?.length ||
+        p?.textureApplication !== 1 || p.importedFromABR || !(p.textureScale > 0) ||
+        !(g?.w >= 64) || g.w !== g.h || b.textureRotation || b.grainRotationFollow ||
+        !(b.textureScale > 0) || !Number.isFinite(b.textureScale) ||
+        b.textureScale !== b._rawNormalized?.textureScale) return;
+    return b.textureScale / Math.SQRT2;
+  }
+
+  // Retain the legacy reference for uncalibrated textures and call sites
+  // that do not have the full native material.
+  function canvasPaperScale(width, scale, brush) {
+    const fixed = fixedGrainScale(brush);
+    if (fixed !== undefined && brush._grainRgba.w === width) return fixed;
+    const pixels = width >= 1024 ? 900 : 256;
+    return pixels * Math.max(0.05, scale) / width;
+  }
+
   /** 取笔刷纹理的灰度数据（ABR patt 像素优先，其次 Procreate Grain） */
   function textureGray(brush) {
     if (!brush) return null;
@@ -2872,13 +3014,16 @@
     }
     if (brush._grainRgba && brush._grainRgba.w > 0) {
       const g = brush._grainRgba, w = g.w, h = g.h;
-      const gray = new Uint8Array(w * h);
-      for (let i = 0; i < w * h; i++) {
-        const o=i*4;
-        const coverage=Math.round((g.rgba[o]+g.rgba[o+1]+g.rgba[o+2])*g.rgba[o+3]/765);
-        gray[i]=inv?255-coverage:coverage;
+      let gray = brush.source === 'krita' && krita.subtractCoverage(brush);
+      if (!gray) {
+        gray = new Uint8Array(w * h);
+        for (let i = 0; i < gray.length; i++) {
+          const o = i * 4;
+          gray[i] = Math.round((g.rgba[o] + g.rgba[o+1] + g.rgba[o+2]) * g.rgba[o+3] / 765);
+        }
       }
-      return { w: w, h: h, gray: gray };
+      if (inv) for (let i = 0; i < gray.length; i++) gray[i] = 255 - gray[i];
+      return { w, h, gray };
     }
     // Native GoPaint keeps its decoded, opaque RGB grain in a public field.
     // Bridge the image rather than dropping it at the common texture boundary.
@@ -2916,6 +3061,342 @@
     return null;
   }
 
+  // Keep the native BRU soft primary and Color Burn pair together. An
+  // explicit hardness, a replaced texture/secondary, or an edited blend
+  // must use the normal path instead of the measured soft-tip model.
+  function bruBurnPaper(brush, opts = {}) {
+    return bruBurnPair(brush, opts, false);
+  }
+
+  function bruBurnFleckPaper(brush, opts = {}) {
+    return bruBurnPair(brush, opts, true);
+  }
+
+  function bruBurnPair(brush, opts, flecks) {
+    const raw = brush._rawState, sub = brush.dualSubBrush, shape = brush.dualTip, link = brush.dualBrush;
+    if (!raw?._bruBurnSub || !raw._bruPaperState || !brush._rawMeta?.length ||
+        !usesBruDabTexture(brush, opts) || brush.bruVersion !== 8 || brush._nativeArchiveBackup ||
+        brush._carriedProcreateGrain || brush._procreateDualBridge || brush._patternPixels ||
+        brush.bruShapeInverted || brush.bruShapeRgbOpacity || brush.textureInverted || brush.textureOffsetJitter ||
+        brush.bruTextureBlendMode !== 14 || brush.bruDualBlendMode !== 3 || brush.dualBlendMode !== 'colorBurn' ||
+        !brush.dualOn || !brush.bruDualEnabled || !brush.bruDualRefUuid || !link?.enabled ||
+        link.blend !== 'colorBurn' || sub?.source !== 'bru' || sub.pkgId !== brush.bruDualRefUuid ||
+        !sub._rawState || !sub.oldTexId || !shape?.rgba || !shape.raw?.length ||
+        shape.w > 4096 || shape.h > 4096 || !brush._grainRgba?.rgba || !brush.texAssetId ||
+        !(raw.textureDepth > 0 && raw.textureDepth < 1) || !(brush.textureScale > 0) ||
+        link.diameter !== sub.sizePx || link.spacing !== sub.spacingPct ||
+        link.useScatter || link.count !== 1 || opts.noDualBake || opts.dualBake === false ||
+        opts.spacingOverride > 0 || opts.bakeDualBlendLegacy || opts.fidelity === false) return false;
+    if (!flecks) {
+      if (shape.w !== shape.h || brush.sizePx !== sub.sizePx) return false;
+    } else {
+      // The second family uses a near-equal diameter, a rectangular
+      // secondary and a sparse high-contrast paper. Keep the source
+      // aspect and independently accumulated spacing of both tracks.
+      const g = brush._grainRgba, ratio = sub.sizePx / brush.sizePx;
+      if (shape.w === shape.h || !(shape.w > 0 && shape.h > 0) ||
+          shape.rgba.length !== shape.w * shape.h * 4 ||
+          !(ratio >= .98 && ratio <= 1.02) || !(sub.spacingPct < brush.spacingPct) ||
+          g.w !== g.h || !(g.w > 0 && g.w <= 4096) || g.rgba.length !== g.w * g.h * 4 ||
+          !(brush.textureContrast > 0 && brush.textureContrast < 100) ||
+          !(brush.opacity > 0 && brush.opacity <= 1) || brush.opacity !== raw.opacity ||
+          brush.sizePx !== raw.sizePx || sub.sizePx !== sub._rawState.sizePx ||
+          brush.grainDepthJitter !== raw.grainDepthJitter || sub.opacity !== 1 || sub.hasTexture ||
+          link.angle || link.flip || link.flipX || link.flipY || link.roundness !== 100 ||
+          link.opacity !== 1 || link.flowPct !== 1 || link.scatterOn || link.angleJitterDeg ||
+          link.sizeJitterPct || link.spacingJitterPct || link.flipXJitter || link.flipYJitter ||
+          brush.flipX || brush.flipY || sub.flipX || sub.flipY ||
+          brush.flipXJitter || brush.flipYJitter || sub.flipXJitter || sub.flipYJitter) return false;
+    }
+    for (const b of [brush,sub]) {
+      if (b.scatterOn || b.scatterCount !== 1 || b.angle || b.angleJitterDeg || b.sizeJitterPct ||
+          b.spacingJitterPct || b.roundness !== 100 || b.bruShapeInverted || b.bruShapeRgbOpacity ||
+          b.wetEdgesOn || b.smudgeOn || b.borderOn || b.flowPct !== 1 || !(b.spacingPct > 0 && b.spacingPct < 100) ||
+          b.hardness !== b._rawState.hardness || b.spacingPct !== b._rawState.spacingPct) return false;
+    }
+    for (const k of ['bruDualRefUuid','bruDualEnabled','dualBlendMode','bruDualBlendMode',
+        'texAssetId','hasTexture','textureInverted','textureScale','textureBrightness',
+        'textureContrast','textureOffsetJitter','bruTextureBlendMode','bruTexturePerTip'])
+      if (raw[k] !== brush[k]) return false;
+    const depth = (brush._bruDepthAsUi || brush._bruPaperDepthUi) ? 1 - raw.textureDepth : raw.textureDepth;
+    if (brush.textureDepth !== depth || sub.oldTexId !== sub._rawState.oldTexId) return false;
+    const fields = pbScan(brush._rawMeta,0,brush._rawMeta.length);
+    const single = (f,w,val) => {
+      const hit = fields.filter(t => t.f === f);
+      return hit.length === 1 && hit[0].w === w && (w !== 0 || hit[0].value === val);
+    };
+    if (fields[fields.length-1]?.end !== brush._rawMeta.length || fields.some(t => t.f === 23 || t.f === 99) ||
+        !single(28,0,1) || !single(84,0,14) || !single(122,0,3) || !single(123,5)) return false;
+    // A missing brightness is the neutral point in these native layers.
+    // An explicit value (including zero) requires separate evidence.
+    if (flecks) {
+      if (fields.some(t => t.f === 35 || t.f === 155) || !single(33,0,brush.textureContrast) ||
+          !single(119,0,1)) return false;
+      const rgba = brush._grainRgba.rgba;
+      let dark = 0;
+      for (let i=0; i<rgba.length; i+=4) {
+        if (rgba[i+3] !== 255 || rgba[i] !== rgba[i+1] || rgba[i] !== rgba[i+2]) return false;
+        if (rgba[i] < 128) dark++;
+      }
+      if (!dark || dark >= rgba.length / 16) return false;
+    }
+    return util.md5(brush._rawBruTexture) === brush.texAssetId.toLowerCase() &&
+      util.md5(shape.raw) === sub.oldTexId.toLowerCase() &&
+      util.brushFingerprint({paper:brush._grainRgba}) === raw._bruPaperState &&
+      util.brushFingerprint({tip:shape}) === raw._bruBurnSub &&
+      (sub.tip === shape || util.brushFingerprint({tip:sub.tip}) === raw._bruBurnSub) &&
+      (!link.tip || link.tip === shape || util.brushFingerprint({tip:link.tip}) === raw._bruBurnSub);
+  }
+
+  // A moving stamp hits each line at a set of phases spaced by its own
+  // pitch. Accumulate the original alpha at each phase, then area-average
+  // the transverse profile. A sparse secondary must not be downsampled
+  // before accumulation or its narrow gaps will vanish.
+  function bruBurnTrack(width, pitch, side, sample) {
+    const stride = Math.min(width, Math.max(1, Math.round(width * pitch)));
+    const phases = new Float64Array(stride);
+    const values = new Float64Array(width);
+    for (let y = 0; y < width; y++) {
+      phases.fill(1);
+      for (let x = 0; x < width; x++) phases[x % stride] *= 1 - sample(x, y);
+      let empty = 0;
+      for (let j = 0; j < stride; j++) empty += phases[j];
+      values[y] = 1 - empty / stride;
+    }
+    const line = new Float64Array(side);
+    for (let i = 0; i < side; i++) {
+      const start = i * width, end = start + width;
+      for (let j = Math.floor(start / side); j * side < end; j++) {
+        const overlap = Math.min((j+1) * side, end) - Math.max(j * side, start);
+        line[i] += values[j] * overlap / width;
+      }
+    }
+    return line;
+  }
+
+  // A missing f23 has two measured falloffs. Both families are identified
+  // by the caller before this function is used. Keep the secondary and
+  // canvas paper independent for targets with native dual-brush support.
+  function bruBurnFalloff(r2, flecks) {
+    if (r2 >= 1) return 0;
+    return flecks ? (Math.pow(10,-r2) - .1) / .9 : Math.exp(-5*r2) - Math.exp(-5);
+  }
+
+  function bruBurnTone(brush, flecks) {
+    const depth = brush._rawState.textureDepth;
+    const rawContrast = (brush._bruContrastAbsent || brush.textureContrast === 100) ? 0 : (brush.textureContrast || 0);
+    const contrast = Math.max(-1, Math.min(1, rawContrast / 100));
+    const slope = contrast > 0 ? 1 / Math.max(.0001,1-contrast) : 1 + contrast;
+    if (flecks) {
+      // The source brightness field is absent here. The no-secondary
+      // control isolates the two ranges either side of midgray.
+      const residual = (1-depth)*Math.max(0,Math.min(1,brush.grainDepthJitter || 0));
+      return v => {
+        const x = v/255;
+        const field = x < .5 ? 1-x*x : .5+(.5-x)*slope;
+        return Math.min(1,Math.max(0,field-residual));
+      };
+    }
+    const bright = (brush.textureBrightness === 51 ? 0 : (brush.textureBrightness || 0)) / 100;
+    return v => 1 - depth * Math.max(0, Math.min(1, .5+(v/255+bright-.5)*slope));
+  }
+
+  function bruBurnPrimary(brush, flecks, side, spanPx) {
+    if (!Number.isInteger(side) || side < 1 || side > 2048) return;
+    const tone = bruBurnTone(brush,flecks);
+    const tile = spanPx === undefined ? null : fixedBruMask(brush,side,spanPx,tone);
+    if (spanPx !== undefined && !tile) return;
+    const rgba = new Uint8Array(4*side*side).fill(255);
+    let ink = 0;
+    for (let y=0; y<side; y++) for (let x=0; x<side; x++) {
+      const u=(x*2+1)/side-1, v=(y*2+1)/side-1;
+      const i=y*side+x;
+      const value=Math.round(bruBurnFalloff(u*u+v*v, flecks) * (tile ? tile[i] : 255));
+      rgba[4*i+3]=value;
+      ink+=value;
+    }
+    if (ink) return {w:side,h:side,rgba};
+  }
+
+  // Call after bruBurnPaper has verified the original BRU controls.
+  // H is the profile indexed by y for a horizontal stroke, V by x for
+  // a vertical stroke. Neither has the two tool-opacity passes applied.
+  function bruBurnProfiles(brush, side) {
+    const sub = brush.dualTip;
+    const pitch = brush.spacingPct / 100, subPitch = brush.dualBrush?.spacing / 100;
+    if (!Number.isInteger(side) || side < 1 || side > 2048 ||
+        !(pitch > 0 && subPitch > 0) || !sub || sub.w !== sub.h || !(sub.w > 0) ||
+        sub.w > 4096) return null;
+    const alpha = sub.rgba || sub.data, stride = sub.rgba ? 4 : 1;
+    if (!alpha || alpha.length !== sub.w * sub.h * stride) return null;
+    const texture = textureGray({...brush,textureInverted:false});
+    if (!texture?.gray?.length) return null;
+    const grain = bruDabMask(texture, side, brush.textureScale);
+    const rawDepth = brush._rawState?.textureDepth;
+    if (!(rawDepth > 0 && rawDepth < 1)) return null;
+    const curve = bruBurnTone(brush,false);
+    const tone = Float64Array.from({length:256}, (_,v) => curve(v));
+    let mean = 0;
+    for (const v of texture.gray) mean += tone[v];
+    mean /= texture.gray.length;
+    for (let i = 0; i < grain.length; i++) grain[i] = Math.round(tone[grain[i]] * 255);
+
+    const sample = (x,y) => alpha[(y * sub.w + x + 1) * stride - 1] / 255;
+    const subH = bruBurnTrack(sub.w, subPitch, side, sample);
+    const subV = bruBurnTrack(sub.w, subPitch, side, (x,y) => sample(y,x));
+    // The native no-texture control supports a soft circular footprint
+    // for this missing-f23 family. Fit the falloff only here, never as a
+    // default for other procedural tips or edited hardness values.
+    const width = Math.max(256, Math.min(1024, side));
+    const soft = bruBurnTrack(width, pitch, side, (x,y) => {
+      const u = (2*x + 1) / width - 1, v = (2*y + 1) / width - 1;
+      return bruBurnFalloff(u*u+v*v, false);
+    });
+    const main = soft.map(v => v * mean);
+    const burn = track => track.map((v,i) => v > 0 ? Math.max(0, 1 - (1 - main[i]) / v) : 0);
+    return {side, soft, main, subH, subV, horizontal:burn(subH), vertical:burn(subV), grain};
+  }
+
+  // Native BRU sparse-paper controls isolate the rectangular secondary
+  // and a soft primary with no explicit hardness. The short dimension
+  // sets the secondary step. Keep the transparent margins when centring
+  // that shape in the primary stamp, without stretching it to a square.
+  function bruBurnFleckProfiles(brush, side) {
+    const shape = brush.dualTip, sub = brush.dualBrush, raw = brush._rawState;
+    if (!Number.isInteger(side) || side < 1 || side > 2048 || !shape?.rgba ||
+        !(shape.w > 0 && shape.h > 0) || shape.w === shape.h ||
+        shape.rgba.length !== shape.w * shape.h * 4 || !sub) return null;
+    const span = Math.max(shape.w, shape.h), short = Math.min(shape.w, shape.h);
+    const ratio = sub.diameter / brush.sizePx;
+    const pitch = brush.spacingPct / 100;
+    const subPitch = sub.spacing / 100 * ratio * short / span;
+    const contrast = brush.textureContrast / 100;
+    if (span > 4096 || !(ratio >= .98 && ratio <= 1.02) ||
+        !(pitch > 0 && subPitch > 0 && contrast > 0 && contrast < 1) ||
+        !(raw?.textureDepth > 0 && raw.textureDepth < 1)) return null;
+    const g = textureGray(brush);
+    if (!g?.gray || !g.w || g.w !== g.h || g.w > 4096 || g.gray.length !== g.w * g.h) return null;
+    const period = g.w * brush.textureScale;
+    if (!(period > 1 && Number.isFinite(period))) return null;
+    const sample = (x,y) => {
+      const u = Math.floor((x+.5 - span/2) / ratio + shape.w/2);
+      const v = Math.floor((y+.5 - span/2) / ratio + shape.h/2);
+      if (u < 0 || v < 0 || u >= shape.w || v >= shape.h) return 0;
+      return shape.rgba[(v * shape.w + u) * 4 + 3] / 255;
+    };
+    const subH = bruBurnTrack(span, subPitch, side, sample);
+    const subV = bruBurnTrack(span, subPitch, side, (x,y) => sample(y,x));
+    const width = Math.min(1024, Math.max(256, side));
+    // The no-paper control fixes the radial falloff. The measured
+    // half-width is wider than for the square secondary family.
+    const soft = bruBurnTrack(width, pitch, side, (x,y) => {
+      const u = (2*x+1) / width - 1, v = (2*y+1) / width - 1;
+      return bruBurnFalloff(u*u+v*v, true);
+    });
+
+    const curve = bruBurnTone(brush,true);
+    const lut = Uint8Array.from({length:256}, (_,i) => Math.round(255*curve(i)));
+    const counts = new Uint32Array(256);
+    const grain = g.gray;
+    for (let i=0; i<grain.length; i++) counts[grain[i] = lut[grain[i]]]++;
+    if (counts[0] === grain.length || !counts[0]) return null;
+    // Apply Color Burn per paper tone, then average. Averaging the paper
+    // before Color Burn can erase all the flecks on a near-white tile.
+    function project(track) {
+      return track.map((s,i) => {
+        if (!(s > 0 && soft[i] > 0)) return 0;
+        let sum = 0;
+        for (let j=1; j<counts.length; j++) {
+          if (counts[j]) sum += counts[j] * Math.max(0, 1 - (1 - soft[i] * j / 255) / s);
+        }
+        return sum / grain.length;
+      });
+    }
+    const horizontal = project(subH), vertical = project(subV);
+    if (!horizontal.some(Boolean) || !vertical.some(Boolean)) return null;
+    return {side, soft, subH, subV, horizontal, vertical, grain, grainSize:g.w, period};
+  }
+
+  // A native BRU procedural pair can sample a canvas-anchored texture
+  // even with the per-dab switch on. On the 3.5.0 source an 840px image
+  // at .61 repeated every 512.4px. f29 selected the dark flecks. The
+  // Multiply secondary limited both coverage and opacity. Do not apply
+  // this to a replaced texture, an edited pair, or the Hard Mix variant.
+  function fixedBruTexture(brush, opts = {}) {
+    const raw = brush._rawState;
+    if (!usesBruDabTexture(brush, opts) || !raw || !brush._rawMeta?.length ||
+        brush._nativeArchiveBackup || brush._carriedProcreateGrain || brush._procreateDualBridge ||
+        brush._patternPixels || brush.bruShapeInverted || !brush.textureInverted ||
+        !brush.dualOn || !brush.dualTip || brush.dualBrush?.enabled !== true ||
+        brush.dualBlendMode !== 'multiply' || brush.bruDualBlendMode !== 1 ||
+        brush.bruTextureBlendMode !== 0 || !brush.bruDualRefUuid ||
+        brush.dualSubBrush?.source !== 'bru' || brush.dualSubBrush.pkgId !== brush.bruDualRefUuid ||
+        !brush._grainRgba?.rgba || brush._grainRgba.w !== brush._grainRgba.h || !raw._bruPaperState || !brush.texAssetId ||
+        !(brush.textureScale > 0) || !Number.isFinite(brush.textureScale) ||
+        opts.grainMode === 'tip' || opts.noDualBake || opts.dualBake === false) return false;
+    for (const k of ['bruDualRefUuid','bruDualEnabled','dualBlendMode','bruDualBlendMode',
+        'texAssetId','hasTexture','textureInverted','textureScale','textureBrightness',
+        'textureContrast','textureOffsetJitter','bruTextureBlendMode','bruTexturePerTip']) {
+      if (raw[k] !== brush[k]) return false;
+    }
+    const expectedDepth = (brush._bruDepthAsUi || brush._bruPaperDepthUi) ? 1 - raw.textureDepth : raw.textureDepth;
+    if (brush.textureDepth !== expectedDepth) return false;
+    const fields = pbScan(brush._rawMeta, 0, brush._rawMeta.length);
+    if (fields[fields.length - 1]?.end !== brush._rawMeta.length ||
+        fields.some(t => t.f === 99 || t.f === 123)) return false;
+    const reverse = fields.filter(t => t.f === 29);
+    return reverse.length === 1 && reverse[0].w === 0 && reverse[0].value === 1 &&
+      util.md5(brush._rawBruTexture) === brush.texAssetId.toLowerCase() &&
+      util.brushFingerprint({paper:brush._grainRgba}) === raw._bruPaperState;
+  }
+
+  // Fixed paper on a Multiply pair. BRU applies the brightness offset
+  // before contrast and the inverse flag, in canvas coordinates. Sample
+  // the full tile for a grain layer, or a centered region for targets that
+  // only support a static tip. Tone is applied after bilinear sampling.
+  function fixedBruMask(brush, side, spanPx, burnTone) {
+    const g = textureGray({...brush, textureInverted:false});
+    if (!g || g.w !== g.h || !(brush.textureScale > 0)) return;
+    const period = g.w * brush.textureScale;
+    if (side === undefined) side = g.w;
+    if (spanPx === undefined) spanPx = period;
+    if (!Number.isInteger(side) || side < 1 || side > 8192 ||
+        !(spanPx > 0) || !Number.isFinite(spanPx)) return;
+    const a = new Uint8Array(side * side);
+    const bright = (brush.textureBrightness === 51 ? 0 : (brush.textureBrightness || 0)) / 100;
+    const rawContrast = (brush._bruContrastAbsent || brush.textureContrast === 100) ? 0 : (brush.textureContrast || 0);
+    const contrast = Math.max(-1, Math.min(1, rawContrast / 100));
+    const gain = contrast < 0 ? 1 + contrast : 1 / Math.max(0.0001, 1 - contrast);
+    const tone = function (gray) {
+      if (burnTone) return Math.round(255 * burnTone(gray));
+      const x = gray / 255 + bright - .5;
+      const c = x < 0 && contrast > 0 ? 1 : .5 - x * gain;
+      return Math.round(255 * Math.min(1, Math.max(0, c)));
+    };
+    if (side === g.w && spanPx === period) {
+      const lut = Uint8Array.from({length:256}, (_,i) => tone(i));
+      for (let i = 0; i < a.length; i++) a[i] = lut[g.gray[i]];
+      return a;
+    }
+    const lo = new Uint32Array(side), hi = new Uint32Array(side), t = new Float64Array(side);
+    for (let i = 0; i < side; i++) {
+      const v = (g.w - 1) / 2 + (i + .5 - side / 2) * (spanPx / period) * g.w / side;
+      const k = Math.floor(v);
+      lo[i] = (k % g.w + g.w) % g.w;
+      hi[i] = (lo[i]+1) % g.w;
+      t[i] = v - k;
+    }
+    for (let y = 0; y < side; y++) {
+      const u = lo[y] * g.w, v = hi[y] * g.w;
+      for (let x = 0; x < side; x++) {
+        const upper = (1-t[x])*g.gray[u+lo[x]] + t[x]*g.gray[u+hi[x]];
+        const lower = (1-t[x])*g.gray[v+lo[x]] + t[x]*g.gray[v+hi[x]];
+        a[y*side+x] = tone((1-t[y])*upper + t[y]*lower);
+      }
+    }
+    return a;
+  }
+
   // The BRU stamp's texture contributes to its coverage. The Procreate grain
   // layer cannot reproduce this compositing with an untextured round tip.
   function usesBruDabTexture(brush, opts) {
@@ -2933,8 +3414,8 @@
 
   /* ---------- 纯像素笔尖变换、双笔烘焙与纹理/颗粒烘焙（委托至 core/tip-bake.js，第470轮拆分） ---------- */
   const tipBakeMod = isNode ? require('./tip-bake.js') : root.BC.tipBake;
-  const tipBakeHelpers = tipBakeMod.create({ ir, hsjModel, util, sampleBilinear, grainValue, textureGray });
-  const { bakeTipTransform, dualBlendCode, tipAlphaStats, bakeDualTip, grainNoise, bakeTextureIntoRGBA, bakeGrainIntoRGBA } = tipBakeHelpers;
+  const tipBakeHelpers = tipBakeMod.create({ ir, hsjModel, procreate, util, sampleBilinear, grainValue, textureGray });
+  const { bruDabMask, bakeTipTransform, dualBlendCode, tipAlphaStats, bakeDualTip, grainNoise, bakeTextureIntoRGBA, bakeGrainIntoRGBA } = tipBakeHelpers;
 
   const convertReportMod = isNode ? require('./convert-report.js') : root.BC.convertReport;
 
@@ -2954,7 +3435,7 @@
   /* ---------- 画世界 Pro 双笔拆对、分组与整包导出 ---------- */
   const exportBruPackMod = isNode ? require('./export-bru-pack.js') : root.BC.exportBruPack;
   const {
-    dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, resolveDualInfo,
+    dualNeedsPair, autoAbrEmbedded, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, resolveDualInfo,
     buildBruDualPairBrushes, makeBruDualPair,
     makeBruEmbedded, burntOutlineCandidate, nativeDualBorderCandidate, expandBurntOutlineVariants,
     applyBurntOutline, planBruGrouping, guardedPackOrigins, brushGroupPath, groupBrushBuckets,
@@ -2979,25 +3460,26 @@
   const {
     makeAbrPassthrough, makeTexturePng, textureKey, makePatternFile, mergePatternFiles,
     abrDualBlendName, editableAbrComputedMain, keepAbrRaw, selectAbrPatterns, abrMaxGroupDepth,
-    makeAbrPack, makeAbrPackAsync, makeTplPack
+    makeAbrPack, makeAbrPackAsync, makeTplPack, pureMyPaintSmudge, faintHeightTip
   } = exportAbrMod.create({
     isNode, util, ir, png, abr, tpl, pressureSizeOn, abrTaperFade, withExportSettings, tipToRGBA,
     isKritaSpikedTip, synthTip, sanitizeName, genUuid, resolveDualInfo, expandTinyBinaryTip,
-    brushGroupPath, yieldTick, textureGray, bakeTextureIntoRGBA, hasTipPixels, uniqueNames
+    brushGroupPath, yieldTick, textureGray, bruDabMask, usesBruDabTexture, fixedBruTexture, fixedBruMask, bruBurnPaper, bruBurnFleckPaper, bruBurnPrimary, bruBurnTone, canvasPaperScale, rollingPaperScale, bakeTextureIntoRGBA, hasTipPixels, uniqueNames
   });
 
   /* ---------- Krita、GIMP、ibisPaint、MyPaint、Painter、Infinite Painter、MediBang、PNG 与 SAI2 导出管线 ---------- */
   const exportFormatsMod = isNode ? require('./export-formats.js') : root.BC.exportFormats;
   const {
-    nativeGimpTipFits, makeGbr, makeIbisPaintIpv, makeIbisPaintPack, makeMyb, makeGih, makeGihFiles,
+    nativeGimpTipFits, makeGbr, makeIbisPaintIpv, makeIbisPaintPack, makeGdyn, makeBs, makeMyb, makeGih, makeGihFiles,
     makePainter, makeIpcfg, withTipRGBA, withFixedTipFlips, makePrbr, makeMdp, makeMediBangIniPack,
-    makeMediBangBrush, makeTipPng, brushParamInfo, brushParamText, makeTipPngPack, makeKritaBundle,
+    makeMediBangBrush, makeTipPng, brushParamInfo, brushParamText, makeTipPngPack, makeKritaBundle, sparseBurnPaper,
     makeSai2Files, makeSai2Pack
-  } = exportFormatsMod.create({
-    isNode, util, png, hsjModel, gimp, mypaint, krita, genericBrush, medibang, medibangIni, sai2,
+  } = exportFormatsMod.create({ ir,
+    isNode, util, pbScan, png, hsjModel, gimp, mypaint, krita, genericBrush, medibang, medibangIni, sai2,
     infpainter, ibispaint, pressureSizeOn, rawBrushUnchanged, withSizeAndSpacing, withExportSettings,
     tipToRGBA, isProceduralSquareTip, isKritaSpikedTip, isProceduralShapedTip, synthTip, sanitizeName,
-    expandTinySquareTip, textureGray, bakeTipTransform, dualBlendCode, bakeDualTip,
+    expandTinySquareTip, textureGray, fixedGrainScale, bruDabMask, fixedBruTexture, fixedBruMask, bruBurnPaper, bruBurnProfiles, bruBurnFleckPaper, bruBurnFleckProfiles, bakeTextureIntoRGBA, bakeTipTransform, dualBlendCode, bakeDualTip,
+    kritaBurnTip:tipBakeHelpers.kritaBurnTip,
     // 报告模块依赖本组的 nativeGimpTipFits，导出时再读取已初始化的报告函数。
     abrTransferWarnings: (list, target, opts) => abrTransferWarnings(list, target, opts)
   });
@@ -3005,13 +3487,13 @@
   /* ---------- CSP / 优动漫导出管线（委托至 core/export-csp.js，第774轮拆分） ---------- */
   const exportCspMod = isNode ? require('./export-csp.js') : root.BC.exportCsp;
   const {
-    makeUdongmanPack, sutPatchGroup, sutRibbonLoss, makeUdongmanSutPack, makeUdongmanMtdPack
+    makeUdongmanPack, sutPatchGroup, sutRibbonLoss, procreateSutStatus, makeUdongmanSutPack, makeUdongmanMtdPack
   } = exportCspMod.create({
-    util, ir, zip, abr, csp, sutWrite, cspMaterial, udongmanTemplate,
-    rawSutGroup, nativeSutMembers, sutVariantTable, filterSutParams,
+    util, ir, zip, abr, procreate, csp, sutWrite, cspMaterial, udongmanTemplate,
+    rawSutGroup, nativeSutMembers, sutVariantTable, filterSutParams, bruFieldNumberSet,
     angleControlAliases, withExportSettings, tipToRGBA, isKritaSpikedTip,
     isProceduralShapedTip, synthTip, sanitizeName, resolveDualInfo,
-    expandTinySquareTip, textureGray, makeAbrPack, withFixedTipFlips
+    expandTinySquareTip, textureGray, canvasPaperScale, rollingPaperScale, makeAbrPack, withFixedTipFlips
   });
 
   /* ---------- 华为天生会画（GoPaint）导出管线（委托至 core/export-gopaint.js，第774轮拆分） ---------- */
@@ -3020,28 +3502,28 @@
     makeGoPaintAbr, goPaintEditableForeignTip, goPaintNativeDualStructureCandidate,
     makeGoPaintBrush, makeGoPaintGroup, makeGoPaintSet
   } = exportGopaintMod.create({
-    util, zip, gobrush, gobrushWrite,
+    util, zip, gobrush, gobrushWrite, ir,
     rawBrushUnchanged, angleControlAliases, sanitizeName,
-    expandTinySquareTip, textureGray, makeAbrPack, withTipRGBA,
+    expandTinySquareTip, textureGray, bruDabMask, usesBruDabTexture, fixedBruTexture, bruBurnPaper, bruBurnProfiles, bruBurnFleckPaper, bruBurnFleckProfiles, bruCoverage:procreate.bruCoverage, fixedGrainScale, makeAbrPack, withTipRGBA,
     uniqueNames, hasTipPixels
   });
 
   /* ---------- 报告、安装脚本与对照页（委托至 core/convert-report.js，第469轮拆分） ---------- */
-  const reportHelpers = convertReportMod.create({
-    util, png, hsjModel, zip, abr, tpl, procreate, bru, mypaint, krita, medibang, gobrush, sai2,
-    pressureSizeOn, abrTaperFade, bruTaperLength, cspPaintMix, bruMixSettings, rawBrushUnchanged, nativeGimpTipFits, rawSutGroup, sutPatchGroup, sutRibbonLoss, withExportSettings, resolveDualInfo, flowCurveInfluence,
+  const reportHelpers = convertReportMod.create({ ir, pureMyPaintSmudge, faintHeightTip, sparseBurnPaper,
+    util, png, hsjModel, zip, abr, tpl, procreate, bru, mypaint, krita, medibang, gobrush, sai2, ibisExportPitch, ibisAbrFrame,
+    pressureSizeOn, abrTaperFade, bruTaperLength, cspPaintMix, bruMixSettings, rawBrushUnchanged, nativeGimpTipFits, rawSutGroup, sutPatchGroup, sutRibbonLoss, procreateSutStatus, withExportSettings, resolveDualInfo, flowCurveInfluence,
     builtinTipKey, synthTip, BRU_AUTO_SPACING_PCT, BRU_MIN_SPACING_PCT,
-    bruIndependentTexture, textureGray, usesBruDabTexture, dualBlendCode, abrDualBlendName, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus,
+    bruIndependentTexture, textureGray, usesBruDabTexture, rollingPaperScale, dualBlendCode, abrDualBlendName, dualNeedsPair, autoAbrEmbedded, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus,
     goPaintEditableForeignTip, editableAbrComputedMain, goPaintNativeDualStructureCandidate
   });
-  const { makeInstallScripts, conversionStatus, buildCompareHtml, tipSourceAudit, tipSourceHint, canvasBlendReport, abrTransferWarnings, kritaFlowWarnings, bruPcPressureWarnings, brushLossReport } = reportHelpers;
+  const { makeInstallScripts, conversionStatus, buildCompareHtml, tipSourceAudit, tipSourceHint, canvasBlendReport, abrTransferWarnings, kritaFlowWarnings, cspPcFlowWarnings, bruPcPressureWarnings, brushLossReport } = reportHelpers;
 
   /* 单支 BRU 写出依赖报告模块的跨格式警告，合包与双笔调度仍由本模块负责。 */
   const exportBruMod = isNode ? require('./export-bru.js') : root.BC.exportBru;
-  const { makeBru, bruPredictBakeProtection, bruBuiltinMainRef, nativeBruMainBitmapRequested } = exportBruMod.create({
-    util, png, hsjModel, procreate, bru, pressureSizeOn, rawBrushUnchanged, sanitizeBrushNumbers,
+  const { makeBru, bruPredictBakeProtection, bruBuiltinMainRef, nativeBruMainBitmapRequested } = exportBruMod.create({ ir,
+    util, png, hsjModel, procreate, bru, gobrush, pressureSizeOn, rawBrushUnchanged, sanitizeBrushNumbers,
     clampScaledSize, angleControlAliases, flowCurveInfluence, builtinTipKey, tipToRGBA,
-    isKritaSpikedTip, synthTip, dualNeedsPair, makeBruEmbedded, bruProcreateColor, bruSecondaryJitter,
+    isKritaSpikedTip, synthTip, dualNeedsPair, autoAbrEmbedded, makeBruEmbedded, bruProcreateColor, bruSecondaryJitter,
     hardnessFromAlpha, isPlainHardDisc, BRU_MAX_SIZE_PX, BRU_AUTO_SPACING_PCT, BRU_MIN_SPACING_PCT,
     bruIndependentTexture, dormantBruTexture, bruTextureBytes, expandTinyBinaryTip, isBinarySquareTip,
     applyProcreateCanvas,
@@ -3062,7 +3544,7 @@
     makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync,
     brushsetFgBgDyn, scalesPair, verifiedScaleLayer
   } = exportProcreateMod.create({
-    util, ir, zip, plist, bplist, procreate, krita, convertReportMod,
+    util, ir, hsjModel, zip, plist, bplist, procreate, krita, convertReportMod,
     bruFieldNumberSet, bruSubFieldNumberSet, attachBruFieldSets, pbScan,
     dualBridgeState, libraryBridgeState, eligibleNativeArchive, matchesProcreateMaximum,
     allowNativeProcreateRestore, unchangedProcreateGrain, archiveLayerPrefix,
@@ -3071,8 +3553,8 @@
     restoreRenderSettings, restoreNativeLayerSettings, editedBruCanvas, validNativePreview,
     changedPressureHSV, promotedSubPaper, independentGrainEdit, prepareBruForCrossFormat,
     stampTipSignature, samePlotControls, procreateModeFromBru, bruCanvasMode, builtinTipKey,
-    tipToRGBA, isKritaSpikedTip, synthTip, textureGray, usesBruDabTexture, projectedScatterPct,
-    withExportSettings, abrTransferWarnings, kritaFlowWarnings, bruPcPressureWarnings,
+    tipToRGBA, isKritaSpikedTip, synthTip, textureGray, canvasPaperScale, bruDabMask, usesBruDabTexture, fixedBruTexture, fixedBruMask, bruBurnPaper, bruBurnProfiles, bruBurnFleckPaper, bruBurnFleckProfiles, projectedScatterPct,
+    withExportSettings, abrTransferWarnings, kritaFlowWarnings, cspPcFlowWarnings, bruPcPressureWarnings,
     toolArchiveMatches, sameNativeGeometry, sanitizeName, yieldTick, packDisplayName, brushGroupPath
   });
 
@@ -3089,15 +3571,16 @@
     return brushes.map((b, i) => nextName(sanitizeName(b.name, i)));
   }
 
-  const api = { bruGroupPrefixesSupported:true, bruMultiParentSupported:true, planBruGrouping, groupBrushBuckets, detect, detectZipBlob, parseFile, parseBlobAsync, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, matchCompanionPatterns, mergeLooseSplitFiles, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync, makeGbr, makeMyb, makeIbisPaintIpv, makeIbisPaintPack, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, packPrbrFiles:infpainter.writePack, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
+  const api = { bruGroupPrefixesSupported:true, bruMultiParentSupported:true, planBruGrouping, groupBrushBuckets, detect, detectZipBlob, parseFile, parseBlobAsync, restoreHsjTips, restoreProcreateBundled, builtinTipKey, expandArchive, matchCompanionPatterns, mergeLooseSplitFiles, synthTip, selectAbrPatterns, makeBru, makeBruPack, makeBruPackAsync, burntOutlineCandidate, expandBurntOutlineVariants, makeBruDualPair, buildBruDualPairBrushes, dualNeedsPair, autoAbrEmbedded, bruCompactSource, bruCompactFallback, bruCompactFallbackStatus, makeAbrPack, makeAbrPackAsync, makeTplPack, makeUdongmanPack, makeUdongmanSutPack, makeUdongmanMtdPack, parseMtd, makeAbrPassthrough, makePatternFile, makeTexturePng, textureGray, textureKey, mergePatternFiles, grainNoise, bakeGrainIntoRGBA, bakeTextureIntoRGBA, makeInstallScripts, brushLossReport, buildCompareHtml, tipSourceAudit, tipSourceHint, brushParamInfo, brushParamText, parseFileAsync, makeProcreateBrush, makeProcreateBrushset, makeProcreateBrushsetAsync, makeProcreateLibraryAsync, makeGbr, makeGdyn, makeBs, makeMyb, makeIbisPaintIpv, makeIbisPaintPack, makeGih, makeGihFiles, makePainter, makeMdp, makeMediBangBrush, makeMediBangIniPack, makeIpcfg, makePrbr, packPrbrFiles:infpainter.writePack, makeGoPaintAbr, makeGoPaintBrush, makeGoPaintSet, makeGoPaintGroup, makeSai2Files, makeSai2Pack, makeKritaBundle, makeTipPng, makeTipPngPack, tipToRGBA, bakeTipTransform, sanitizeName, uniqueNames, extLabel };
   api.abrGroupPrefixesSupported = true;
   api.abrMaxGroupDepth = abrMaxGroupDepth;
+  api.bruStampForExport = bruStampForExport;
   /* 写出口统一过一遍数值卫生（见 sanitizeBrushNumbers）。包装不改变函数签名：
      数组入口逐支处理，单支入口直接处理，字节/字符串入口原样放行。
      只有真的钳制过才替换参数并附加 warnings，合法样本走原路径零影响。 */
   const GUARDED_WRITERS = ['makeBru', 'makeBruPack', 'makeBruPackAsync', 'makeBruDualPair', 'makeAbrPack', 'makeAbrPackAsync', 'makeTplPack',
     'makeUdongmanPack', 'makeUdongmanSutPack', 'makeUdongmanMtdPack', 'makePatternFile', 'makeTexturePng',
-    'makeProcreateBrush', 'makeProcreateBrushset', 'makeProcreateBrushsetAsync', 'makeProcreateLibraryAsync', 'makeGbr', 'makeMyb', 'makeIbisPaintIpv', 'makeIbisPaintPack', 'makeKpp', 'makeGih', 'makeGihFiles',
+    'makeProcreateBrush', 'makeProcreateBrushset', 'makeProcreateBrushsetAsync', 'makeProcreateLibraryAsync', 'makeGbr', 'makeGdyn', 'makeBs', 'makeMyb', 'makeIbisPaintIpv', 'makeIbisPaintPack', 'makeKpp', 'makeGih', 'makeGihFiles',
     'makePainter', 'makeMdp', 'makeMediBangBrush', 'makeMediBangIniPack', 'makeIpcfg', 'makePrbr',
     'makeGoPaintAbr', 'makeGoPaintBrush', 'makeGoPaintSet', 'makeGoPaintGroup',
     'makeSai2Files', 'makeSai2Pack', 'makeKritaBundle', 'makeTipPng', 'makeTipPngPack'];
@@ -3107,11 +3590,111 @@
      转出去成了深度 0，纹理整张丢掉，只剩一个实心圆糊成一坨。
      所以只在**非 BRU 写出口**换算成界面深度，并标记纹理按画布坐标采样（Procreate 写成「纹理化」）。 */
   const BRU_WRITERS = ['makeBru', 'makeBruPack', 'makeBruPackAsync', 'makeBruDualPair'];
-  function prepareBruForCrossFormat(brush) {
+  // Measured RGB/alpha plate on Paint World Pro 3.5.0, 44 swatches,
+  // two stroke positions. Only full-strength blend 4 uses these curves.
+  // Interpolate before rounding; count 2 is a second rendering pass.
+  const bruEdgeInput = [0,5.858,14.767,15.760,16.211,17.656,19.100,19.596,20.544,
+    21.988,23.455,26.828,28.351,32.333,33.225,38.100,39.776,42.975,47.322,93];
+  const bruEdgeOnce = [0,0,3,5,7,15,25,30,39,56,74.5,125,150,200,210,242,248,253,254,254];
+  const bruEdgeTwice = [0,0,5,10,13,26,44,52,69,100,133.5,206,229,251,253,254,254,254,254,254];
+  function bruEdgeInk(d,curve) {
+    if (!curve) return Math.round(d);
+    let i=1;
+    while (i < bruEdgeInput.length-1 && d > bruEdgeInput[i]) i++;
+    const t=(d-bruEdgeInput[i-1])/(bruEdgeInput[i]-bruEdgeInput[i-1]);
+    return Math.round(curve[i-1] + t*(curve[i]-curve[i-1]));
+  }
+
+  // The source's strong antialiasing filters alpha and premultiplied
+  // intensity before the edge pass. Filtering the nonlinear result instead
+  // loses thin metal details. Use a triangle the width of the output pixel.
+  function bruStampPixels(b,curve,scale) {
+    const {w,h,rgba:src}=b.tip;
+    const diameter = Math.round(b.sizePx * scale);
+    const ratio = b.antialiasLevel === 3 && diameter >= 16 && diameter < Math.max(w,h)
+      ? diameter / Math.max(w,h) : 1;
+    const width=Math.max(1,Math.round(w*ratio)), height=Math.max(1,Math.round(h*ratio));
+    const rgba=new Uint8Array(width*height*4).fill(255);
+    let peak=0;
+    if (ratio === 1) {
+      for (let o=0; o<src.length; o+=4) {
+        const a=src[o+3]/255, g=(src[o]+src[o+1]+src[o+2])/765;
+        const ink=bruEdgeInk(a*a*(93-91*a*g),curve);
+        rgba[o+3]=ink;
+        if (ink>peak) peak=ink;
+      }
+    } else {
+      const dx=w/width, dy=h/height;
+      for (let y=0;y<height;y++) {
+        const cy=(y+.5)*dy-.5;
+        const top=Math.max(0,Math.ceil(cy-dy)), bottom=Math.min(h-1,Math.floor(cy+dy));
+        for (let x=0;x<width;x++) {
+          const cx=(x+.5)*dx-.5;
+          const left=Math.max(0,Math.ceil(cx-dx)), right=Math.min(w-1,Math.floor(cx+dx));
+          let a=0,ag=0,n=0;
+          for (let j=top;j<=bottom;j++) {
+            const wy=dy-Math.abs(j-cy);
+            for (let i=left;i<=right;i++) {
+              const weight=wy*(dx-Math.abs(i-cx)), o=4*(j*w+i), u=weight*src[o+3];
+              n+=weight; a+=u; ag+=u*(src[o]+src[o+1]+src[o+2]);
+            }
+          }
+          a/=255*n;
+          ag/=765*255*n;
+          const ink=bruEdgeInk(a*a*(93-91*ag),curve);
+          rgba[(y*width+x)*4+3]=ink;
+          if (ink>peak) peak=ink;
+        }
+      }
+    }
+    return peak>2 ? {w:width,h:height,rgba} : null;
+  }
+
+  // BRU v8 f155 is independent of f42 (RGB to opacity). On a light
+  // canvas its isolated, unbordered stamps follow an alpha-squared
+  // response. Keep the original PNG for BRU and any unverified mode.
+  function bruStampForExport(b, opts) {
+    const original = b._rawState;
+    if (!original?._bruRgbStamp || !b._rawTipPng?.length || !b._rawMeta?.length ||
+        b.bruVersion !== 8 || b.bruShapeRgbOpacity || b.bruShapeInverted ||
+        b.hasTexture || b.dualOn || b.dualTip || b.dualSubBrush || b.wetEdgesOn ||
+        b.smudgeOn || b.colorDynamicsOn || b._nativeArchiveBackup ||
+        b._procreateDualBridge || b._carriedProcreateGrain || b._pcScalar ||
+        !b.tip?.rgba || !b.oldTexId || b.oldTexId !== original.oldTexId ||
+        b.tip.rgba.length !== b.tip.w * b.tip.h * 4) return b;
+    const fields = pbScan(b._rawMeta, 0, b._rawMeta.length);
+    const switches = fields.filter(t => t.f === 155);
+    if (fields[fields.length - 1]?.end !== b._rawMeta.length || switches.length !== 1 ||
+        switches[0].w !== 0 || switches[0].value !== 1 ||
+        util.md5(b._rawTipPng) !== b.oldTexId.toLowerCase() ||
+        util.brushFingerprint({tip:b.tip}) !== original._bruRgbStamp) return b;
+    // The unbordered single-pass medium AA stamps use the same
+    // unfiltered RGB response as level 0. Keep their original frame.
+    const medium = b.antialiasLevel === 2 && !b.borderOn && b.renderCount === 1;
+    if (original.borderOn !== b.borderOn || original.antialiasLevel !== b.antialiasLevel ||
+        original.renderCount !== b.renderCount || (!medium && ![0,3].includes(b.antialiasLevel)) ||
+        ![1,2].includes(b.renderCount)) return b;
+    if (b.borderOn && (b.borderBlend !== 4 || b.borderStrength !== 100 || b.borderBrightness !== 100 ||
+        original.borderBlend !== 4 || original.borderStrength !== 100 || original.borderBrightness !== 100))
+      return b;
+    const curve = b.borderOn ? (b.renderCount===2 ? bruEdgeTwice : bruEdgeOnce) : null;
+    const scale = Number(opts?.sizeScale);
+    const tip = bruStampPixels(b,curve,scale>0 && Number.isFinite(scale) ? scale : 1);
+    // A prepared stamp has to keep the original outer frame for spacing.
+    if (!tip) return b;
+    // Measure before converting the stamp RGB into opacity. Legacy spacing
+    // uses the original rotated span, native spacing uses the short edge.
+    const span = opts?.referenceFrame === 'legacy'
+      ? procreate.tipAlongSpanRatio(b.tip, b.angle)
+      : procreate.tipAlongSpanRatio(b.tip, 0, true);
+    return {...b, tip, _bruStampSpan:span};
+  }
+
+  function prepareBruForCrossFormat(brush, opts, legacyStamp) {
     if (!brush || typeof brush !== 'object' || brush instanceof Uint8Array) return brush;
     if (brush.source !== 'bru') return brush;
-    let out = brush;
-    if (brush.hasTexture && !brush._bruDepthAsUi) {
+    let out = legacyStamp ? brush : bruStampForExport(brush,opts);
+    if (brush.hasTexture && !brush._bruDepthAsUi && !brush._bruPaperDepthUi) {
       const raw = Number(brush.textureDepth);
       out = Object.assign({}, brush, {
         textureDepth: 1 - (Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0),
@@ -3119,6 +3702,8 @@
       });
       // Validate before converting the BRU depth scale. Rebase the snapshot
       // only when the source pixels and texture settings are still intact.
+      // A clone for tip or name edits can lose the nonenumerable depth flag.
+      if (brush._rawState?._bruPaperState) out._bruPaperDepthUi = true;
       if (brush._procreateGrainChunk) {
         out._procreateGrainState = unchangedProcreateGrain(brush) ? procreateGrainState(out) : undefined;
       }
@@ -3132,17 +3717,180 @@
     }
     return out;
   }
+  // Procreate maps a Photoshop sample's aspect to its square Shape.
+  // Remove the verified projection before the next writer sizes the tip.
+  // Photoshop/TPL already do so in abrPackItem. Leave native saves alone.
+  const PROJECTED_SHAPE_WRITERS = new Set(BRU_WRITERS.concat([
+    'makeGoPaintBrush','makeGoPaintSet','makeGoPaintGroup',
+    'makeUdongmanSutPack','makeUdongmanMtdPack','makeKpp','makeKritaBundle',
+    // Bitmap consumers need the authored frame even when they flatten
+    // the tip or export a collection. Parameter-only formats keep the
+    // Procreate geometry, as they cannot carry the original sample.
+    'makeGbr','makeGih','makeGihFiles','makeIbisPaintIpv','makeIbisPaintPack',
+    'makePainter','makeMdp','makeMediBangBrush','makeMediBangIniPack','makePrbr',
+    'makeSai2Files','makeSai2Pack','makeTipPng','makeTipPngPack'
+  ]));
+  // Convert at the original diameter. Export scaling then preserves the
+  // step relative to the tip. Only Procreate's additive offsets depend
+  // on the final diameter; its measured inverse also guards the size cap.
+  function ibisExportPitch(b, opts, toProcreate) {
+    if (!toProcreate && b.sizePx <= 30) return;
+    const pitch = ibispaint.restoredSamplePitch(b, opts);
+    if (pitch === undefined || !toProcreate) return pitch;
+    const size = Math.min(4096, withSizeAndSpacing(b, opts).sizePx);
+    return procreate.abrPitchForSize(procreate.inverseSamplePitch(pitch, size), size);
+  }
+  // Photoshop 27.2 quantizes sampled-tip spacing to an integer percent
+  // of the short edge. A symmetric trim of transparent pixels can shorten
+  // that edge without moving the center or changing the long-edge scale.
+  function ibisAbrFrame(b, pitch, opts = {}) {
+    const n = b.tip?.w;
+    if (!(pitch > 0 && n >= 16 && n <= 512 && b.tip.h === n && b.tip.rgba?.length === 4*n*n) ||
+        b._ipvMeta?.pitch || b.angle || b.angleFollowStroke || b.angleJitterDeg || b.scatterOn ||
+        b.pressureSize || b.taperOn || b.speedSizeDyn || b.sizeJitterPct || b.spacingJitterPct || b.roundnessJitterPct ||
+        b.dynamicsControlSize || b.dynamicsControlAngle || b.dynamicsControlRoundness ||
+        opts.allowSubOneSpacing || opts.maxTipSize < n || opts.scatterScale !== undefined ||
+        (opts.sizeScale !== undefined && opts.sizeScale !== 1) || !b._ipvMeta?.frameState ||
+        b._ipvMeta.frameState !== util.brushFingerprint({...b,name:''})) return;
+    const slider = Math.ceil(pitch);
+    const desired = Math.round(n * (1 - pitch/slider) / 2);
+    const error = Math.abs(Math.max(1, Math.round(pitch)) - pitch);
+    if (!desired || error < 1e-5) return;
+    const pixels = b.tip.rgba;
+    let xPad = n, yPad = n;
+    for (let y=0, i=3; y<n; y++) for (let x=0; x<n; x++, i+=4) {
+      if (!pixels[i]) continue;
+      xPad = Math.min(xPad, x, n-1-x);
+      yPad = Math.min(yPad, y, n-1-y);
+      if (xPad <= 2 && yPad <= 2) return;
+    }
+    if (xPad === n) return;
+    // Keep two transparent texels for interpolation. Accept a partial
+    // correction only when it beats the original rounded interval.
+    const trim = Math.min(desired, Math.max(xPad, yPad) - 2);
+    const side = n - 2*trim;
+    // Photoshop rounds the rendered short side before applying spacing.
+    // On small tips this can reverse the benefit of a fractional crop.
+    const diameter = Math.round(b.sizePx);
+    const rendered = Math.round(side * diameter / n);
+    if (trim <= 0 || !rendered || Math.abs(slider*side/n - pitch) >= error ||
+        Math.abs(slider*rendered/diameter - pitch) >= error) return;
+    const w = xPad >= yPad ? side : n, h = xPad >= yPad ? n : side;
+    return {w,h,slider,step:slider*rendered/100};
+  }
+
+  function applyIbisAbrFrame(b, frame) {
+    const {w,h,slider} = frame, n = b.tip.w, rgba = new Uint8Array(4*w*h);
+    let start = 2*((n-h)*n + n-w);
+    for (let row=0; row<h; row++, start+=4*n)
+      rgba.set(b.tip.rgba.subarray(start,start+4*w),row*4*w);
+    return {...b, spacingPct:slider, tip:{...b.tip,w,h,rgba}};
+  }
+
+  const GO_NATIVE_WRITERS = new Set(['makeGoPaintBrush','makeGoPaintGroup','makeGoPaintSet']);
+  // These destinations have separate native Flow and Opacity controls.
+  // Photoshop, Procreate and the BRU writer have their own layer logic.
+  const SEPARATE_FLOW_WRITERS = new Set([...GO_NATIVE_WRITERS,
+    'makeUdongmanSutPack','makeUdongmanMtdPack']);
+  // Only these public writers take a boolean pressure override and do not
+  // already normalize this alias. Keep the original mode for native rebuild
+  // decisions (notably SUT/MTD). BRU has its own native bridge guard.
+  const PRESSURE_OFF_WRITERS = new Set([
+    'makeAbrPack','makeAbrPackAsync','makeTplPack','makeGoPaintAbr','makeUdongmanPack',
+    'makeUdongmanSutPack','makeUdongmanMtdPack','makeGoPaintBrush','makeGoPaintSet','makeGoPaintGroup',
+    'makeProcreateBrush','makeProcreateBrushset','makeProcreateBrushsetAsync','makeProcreateLibraryAsync',
+    'makeKpp','makeKritaBundle','makeGdyn','makeBs','makeMyb','makeIbisPaintIpv','makeIbisPaintPack','makePainter','makePrbr','makeIpcfg',
+    'makeMediBangBrush','makeMediBangIniPack','makeSai2Files','makeSai2Pack'
+  ]);
   for (const writerName of GUARDED_WRITERS) {
     const fn = api[writerName];
     if (typeof fn !== 'function') continue;
     const crossFormat = BRU_WRITERS.indexOf(writerName) < 0;
     api[writerName] = function (first) {
       const args = Array.prototype.slice.call(arguments);
-      if (crossFormat) {
-        if (Array.isArray(first)) first = first.map(prepareBruForCrossFormat);
-        else first = prepareBruForCrossFormat(first);
-        args[0] = first;
+      if (args[1]?.pressureMode === 'off' && args[1].pressure === undefined &&
+          PRESSURE_OFF_WRITERS.has(writerName)) {
+        args[1] = Object.assign({}, args[1], { pressure:false });
       }
+      const geometry = PROJECTED_SHAPE_WRITERS.has(writerName);
+      const layered = writerName.startsWith('makeProcreate') || writerName.startsWith('makeAbrPack') ||
+        writerName === 'makeTplPack' || writerName === 'makeGoPaintAbr' || writerName === 'makeUdongmanPack';
+      function forTarget(b) {
+        // BRU exposes native and common tilt controls. Apply only explicit
+        // edits, retaining untouched archive/pressure settings and zeroes.
+        if (b?.source === 'bru' && b._rawState && !writerName.startsWith('makeBru')) {
+          const saved = b._rawState, enabled = b.bruTiltOn;
+          if (b.bruTiltAngleDeg !== saved.bruTiltAngleDeg && Number.isFinite(b.bruTiltAngleDeg))
+            b = {...b,tiltAngleDeg:b.bruTiltAngleDeg};
+          const axes = [['bruTiltSize','tiltSizeDyn'],['bruTiltOpacity','tiltOpacityDyn'],
+            ['bruTiltGradation','tiltGradationDyn'],['bruTiltSpread','tiltSpreadDyn']];
+          for (const [key,common] of axes) {
+            if (b[key] === saved[key] && enabled === saved.bruTiltOn) continue;
+            if (b[key] === undefined && b[common] === undefined) continue;
+            b = {...b,[common]:enabled === false ? 0 : (b[key] ?? 0)};
+          }
+        }
+        // The native GoPaint writer maps the original interval to a
+        // quadratic slider, while its ABR export takes a linear step.
+        if (b?.source === 'ibispaint' && !writerName.startsWith('makeIbisPaint') && !GO_NATIVE_WRITERS.has(writerName)) {
+          const pitch = ibisExportPitch(b, args[1], writerName.startsWith('makeProcreate'));
+          if (pitch !== undefined) {
+            const frame = writerName.startsWith('makeAbrPack') && ibisAbrFrame(b, pitch, args[1] || {});
+            b = frame ? applyIbisAbrFrame(b, frame) : {...b, spacingPct:pitch};
+          }
+        }
+        if (b?.source === 'krita' && writerName !== 'makeKritaBundle' && writerName !== 'makeKpp' &&
+            krita.dormantPixelFlow(b, args[1]))
+          b = {...b, flowPct:1, _mappedBuildUpFlow:true};
+        if (SEPARATE_FLOW_WRITERS.has(writerName)) b = ir.separateFlowAxes(b);
+        // Some callers supply the blend only on the active secondary.
+        // Resolve before native comparisons and retain explicit zero modes.
+        if (layered && b?.dualOn && b.dualTip && b.dualBlendMode === undefined &&
+            b.dualBrush?.enabled !== false && !(b.source === 'bru' && b.bruDualEnabled === false)) {
+          const mode = b.dualBrush?.blend;
+          if (typeof mode === 'string' && mode) b = {...b,dualBlendMode:mode};
+          else if (Number.isInteger(mode)) {
+            if (b.source === 'procreate' && mode >= 0 && mode <= 30) b = {...b,dualBlendMode:mode};
+            if (b.source === 'bru' && b.bruDualBlendMode === mode && ir.DUAL_BLEND.BRU_NAMES[mode])
+              b = {...b,dualBlendMode:ir.DUAL_BLEND.BRU_NAMES[mode]};
+          }
+        }
+        if (b?.source === 'procreate' && !writerName.startsWith('makeProcreate')) {
+          // Numeric dual modes changed in the target reference frame.
+          // Keep the previous meaning for compatibility exports without
+          // touching the input or the independent legacy bake switch.
+          if (!layered && Number.isInteger(b.dualBlendMode) &&
+              (args[1]?.referenceFrame === 'legacy' || args[1]?.fidelity === false || args[1]?.forceRebuild)) {
+            const mode = ir.DUAL_BLEND.legacyPcPairCode(b.dualBlendMode);
+            if (mode !== b.dualBlendMode) b = {...b, dualBlendMode:mode};
+          }
+          // Resolve before projecting the shape. GoPaint verifies the two
+          // independently editable source values against its native axes.
+          if (!GO_NATIVE_WRITERS.has(writerName)) {
+            const degrees = ir.procreateRotationDegrees(b);
+            if (degrees !== b.angleJitterDeg) b = {...b,angleJitterDeg:degrees};
+          }
+          // Verify the PS origin before the IPV writer fits or bakes the mask.
+          // Only pass the percentage, never the restored PS geometry or jitter.
+          if (writerName === 'makeIbisPaintIpv' || writerName === 'makeIbisPaintPack')
+            b = ibispaint.projectedRotation(b, args[1]);
+          // Krita converts the native PC angle at its writer, including direct KPP.
+          const keepAngle = writerName === 'makeKpp' || writerName === 'makeKritaBundle';
+          return geometry ? procreate.restoreAbrSampleAspect(b, false, args[1], keepAngle) : b;
+        }
+        if (b?.source === 'gopaint' && !GO_NATIVE_WRITERS.has(writerName)) {
+          const motion = gobrush.scatterForExport(b,args[1]);
+          if (motion) return {...b,...motion,_gopaintMappedMotion:true};
+        }
+        const legacyStamp = args[1]?.referenceFrame === 'legacy' &&
+          (writerName.startsWith('makeProcreate') || writerName.startsWith('makeAbrPack') || writerName === 'makeTplPack');
+        return crossFormat ? prepareBruForCrossFormat(b,args[1],legacyStamp) : b;
+      }
+      if (Array.isArray(first)) {
+        const mapped = first.map(forTarget);
+        if (mapped.some((b,i) => b !== first[i])) first = mapped;
+      } else first = forTarget(first);
+      args[0] = first;
       let sanitized = first;
       let touched = false;
       let rejectedNativeFlow = false;

@@ -222,8 +222,10 @@
       for (let i = 1; i < len; i++) n = n * 256 + b[off + i];
       return n;
     }
+    let i = 0;
+    while (i < len && b[off + i] === 0x20) i++;
     let s = '';
-    for (let i = 0; i < len; i++) {
+    for (; i < len; i++) {
       const c = b[off + i];
       if (c === 0 || c === 0x20) break;
       s += String.fromCharCode(c);
@@ -595,10 +597,14 @@
       const hasThumb = o.thumbnailPng !== undefined;
       const hasPattern = o.patternPng !== undefined;
       const hasParams = o.params !== undefined;
+      const hasManagerParams = o.managerParams !== undefined;
       const hasName = o.nodeName !== undefined;
       const hasRows = o.tableRows !== undefined;
-      if (!hasThumb && !hasPattern && !hasParams && !hasName && !hasRows) {
-        throw new Error('sutWrite: overrides[' + i + '] 需要 thumbnailPng / patternPng / params / nodeName 之一');
+      if (!hasThumb && !hasPattern && !hasParams && !hasManagerParams && !hasName && !hasRows) {
+        throw new Error('sutWrite: overrides[' + i + '] 需要 thumbnailPng / patternPng / params / managerParams / nodeName 之一');
+      }
+      if (hasManagerParams && (!o.managerParams || typeof o.managerParams !== 'object' || Array.isArray(o.managerParams))) {
+        throw new Error('sutWrite: overrides[' + i + '].managerParams 必须是 {列名: 值} 对象');
       }
       if (hasRows && (!o.tableRows || typeof o.tableRows !== 'object' || Array.isArray(o.tableRows))) {
         throw new Error('sutWrite: tableRows 必须是表名到记录数组的对象');
@@ -854,14 +860,60 @@
       const mgr = tableByName.Manager;
       const node = tableByName.Node;
       if (!mgr || !mgr.rows.length) return;
-      const uuid = freshUuidBytes();
+      const isNonZeroUuid = function (v) {
+        if (!(v instanceof Uint8Array) || v.length !== 16) return false;
+        for (let i = 0; i < 16; i++) if (v[i] !== 0) return true;
+        return false;
+      };
+      const getCol = function (t, row, name) {
+        const ci = t.columns.indexOf(name);
+        return ci >= 0 ? row.values[ci] : undefined;
+      };
       const setCol = function (t, row, name, val) {
         const ci = t.columns.indexOf(name);
         if (ci >= 0) row.values[ci] = val;
       };
-      setCol(mgr, mgr.rows[0], 'RootUuid', uuid);
+      const uuidMap = Object.create(null);
+      const mapOrAlloc = function (v) {
+        if (!isNonZeroUuid(v)) return null;
+        const hex = util.toHex(v);
+        if (!uuidMap[hex]) uuidMap[hex] = freshUuidBytes();
+        return uuidMap[hex];
+      };
+      const mgrRow = mgr.rows[0];
+      const oldRoot = getCol(mgr, mgrRow, 'RootUuid');
+      const newRoot = mapOrAlloc(oldRoot) || freshUuidBytes();
+      setCol(mgr, mgrRow, 'RootUuid', newRoot);
+      const usedNodeHex = Object.create(null);
       if (node && node.rows.length) {
-        for (const r of node.rows) setCol(node, r, 'NodeUuid', uuid);
+        for (const r of node.rows) {
+          const oldNode = getCol(node, r, 'NodeUuid');
+          if (isNonZeroUuid(oldNode)) {
+            const hex = util.toHex(oldNode);
+            if (!usedNodeHex[hex]) {
+              usedNodeHex[hex] = true;
+              setCol(node, r, 'NodeUuid', mapOrAlloc(oldNode));
+            } else {
+              setCol(node, r, 'NodeUuid', freshUuidBytes());
+            }
+          } else {
+            setCol(node, r, 'NodeUuid', node.rows.length === 1 ? newRoot : freshUuidBytes());
+          }
+        }
+      }
+      const remapRef = function (t, row, name) {
+        const oldRef = getCol(t, row, name);
+        if (!isNonZeroUuid(oldRef)) return;
+        const hex = util.toHex(oldRef);
+        if (uuidMap[hex]) setCol(t, row, name, uuidMap[hex]);
+      };
+      remapRef(mgr, mgrRow, 'CurrentNodeUuid');
+      if (node && node.rows.length) {
+        for (const r of node.rows) {
+          remapRef(node, r, 'NodeNextUuid');
+          remapRef(node, r, 'NodeFirstChildUuid');
+          remapRef(node, r, 'NodeSelectedUuid');
+        }
       }
     })();
 
@@ -966,20 +1018,38 @@
        page 1 (a leaf if everything fits, otherwise an interior page). */
     function buildTree(preparedRows, master) {
       let leafGroups;
+      let forceInteriorRoot = false;
       if (!preparedRows.length) {
         leafGroups = [[]];
       } else if (master) {
         let need = 0;
         for (const r of preparedRows) need += r.cellSize + 2;
-        if (need <= usable - 108) leafGroups = [preparedRows];
-        else leafGroups = partitionRows(preparedRows, usable - 8);
+        if (need <= usable - 108) {
+          leafGroups = [preparedRows];
+        } else {
+          leafGroups = partitionRows(preparedRows, usable - 8);
+          if (leafGroups.length === 1) {
+            if (preparedRows.length >= 2) {
+              const mid = Math.ceil(preparedRows.length / 2);
+              leafGroups = [preparedRows.slice(0, mid), preparedRows.slice(mid)];
+            } else {
+              // Single sqlite_master row exceeds page 1 capacity (usable - 108):
+              // hang a 0-cell interior root on page 1 pointing to a dedicated leaf page.
+              forceInteriorRoot = true;
+            }
+          }
+        }
       } else {
         leafGroups = partitionRows(preparedRows, usable - 8);
       }
       let nodes = leafGroups.map(function (rows) {
         return { kind: 'leaf', rows: rows, maxKey: rows.length ? rows[rows.length - 1].rowid : 0 };
       });
-      if (nodes.length === 1) return nodes[0];
+      if (nodes.length === 1) {
+        return forceInteriorRoot
+          ? { kind: 'interior', children: nodes, maxKey: nodes[0].maxKey }
+          : nodes[0];
+      }
       while (nodes.length > 1) nodes = makeLevel(nodes);
       return nodes[0];
     }
@@ -1064,6 +1134,9 @@
         if (local < payload.length) w32(buf, p, firstOverflow);
         content = cellOff;
         ptrs.push(cellOff);
+      }
+      if (hdr + 8 + ptrs.length * 2 > content) {
+        throw new Error('sutWrite: 叶页空间不足（pageNo=' + node.pageNo + '）');
       }
       buf[hdr] = 0x0d;
       w16(buf, hdr + 1, 0);       // first freeblock

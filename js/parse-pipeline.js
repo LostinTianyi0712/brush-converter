@@ -13,6 +13,55 @@
 
     // A .brushlibrary may come from Painter or Procreate. Only claim a
     // Painter ZIP on its own evidence, even inside another ZIP.
+    const OTHER_BRUSH_EXT_RE = /\.(?:abr|bru|brush|brushset|brushlibrary|sut|mtd|kpp|tpl|gobrush|gobrushes)$/i;
+
+    function normalizeEntryPath(entryName) {
+      return String(entryName || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    }
+
+    function isIgnoredArchiveMember(entry) {
+      if (!entry || entry.dir) return true;
+      const norm = normalizeEntryPath(entry.name);
+      if (!norm) return true;
+      const parts = norm.split('/');
+      const base = parts[parts.length - 1];
+      if (!base || base.startsWith('.')) return true;
+      for (let i = 0; i < parts.length; i++) {
+        const low = parts[i].toLowerCase();
+        if (low === '__macosx' || low === '.ds_store') return true;
+      }
+      return false;
+    }
+
+    function isProcreateArchiveEntries(zentries) {
+      if (!Array.isArray(zentries) || !zentries.length) return false;
+      let hasRootArchive = false;
+      let hasSubArchive = false;
+      let hasRootBrushsetPlist = false;
+      let hasOtherBrush = false;
+      for (const e of zentries) {
+        if (!e || e.dir) continue;
+        const norm = normalizeEntryPath(e.name);
+        if (!norm) continue;
+        const parts = norm.split('/');
+        if (parts.some(seg => !seg || seg.toLowerCase() === '__macosx' || seg.toLowerCase() === '.ds_store' || seg.startsWith('.'))) {
+          continue;
+        }
+        if (/^Brush\.archive$/i.test(norm)) {
+          hasRootArchive = true;
+        } else if (/^[^/]+\/Brush\.archive$/i.test(norm)) {
+          hasSubArchive = true;
+        } else if (/^brushset\.plist$/i.test(norm)) {
+          hasRootBrushsetPlist = true;
+        } else if (OTHER_BRUSH_EXT_RE.test(norm)) {
+          hasOtherBrush = true;
+        }
+      }
+      if (!hasRootArchive && !hasSubArchive) return false;
+      if (hasOtherBrush && !hasRootArchive && !hasRootBrushsetPlist) return false;
+      return true;
+    }
+
     function painterLibraryXml(bytes) {
       return painterlib.isDefinition(bytes) || painterlib.isLegacyDefinition(bytes);
     }
@@ -22,13 +71,35 @@
       return painterlib.hasDefinitions(entries);
     }
 
+    async function painterLibraryBlobEntries(zentries) {
+      if (!Array.isArray(zentries) || !zentries.length) return false;
+      const files = zentries.filter(e => e && !e.dir);
+      if (files.some(e => /\.(brush|brushset)$/i.test(e.name))) return false;
+      const paths = new Set(files.map(e => normalizeEntryPath(e.name).toLowerCase()));
+      const xml = files.filter(e => /\.xml$/i.test(e.name) && !isIgnoredArchiveMember(e));
+      if (xml.some(e => paths.has(normalizeEntryPath(e.name).slice(0, -4).toLowerCase() + '.nib'))) return true;
+      let budget = 4 * 1024 * 1024;
+      for (const e of xml) {
+        const sz = Number(e.size) || 0;
+        if (sz > Math.min(budget, 1024 * 1024)) continue;
+        budget -= sz;
+        try {
+          const bytes = typeof e.readData === 'function'
+            ? await e.readData()
+            : (typeof e.data === 'function' ? e.data() : null);
+          if (bytes && painterLibraryXml(bytes)) return true;
+        } catch (_) { /* Another entry can still carry a usable brush. */ }
+      }
+      return false;
+    }
+
     function detect(name, bytes) {
       const lower = (name || '').toLowerCase();
       const safe = function (fn) { try { return !!fn(); } catch (e) { return false; } };
       if (/\.params\.json$/.test(lower)) return 'csp-decrypted';
       if (medibangIni && safe(function () { return medibangIni.isIni(bytes); })) return 'mbini';
       if (sai2read && safe(function () { return sai2read.isToolnrm(bytes); })) return 'sai2tool';
-      if (sai2read.isBrushIni(bytes)) return 'sai2ini';
+      if (sai2read && safe(function () { return sai2read.isBrushIni(bytes); })) return 'sai2ini';
       if (sai2dat && safe(function () { return sai2dat.isSai2Preset(bytes); })) return 'sai2preset';
       if (bru && safe(function () { return bru.isBru(bytes); })) return 'bru';
       if (csp && safe(function () { return csp.isSut(bytes); })) return 'sut';
@@ -37,9 +108,9 @@
         let zentries = null;
         try { zentries = zip.read(bytes); } catch (e) { /* ignore */ }
         if (zentries) {
-          if (zentries.some(e => /^brush2\.ini$/i.test(e.name.replace(/^.*\//, '')))) return 'mbini_set';
+          if (zentries.some(e => !isIgnoredArchiveMember(e) && /^brush2\.ini$/i.test(normalizeEntryPath(e.name).replace(/^.*\//, '')))) return 'mbini_set';
           if (sai2settings && safe(function () { return sai2settings.isSettingsPack(bytes); })) return 'sai2settings';
-          if (sai2read.isSai2Pack(bytes,zentries)) return 'sai2pack';
+          if (sai2read && safe(function () { return sai2read.isSai2Pack(bytes, zentries); })) return 'sai2pack';
           if (zentries.some(e => /^paintoppresets\/[^/]+\.kpp$/i.test(e.name))) return 'kbundle';
           // Resource-only Krita bundles must not be interpreted as Painter's
           // brushes just because they also contain manifest.xml and meta.xml.
@@ -51,7 +122,7 @@
              带 readme.xml 之类附件的 .brushset 以前会被当成 Painter 库解析失败；Painter 库里不会有 Brush.archive。 */
           if (lower.endsWith('.brushlibrary') && zentries.some(e => !e.dir && /\.brush$/i.test(e.name)))
             return safe(() => procreate.folderLibraryMembers(zentries)) ? 'procreate' : null;
-          if (zentries.some(e => /Brush\.archive$/i.test(e.name))) return 'procreate';
+          if (isProcreateArchiveEntries(zentries)) return 'procreate';
           // A folder ZIP can contain independent sets and an XML readme.
           // Leave it to expandArchive rather than inventing a Painter preset.
           if (zentries.some(e => !e.dir && /\.(brush|brushset)$/i.test(e.name))) return null;
@@ -80,7 +151,7 @@
       if (bytes && bytes.length > 10 && bytes[0] === 0x38 && bytes[1] === 0x42 && bytes[2] === 0x50 && bytes[3] === 0x54) return 'pat';
       if (abr && safe(function () { return abr.isAbr(bytes); })) return 'abr';
       if (krita && safe(function () { return krita.isKpp(bytes); })) return 'kpp';
-      if (gimp && safe(function () { return gimp.isGbr(bytes); })) return /.gih$/i.test(lower) ? 'gih' : 'gbr';
+      if (gimp && safe(function () { return gimp.isGbr(bytes); })) return /\.gih$/i.test(lower) ? 'gih' : 'gbr';
       if (mypaint && safe(function () { return mypaint.isMyb(bytes); })) return 'myb';
       if (ibispaint && safe(function () { return ibispaint.isIpv(bytes); })) return 'ibispaint';
       if (lower.endsWith('.brushlibrary')) return safe(() => painterLibraryXml(bytes)) ? 'painter' : null;
@@ -93,6 +164,8 @@
       if (lower.endsWith('.kpp')) return 'kpp';
       if (lower.endsWith('.gbr')) return 'gbr';
       if (lower.endsWith('.gih')) return 'gih';
+      if (lower.endsWith('.gdyn')) return 'gdyn';
+      if (lower.endsWith('.bs')) return 'bs';
       if (lower.endsWith('.myb')) return 'myb';
       if (lower.endsWith('.brushcategory')) return 'painter';
       if (lower.endsWith('.sut')) return 'sut';
@@ -112,6 +185,7 @@
         kpp: 'Krita KPP',
         gbr: 'GIMP GBR',
         gih: 'GIMP GIH',
+        gdyn: 'GIMP 动态 .gdyn', bs: 'MediBang 脚本 .bs',
         myb: 'MyPaint MYB',
         ibispaint: '爱笔思画 IPV',
         painter: 'Corel Painter',
@@ -194,14 +268,28 @@
       const sutEntries = [];
       let catalogXml = null;
       let hasMaterialLayer = false;
+      let hadSutEntry = false;
       for (const e of entries) {
-        if (e.dir) continue;
-        const norm = e.name.replace(/\\/g, '/');
+        if (isIgnoredArchiveMember(e)) continue;
+        const norm = normalizeEntryPath(e.name);
         const base = norm.split('/').pop();
-        if (/\.sut$/i.test(base)) sutEntries.push({ name: base, data: e.data() });
-        else if (/^catalog\.xml$/i.test(base)) {
+        if (/\.sut$/i.test(base)) {
+          hadSutEntry = true;
+          try {
+            sutEntries.push({ name: base, data: e.data() });
+          } catch (err) {
+            warnings.push('跳过损坏成员 ' + e.name + '：' + (err && err.message || err));
+          }
+        } else if (/^catalog\.xml$/i.test(base)) {
           // 取最浅层（zip 可能包一层 uuid 目录）
-          if (!catalogXml || norm.split('/').length < catalogXml.path.split('/').length) catalogXml = { data: e.data(), path: norm };
+          const depth = norm.split('/').length;
+          if (!catalogXml || depth < catalogXml.depth) {
+            try {
+              catalogXml = { data: e.data(), path: norm, depth };
+            } catch (err) {
+              warnings.push('跳过损坏成员 ' + e.name + '：' + (err && err.message || err));
+            }
+          }
         } else if (/material\.layer$/i.test(norm)) hasMaterialLayer = true;
       }
       if (sutEntries.length) {
@@ -223,6 +311,9 @@
         for (const w of warnings) if (dedup.indexOf(w) < 0) dedup.push(w);
         dedup.unshift('已从优动漫素材包' + (name ? '「' + name + '」' : '') + '内的 ' + sutEntries.length + ' 个 .sut 解析出笔刷');
         return { brushes: brushes, warnings: dedup };
+      }
+      if (hadSutEntry && !catalogXml && !hasMaterialLayer) {
+        throw new Error('这个 .mtd 里的 .sut 都已损坏或无法读取');
       }
       if (catalogXml || hasMaterialLayer) {
         let matName = '';
@@ -336,8 +427,30 @@
       const resMap = opts && opts.shapeResources && typeof opts.shapeResources.get === 'function' ? opts.shapeResources : null;
       if (!resMap) return 0;
       let count = 0;
-      for (const b of result.brushes) count += procreate.attachBundledAssets(b, resMap);
+      const previous = new Set(), current = [];
+      for (const b of result.brushes) {
+        count += procreate.attachBundledAssets(b, resMap);
+        const pending = b?._pcAssetWarnings;
+        if (b?.source === 'procreate' && Array.isArray(pending?.messages) && Array.isArray(result.warnings)) {
+          for (const message of pending.messages) previous.add(message);
+          procreate.reportMissingAssets(b, current, pending.withName, resMap);
+        }
+      }
+      if (previous.size) {
+        const warnings = result.warnings;
+        let kept = 0;
+        for (const message of warnings) if (!previous.has(message)) warnings[kept++] = message;
+        warnings.length = kept;
+        for (const message of current) warnings.push(message);
+      }
       return count;
+    }
+
+    function shapeMark(brush, png) {
+      const mark = readProcreateMarkChunk(png);
+      if (mark && !mark.library && brush.tip?.rgba)
+        mark.tipState = util.brushFingerprint({tip:brush.tip});
+      return mark;
     }
 
     function parseFile(name, bytes, opts) {
@@ -347,7 +460,7 @@
     const unknownLibrary = '未识别这个笔刷库的内容。如果来自 Procreate，请按组分享 .brushset 或单独分享 .brush 后导入。';
     function parseDetected(name, bytes, opts, kind, decoded) {
       if (!kind && /\.brushlibrary$/i.test(name)) throw new Error(unknownLibrary);
-      if (!kind) throw new Error('无法识别的文件格式（支持 .bru/.abr/.tpl/.brush/.brushset/.gobrush/.gobrushes/.sut/.mtd/.kpp/.gbr/.gih/.myb/.prbr/.mdp/.brushcategory/.brushlibrary，或包含笔刷的 ZIP）');
+      if (!kind) throw new Error('无法识别的文件格式（支持 .bru/.abr/.tpl/.brush/.brushset/.gobrush/.gobrushes/.sut/.mtd/.kpp/.gbr/.gih/.gdyn/.bs/.myb/.prbr/.mdp/.brushcategory/.brushlibrary，或包含笔刷的 ZIP）');
       let result;
       if (kind === 'sai2settings') {
         /* SAI2 设置包（custool + 素材目录）：结构可读，参数语义未标定，本版只给清单。 */
@@ -406,10 +519,10 @@
               if (sub.scatterOn && (mismatch || !samePlotControls(linked, sub))) sub._pcPlotConflict = true;
             }
             b.dualSubBrush._nativeArchiveBackup = readNativeArchive(secondaryPng);
-            b.dualSubBrush._noShapeMark = readProcreateMarkChunk(secondaryPng);
+            b.dualSubBrush._noShapeMark = shapeMark(sub, secondaryPng);
           }
           /* 【第348轮（作者：Lead）】极简标记（源无 Shape / bundledShapePath），与 grain chunk 独立。 */
-          const mark = readProcreateMarkChunk(b._rawTipPng);
+          const mark = shapeMark(b, b._rawTipPng);
           if (mark) b._noShapeMark = mark;
         });
         result.brushes = result.brushes.map(b => Object.assign({}, b, { source: 'bru' }));
@@ -474,21 +587,43 @@
       } else if (kind === 'mbini' || kind === 'mbini_set') {
         let text = util.utf8Decode(bytes);
         let files = null;
+        const setWarnings = [];
         if (kind === 'mbini_set') {
-          files = {};
+          files = Object.create(null);
           let iniBytes = null;
-          for (const e of zip.read(bytes)) {
-            if (e.dir) continue;
-            const data = e.data();
-            const base = e.name.replace(/^.*\//, '');
-            files[base] = data;
-            files[e.name] = data;
-            if (/^brush2\.ini$/i.test(base)) iniBytes = data;
+          let iniDepth = Infinity;
+          const sortedEntries = zip.read(bytes).slice().sort(function (a, b) {
+            const da = normalizeEntryPath(a && a.name).split('/').length;
+            const db = normalizeEntryPath(b && b.name).split('/').length;
+            return da - db;
+          });
+          for (const e of sortedEntries) {
+            if (isIgnoredArchiveMember(e)) continue;
+            let data;
+            try {
+              data = e.data();
+            } catch (err) {
+              setWarnings.push('跳过损坏成员 ' + e.name + '：' + (err && err.message || err));
+              continue;
+            }
+            const norm = normalizeEntryPath(e.name);
+            const depth = norm.split('/').length;
+            const base = norm.split('/').pop();
+            if (!(base in files)) files[base] = data;
+            if (!(norm in files)) files[norm] = data;
+            if (!(e.name in files)) files[e.name] = data;
+            if (/^brush2\.ini$/i.test(base) && depth < iniDepth) {
+              iniBytes = data;
+              iniDepth = depth;
+            }
           }
           if (!iniBytes) throw new Error('压缩包里没有 Brush2.ini');
           text = util.utf8Decode(iniBytes);
         }
         result = medibangIni.parseIni(text, files, name);
+        if (setWarnings.length) {
+          result.warnings = setWarnings.concat(result.warnings || []);
+        }
       } else if (kind === 'painterlib') {
         result = painterlib.parseLibrary(bytes, name);
       } else if (kind === 'sai2tool') {
@@ -508,6 +643,11 @@
         result = gimp.applyToolPreset(gimp.parseGbr(bytes, name), opts && opts.gimpTool);
       } else if (kind === 'gih') {
         result = gimp.applyToolPreset(gimp.parseGih(bytes, name), opts && opts.gimpTool);
+      } else if (kind === 'gdyn') {
+        result = gimp.parseGdyn(bytes);
+        result.brushes.forEach(b => { b._rawBrushState = util.brushFingerprint(b); });
+      } else if (kind === 'bs') {
+        result = medibang.parseScript(bytes, name);
       } else if (kind === 'myb') {
         result = mypaint.parseMyb(bytes, name);
       } else if (kind === 'ibispaint') {
@@ -610,6 +750,9 @@
       /* 【第189轮】散布 pipe（sel0:random 多 cell）里 cell 数 ≠ 笔刷数，透传这个标记，
          上层才不会把「4 个偏移副本」当成「4 支笔刷」。 */
       if (result.scatterPipe) out.scatterPipe = true;
+      if (result.gihPipe) out.gihPipe = result.gihPipe;
+      if (result.pressurePipe) out.pressurePipe = true;
+      if (result.directionPipe) out.directionPipe = true;
       if (result.bruGroups) out.bruGroups = result.bruGroups;
       // Procreate .brushset 的组名（brushset.plist 的 name）：导出时原样写回，避免退回第一支笔刷名
       if (result.name !== undefined) out.name = result.name;
@@ -619,7 +762,7 @@
     // 预览只携带笔尖覆盖率。独立的小缓冲区可以从 Worker 转移，原图留给最终转换。
     function previewBrush(brush) {
       const out = {};
-      for (const key of ['name', 'sizePx', 'spacingPct', 'angle', 'opacity', 'pressureSize',
+      for (const key of ['name', 'source', 'tipSource', 'roundness', 'sizePx', 'spacingPct', 'angle', 'opacity', 'pressureSize',
         'pressure', 'minSizeRatio', 'scatterOn', 'scatterPct', 'scatterCount', 'sizeJitterPct', 'angleJitterDeg']) {
         if (brush[key] !== undefined) out[key] = brush[key];
       }
@@ -627,6 +770,7 @@
       if (!tip || !(tip.w > 0 && tip.h > 0) || !(tip.rgba || tip.data)) return out;
       const coverage = procreate.bruCoverage(brush, tip);
       const gray8 = !tip.rgba && tip.data ? util.tipGray8(tip) : null;
+      if (!coverage && !tip.rgba && !gray8) return out;
       const scale = Math.max(1, Math.ceil(Math.max(tip.w, tip.h) / 128));
       const w = Math.max(1, Math.floor(tip.w / scale)), h = Math.max(1, Math.floor(tip.h / scale));
       const data = new Uint8Array(w * h);
@@ -636,12 +780,13 @@
           data[y * w + x] = coverage ? coverage(4 * i) : tip.rgba ? tip.rgba[4 * i + 3] : gray8[i];
         }
       }
-      out.tip = { w, h, data, bpp: 1 };
+      out.tip = { w, h, data, bpp: 1, previewWidth:tip.w, previewHeight:tip.h };
       return out;
     }
 
     async function parseFileAsync(name, bytes, opts) {
       opts = opts || {};
+      if (opts.shouldCancel && opts.shouldCancel()) throw new Error('已停止本次导入');
       const kind = detect(name, bytes);
       let shown = 0;
       const onBrush = opts.onPreview ? function (brush, index, count) {
@@ -671,6 +816,7 @@
         }
         decoded = step.value;
       }
+      if (opts.shouldCancel && opts.shouldCancel()) throw new Error('已停止本次导入');
       return parseDetected(name, bytes, opts, kind, decoded);
     }
 
@@ -678,7 +824,7 @@
       const lower = (name || '').toLowerCase();
       if (!Array.isArray(zentries) || !zentries.length) return null;
       const safe = fn => { try { return !!fn(); } catch (e) { return false; } };
-      if (zentries.some(e => /^brush2\.ini$/i.test(e.name.replace(/^.*\//, '')))) return 'mbini_set';
+      if (zentries.some(e => !isIgnoredArchiveMember(e) && /^brush2\.ini$/i.test(normalizeEntryPath(e.name).replace(/^.*\//, '')))) return 'mbini_set';
       if (zentries.some(e => /(?:^|\/)(?:custool|settings2\.ssd)$/i.test(e.name))) return 'sai2settings';
       if (zentries.some(e => /(?:^|\/)(?:init\/brushf\/|brushtex\/|blotmap\/|brushform\/|elemap\/|scatter\/)/i.test(e.name))) return 'sai2pack';
       if (zentries.some(e => /^paintoppresets\/[^/]+\.kpp$/i.test(e.name))) return 'kbundle';
@@ -692,17 +838,32 @@
       if (lower.endsWith('.brushlibrary') && zentries.some(e => !e.dir && /\.brush$/i.test(e.name))) {
         return safe(() => procreate.folderLibraryMembers(zentries)) ? 'procreate' : null;
       }
-      if (zentries.some(e => /Brush\.archive$/i.test(e.name))) return 'procreate';
+      if (isProcreateArchiveEntries(zentries)) return 'procreate';
       if (zentries.some(e => !e.dir && /\.(brush|brushset)$/i.test(e.name))) return null;
       if (lower.endsWith('.gobrush') || lower.endsWith('.gobrushes')) return 'gobrush';
+      const libraries = zentries.filter(e => !isIgnoredArchiveMember(e) && /\.(brushlibrary|brushcategory)$/i.test(e.name));
+      if (libraries.length) {
+        if (libraries.length !== 1 || (Number(libraries[0].size) || 0) > 16 * 1024 * 1024) return null;
+        try {
+          const innerBytes = typeof libraries[0].readData === 'function'
+            ? await libraries[0].readData()
+            : (typeof libraries[0].data === 'function' ? libraries[0].data() : null);
+          if (innerBytes && zip.isZip(innerBytes) && painterLibraryEntries(zip.read(innerBytes))) return 'painter';
+        } catch (e) { /* ignore */ }
+        return null;
+      }
+      if (lower.endsWith('.brushlibrary') || lower.endsWith('.brushcategory')) {
+        return (await painterLibraryBlobEntries(zentries)) ? 'painter' : null;
+      }
+      if (painterlib && await painterLibraryBlobEntries(zentries)) return 'painter';
       if (lower.endsWith('.prbr')) return 'prbr';
       if (lower.endsWith('.mdp')) return 'mdpzip';
-      if (lower.endsWith('.brushlibrary') && safe(() => painterLibraryEntries(zentries))) return 'painter';
       return null;
     }
 
     async function parseBlobAsync(name, blob, kind, opts) {
       opts = opts || {};
+      if (opts.shouldCancel && opts.shouldCancel()) throw new Error('已停止本次导入');
       let shown = 0;
       const onBrush = opts.onPreview ? function (brush, index, count) {
         if (count === 1 || shown >= 60) return;
@@ -719,6 +880,7 @@
       } else {
         throw new Error('该格式暂不支持流式 Blob 解析: ' + kind);
       }
+      if (opts.shouldCancel && opts.shouldCancel()) throw new Error('已停止本次导入');
       return parseDetected(name, null, opts, kind, decoded);
     }
     function bytesToB64(bytes) {
@@ -781,7 +943,7 @@
       return records;
     }
 
-    function bindZipCompanionPats(members) {
+    function bindZipCompanionPats(members, warnings) {
       const directories = new Map();
       for (const member of members) {
         const kind = member.kind;
@@ -790,17 +952,22 @@
         if (!directories.has(dir)) directories.set(dir, {abr:[], pat:[]});
         directories.get(dir)[kind].push(member);
       }
-      const budget = {pixels:64 * 1024 * 1024, limited:false};
+      let pixelsLeft = 64 * 1024 * 1024;
       let bytesLeft = 128 * 1024 * 1024;
-      for (const dir of directories.values()) {
+      for (const [dirName, dir] of directories) {
         if (!dir.abr.length || !dir.pat.length) continue;
         const bytes = dir.pat.reduce((total, f) => total + f.bytes.length, 0);
-        if (bytes > bytesLeft) continue;
-        bytesLeft -= bytes;
+        if (bytes > bytesLeft) {
+          if (Array.isArray(warnings)) {
+            warnings.push('目录 ' + (dirName || '根目录') + ' 的配套 PAT 体积超出自动绑定预算，已跳过该目录的自动纹理匹配');
+          }
+          continue;
+        }
+        const dirBudget = { pixels: pixelsLeft, limited: false };
         const candidates = new Map();
         for (const pat of dir.pat) {
-          const entries = parseCompanionPat(pat.bytes, budget);
-          if (budget.limited) return; // do not bind a partially indexed directory
+          const entries = parseCompanionPat(pat.bytes, dirBudget);
+          if (dirBudget.limited) break; // do not bind a partially indexed directory
           if (!entries) continue;
           for (const entry of entries) {
             if (!candidates.has(entry.id)) candidates.set(entry.id, entry);
@@ -811,6 +978,14 @@
             }
           }
         }
+        if (dirBudget.limited) {
+          if (Array.isArray(warnings)) {
+            warnings.push('目录 ' + (dirName || '根目录') + ' 的配套 PAT 像素总数超出自动绑定预算，已跳过该目录的自动纹理匹配');
+          }
+          continue;
+        }
+        pixelsLeft = dirBudget.pixels;
+        bytesLeft -= bytes;
         if (candidates.size) for (const member of dir.abr) member.abrCompanionPatterns = candidates;
       }
     }
@@ -854,9 +1029,9 @@
         let entries = null;
         if (reader && typeof reader.readPat === 'function') {
           try {
-            const list = reader.readPat(pr.bytes);
+            const list = reader.readPat(pr.bytes,{verifyCompanion:true});
             if (Array.isArray(list) && list.length) {
-              entries = list.map(p => ({ id: p.id, name: p.name, w: p.width, h: p.height, gray: p.gray, data: null, depth: 8 }));
+              entries = list.map(p => ({ id: p.id, name: p.name, w: p.width, h: p.height, gray: p.gray, data: null, depth: 8, complete8: p.complete8 }));
             }
           } catch (e) { entries = null; }
         }
@@ -876,6 +1051,7 @@
             else {
               const prev = byId.get(entry.id);
               if (prev && !sameGray(prev.entry, entry)) byId.set(entry.id, null);
+              else if (prev && !entry.complete8) prev.entry.complete8 = false;
             }
           }
           if (nm) {
@@ -895,7 +1071,13 @@
         for (const b of ar.brushes) {
           if (!b || b.source !== 'abr' || !b.hasTexture) continue;
           let hit = b.textureId ? byId.get(b.textureId) : undefined;
-          if (hit === null) { conflicts++; continue; }
+          if (hit === null) {
+            // A later batch can introduce an ID collision. Keep user edits
+            // and existing pixels, but no longer attest to their origin.
+            delete b._abrCompanionTile;
+            conflicts++;
+            continue;
+          }
           if (!hit && b.textureName) {
             const nm = String(b.textureName).trim().toLowerCase();
             const nameHit = nm ? byName.get(nm) : undefined;
@@ -905,11 +1087,23 @@
           if (!hit || !hit.entry || !hit.entry.gray || hit.entry.gray.length !== hit.entry.w * hit.entry.h) continue;
           matchedPats.add(hit.patRecord);
           linkedBrushes++;
-          if (b._patternPixels) continue; // ABR 已内嵌同图，仅标记 PAT 已配套即可
+          // Count an already supplied or edited image as linked without
+          // overwriting it or giving the companion higher lookup priority.
+          if (b._patternPixels || b._grainRgba?.rgba?.length || b.grain?.rgba?.length) continue;
           const m = hit.entry;
           b._patternPixels = { w: m.w, h: m.h, mode: 1, data: m.gray };
           if (m.data) b._patternRecord = { id: m.id, name: m.name, w: m.w, h: m.h, data: m.data };
           b._patternDepth = m.depth || 8;
+          // A manually added companion has no length-prefixed ABR record.
+          // Retain a small check, not the complete PAT or a second tile.
+          // Name-only matches can supply pixels, never the original scale.
+          if (m.complete8 && m.id && m.id === b.textureId && m.id === b._rawNormalized?.textureId &&
+              m.w === m.h && m.w >= 64 && m.w <= 2048 &&
+              (b.abrTextureCoverage === false || (b.abrTextureCoverage === true &&
+                b.textureBlendMode === 'Mltp' && !b.dualOn))) {
+            if (!m.tileHash) m.tileHash = util.md5(m.gray);
+            b._abrCompanionTile = {id:m.id, side:m.w, pixels:m.tileHash};
+          }
           matchedBrushes++;
           arMatched++;
           touchedAbrs.add(ar);
@@ -953,33 +1147,86 @@
         mergedNotes.push('已自动合并 Procreate 散装文件为 ' + packName);
       }
 
-      // 2) SAI2 散装多文件：.ini + .bmp 或 toolnrm/brushtex/blotmap/brushform 散装文件
-      const saiCandidates = [];
+      // 2) SAI2 散装多文件：按相关目录/根目录分组，经内容验证配置 + 资产白名单才合并
+      const safe = fn => { try { return !!fn(); } catch (e) { return false; } };
+      const saiAssetDirRe = /(?:^|\/)(?:brushtex|blotmap|brushform|elemap|scatter|papertex|bristle|brshape|init(?:\/brushf)?)(?:\/|$)/i;
+      const saiGroupRootOf = (dir) => {
+        if (!dir) return '';
+        const stripped = dir.replace(/(?:^|\/)(?:saiv2\/settings\/)?(?:init(?:\/brushf)?|brushtex|blotmap|brushform|elemap|scatter|papertex|bristle|brshape)(?:\/.*)?$/i, '');
+        return stripped.replace(/\/+$/, '');
+      };
+      const saiGroups = new Map();
+      const pushSaiCandidate = (groupRoot, cand) => {
+        if (!saiGroups.has(groupRoot)) saiGroups.set(groupRoot, []);
+        saiGroups.get(groupRoot).push(cand);
+      };
       list.forEach((it, idx) => {
         if (consumed.has(idx) || !it || !it.bytes) return;
         const lower = String(it.name || '').toLowerCase();
-        const rel = (it.relDir ? String(it.relDir).replace(/\\/g, '/') + '/' : '') + it.name;
+        const dir = String(it.relDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        const rel = (dir ? dir + '/' : '') + it.name;
         const relLower = rel.toLowerCase();
-        if (/\.ini$/i.test(lower) || /toolnrm/i.test(relLower) || /\b(blotmap|brushtex|brushform|elemap)\b/i.test(relLower) || /\.bmp$/i.test(lower)) {
-          saiCandidates.push({ it, idx, lower, rel, relLower });
+        const groupRoot = saiGroupRootOf(dir);
+        const inSaiDir = saiAssetDirRe.test(dir);
+        const isMbIni = !!(medibangIni && safe(() => medibangIni.isIni(it.bytes)));
+        const isSaiIni = /\.ini$/i.test(lower) && !isMbIni && !!(sai2read && safe(() => sai2read.isBrushIni(it.bytes)));
+        const isToolName = /(?:^|\/)(?:toolnrm|sai2参数记录\.txt)$/i.test(relLower) ||
+          (/toolnrm/i.test(lower) && !OTHER_BRUSH_EXT_RE.test(lower) && !/\.(?:gbr|gih|gdyn|bs|myb|ipv|prbr|mdp|pat|ini|bmp|png)$/i.test(lower));
+        const isSaiTool = isToolName && !!(sai2read && safe(() => sai2read.isToolnrm(it.bytes)));
+        const isSaiConf = inSaiDir && /\.conf$/i.test(lower);
+        const isSaiBmp = /\.bmp$/i.test(lower);
+        const isSaiPng = inSaiDir && /\.png$/i.test(lower);
+        if (isSaiIni || isSaiTool || isSaiConf || isSaiBmp || isSaiPng) {
+          pushSaiCandidate(groupRoot, {
+            it, idx, lower, dir, rel, relLower,
+            isConfig: isSaiIni || isSaiTool,
+            isIni: isSaiIni,
+            isImage: isSaiBmp || isSaiPng
+          });
         }
       });
-      const hasSaiConfig = saiCandidates.some(x => /\.ini$/i.test(x.lower) || /toolnrm/i.test(x.relLower));
-      const hasSaiImage = saiCandidates.some(x => /\.(bmp|png)$/i.test(x.lower));
-      if (hasSaiConfig && hasSaiImage) {
+      // 普通目录下与已验证 SAI2 .ini 同名的散装 .png 也归入同组
+      list.forEach((it, idx) => {
+        if (consumed.has(idx) || !it || !it.bytes) return;
+        const lower = String(it.name || '').toLowerCase();
+        if (!/\.png$/i.test(lower)) return;
+        const dir = String(it.relDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (saiAssetDirRe.test(dir)) return;
+        const groupRoot = saiGroupRootOf(dir);
+        const grp = saiGroups.get(groupRoot);
+        if (!grp) return;
+        const stem = lower.replace(/\.png$/i, '');
+        if (!grp.some(x => x.isIni && x.dir === dir && x.lower === stem + '.ini')) return;
+        const rel = (dir ? dir + '/' : '') + it.name;
+        grp.push({ it, idx, lower, dir, rel, relLower: rel.toLowerCase(), isConfig: false, isIni: false, isImage: true });
+      });
+      for (const [groupRoot, grp] of saiGroups) {
+        const hasSaiConfig = grp.some(x => x.isConfig);
+        const hasSaiImage = grp.some(x => x.isImage);
+        if (!hasSaiConfig || !hasSaiImage) continue;
+        const flatIniStems = new Set(grp.filter(x => x.isIni && !x.rel.includes('/')).map(x => x.lower.replace(/\.ini$/i, '')));
         const entries = [];
-        for (const x of saiCandidates) {
+        for (const x of grp) {
           let entryPath = x.rel.replace(/^\/+/, '');
           if (!entryPath.includes('/')) {
-            if (/\.ini$/i.test(x.lower)) entryPath = 'init/brushf/' + x.it.name;
-            else if (/\.bmp$/i.test(x.lower)) entryPath = 'brushtex/' + x.it.name;
+            const stem = x.lower.replace(/\.(?:ini|bmp|png)$/i, '');
+            if (x.isIni && grp.some(y => y.isImage && !y.rel.includes('/') && y.lower.replace(/\.(?:bmp|png)$/i, '') === stem)) {
+              entryPath = 'scatter/' + x.it.name;
+            } else if (x.isImage && flatIniStems.has(stem)) {
+              entryPath = 'scatter/' + x.it.name;
+            } else if (/\.ini$/i.test(x.lower)) {
+              entryPath = 'init/brushf/' + x.it.name;
+            } else if (/\.bmp$/i.test(x.lower)) {
+              entryPath = 'brushtex/' + x.it.name;
+            }
           }
           entries.push({ name: entryPath, data: x.it.bytes });
           consumed.add(x.idx);
         }
         const saiZip = zip.write(entries);
-        out.push({ name: 'SAI2_自动合并笔刷.zip', bytes: saiZip, relDir: '', mergedKind: 'sai2' });
-        mergedNotes.push('已自动合并 ' + saiCandidates.length + ' 个 SAI2 散装笔刷/纹理文件');
+        const packName = groupRoot ? groupRoot.split('/').pop() + '_SAI2_自动合并笔刷.zip' : 'SAI2_自动合并笔刷.zip';
+        out.push({ name: packName, bytes: saiZip, relDir: groupRoot, mergedKind: 'sai2' });
+        mergedNotes.push('已自动合并 ' + grp.length + ' 个 SAI2 散装笔刷/纹理文件');
       }
 
       // 3) 只合并同目录或标准 Krita 资源目录里被预设明确引用的文件。
@@ -1057,35 +1304,84 @@
       return { items: out, mergedNotes };
     }
 
-    function expandArchive(zipName, bytes, depth) {
+    const MAX_ARCHIVE_DEPTH = 3;
+    const DEFAULT_ARCHIVE_MAX_BYTES = 512 * 1024 * 1024;
+    const DEFAULT_ARCHIVE_MAX_FILES = 20000;
+
+    function formatBudgetSize(bytes) {
+      if (bytes >= 1024 * 1024) return Math.round(bytes / (1024 * 1024)) + 'MB';
+      if (bytes >= 1024) return Math.round(bytes / 1024) + 'KB';
+      return bytes + 'B';
+    }
+
+    function expandArchive(zipName, bytes, depth, budget) {
       depth = depth || 0;
+      if (!budget || typeof budget !== 'object') {
+        budget = { bytes: 0, maxBytes: DEFAULT_ARCHIVE_MAX_BYTES, files: 0, maxFiles: DEFAULT_ARCHIVE_MAX_FILES };
+      } else {
+        if (!(budget.bytes >= 0)) budget.bytes = 0;
+        if (!(budget.maxBytes > 0)) budget.maxBytes = DEFAULT_ARCHIVE_MAX_BYTES;
+        if (!(budget.files >= 0)) budget.files = 0;
+        if (!(budget.maxFiles > 0)) budget.maxFiles = DEFAULT_ARCHIVE_MAX_FILES;
+      }
       const warnings = [];
       const files = [], direct = [];
       const archiveScope = {}; // 每次解包独立，嵌套 ZIP 也保留各自的来源
       const skipped = [], failed = [];
       const failure = (name, error) => failed.push({name, error: String(error && error.message || error || '无法读取此成员')});
-      if (depth > 3) return { files, skipped, failed, warnings: ['压缩包嵌套过深，已停止: ' + zipName] };
+      if (depth > MAX_ARCHIVE_DEPTH) return { files, skipped, failed, warnings: ['压缩包嵌套过深，已停止: ' + zipName] };
       let entries;
       try {
         entries = zip.read(bytes);
       } catch (e) {
         throw new Error('无法解压：' + e.message);
       }
-      if (entries.length > 20000) throw new Error('压缩包条目过多');
+      if (entries.length > Math.max(budget.maxFiles * 4, 200000)) throw new Error('压缩包条目过多');
+
+      const takeFileSlot = () => {
+        if (budget.files >= budget.maxFiles) {
+          budget.fileLimitHit = true;
+          return false;
+        }
+        budget.files++;
+        return true;
+      };
+      const readWithinBudget = (entry) => {
+        const est = Number(entry.size) || 0;
+        if (est > budget.maxBytes - budget.bytes) {
+          budget.byteLimitHit = true;
+          return { limited: true, data: null };
+        }
+        const data = entry.data();
+        const actual = data ? data.length : 0;
+        if (actual > budget.maxBytes - budget.bytes) {
+          budget.byteLimitHit = true;
+          return { limited: true, data: null };
+        }
+        budget.bytes += actual;
+        return { limited: false, data };
+      };
+      const normRelFile = f => String(f || '').replace(/\\/g, '/').replace(/^\/+/, '');
 
       // ---- pre-scan CSP decrypted dumps ----
       const groups = new Map(), invalidSidecars = new Set();
       for (const entry of entries) {
-        if (entry.dir) continue;
-        const norm = entry.name.replace(/\\/g, '/');
+        if (budget.byteLimitHit || budget.fileLimitHit) break;
+        if (isIgnoredArchiveMember(entry)) continue;
+        const norm = normalizeEntryPath(entry.name);
         if (!/\.params\.json$/i.test(norm)) continue;
         const parts = norm.split('/');
         const idx = parts.lastIndexOf('_decrypted');
         if (idx < 0) continue;
+        const leaf = parts[idx + 1];
+        if (!leaf || idx + 2 >= parts.length) continue;
+        if (!takeFileSlot()) break;
         const groupRoot = parts.slice(0, idx + 2).join('/'); // .../_decrypted/<name>
         let data, meta;
         try {
-          data = entry.data();
+          const readRes = readWithinBudget(entry);
+          if (readRes.limited) break;
+          data = readRes.data;
           meta = JSON.parse(util.utf8Decode(data));
           if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('CSP 配套参数不是有效的对象');
         } catch (e) {
@@ -1093,24 +1389,42 @@
           failure(entry.name, e);
           continue;
         }
-        const leaf = parts[idx + 1];
-        if (!leaf || idx + 2 >= parts.length) continue;
+        const wantedFiles = new Set();
+        const mats = Array.isArray(meta.materials) ? meta.materials : [];
+        for (const m of mats) {
+          const prev = m && m.previews && m.previews[0];
+          if (!prev || !prev.file) continue;
+          const f = normRelFile(prev.file);
+          if (f) wantedFiles.add(f);
+        }
         const metaSut = typeof meta.sut === 'string' ? meta.sut.replace(/\\/g, '/').split('/').pop().toLowerCase() : '';
         const names = new Set([leaf.toLowerCase()]);
         if (/\.sut$/.test(metaSut)) names.add(metaSut.slice(0, -4));
-        groups.set(groupRoot, { jsonBytes: data, tipsByName: new Map(), meta,
+        groups.set(groupRoot, { jsonBytes: data, tipsByName: new Map(), wantedFiles, meta,
           directory: parts.slice(0, idx).join('/'), leaf, names });
       }
-      for (const entry of entries) {
-        if (entry.dir) continue;
-        const norm = entry.name.replace(/\\/g, '/');
-        for (const [groupRoot, grp] of groups) {
-          if (!norm.startsWith(groupRoot + '/')) continue;
-          const rel = norm.slice(groupRoot.length + 1);
-          let data;
-          try { data = entry.data(); } catch (e) { break; }
-          grp.tipsByName.set(rel, data);
-          break;
+      if (groups.size && !budget.byteLimitHit && !budget.fileLimitHit) {
+        for (const entry of entries) {
+          if (budget.byteLimitHit || budget.fileLimitHit) break;
+          if (isIgnoredArchiveMember(entry)) continue;
+          const norm = normalizeEntryPath(entry.name);
+          for (const [groupRoot, grp] of groups) {
+            if (!norm.startsWith(groupRoot + '/')) continue;
+            const rel = norm.slice(groupRoot.length + 1);
+            if (!grp.wantedFiles.has(rel)) break;
+            if (!takeFileSlot()) break;
+            let data;
+            try {
+              const readRes = readWithinBudget(entry);
+              if (readRes.limited) break;
+              data = readRes.data;
+            } catch (e) {
+              warnings.push('CSP 配套笔尖解压失败（' + entry.name + '）：' + (e && e.message || e));
+              break;
+            }
+            grp.tipsByName.set(rel, data);
+            break;
+          }
         }
       }
       const groupPayload = function (grp) {
@@ -1118,7 +1432,7 @@
         const tips = mats.map(function (m) {
           const prev = m && m.previews && m.previews[0];
           if (!prev || !prev.file) return null;
-          const f = String(prev.file).replace(/^\/+/, '');
+          const f = normRelFile(prev.file);
           const hit = grp.tipsByName.get(f);
           return hit ? bytesToB64(hit) : null;
         });
@@ -1165,24 +1479,25 @@
 
       const gimpTools = [];
       for (const entry of entries) {
-        if (entry.dir || invalidSidecars.has(entry)) continue;
-        const lower = entry.name.toLowerCase();
-        const parts = lower.split(/[\\/]/);
-        const base = parts.pop();
-        if (parts.includes('__macosx') || lower.endsWith('.ds_store')) continue;
-        if (!base || base.startsWith('.')) continue;
+        if (budget.byteLimitHit || budget.fileLimitHit) break;
+        if (invalidSidecars.has(entry) || isIgnoredArchiveMember(entry)) continue;
+        const norm = normalizeEntryPath(entry.name);
+        const lower = norm.toLowerCase();
         // decrypted dump internal files belong to a group, not standalone brushes
         let inGroup = null;
         for (const groupRoot of groups.keys()) {
-          if (entry.name.replace(/\\/g, '/').startsWith(groupRoot + '/')) { inGroup = groupRoot; break; }
+          if (norm.startsWith(groupRoot + '/')) { inGroup = groupRoot; break; }
         }
         if (inGroup) {
           // handled below via the sut match / virtual entry
           continue;
         }
+        if (!takeFileSlot()) break;
         let data;
         try {
-          data = entry.data();
+          const readRes = readWithinBudget(entry);
+          if (readRes.limited) break;
+          data = readRes.data;
         } catch (e) {
           failure(entry.name, e);
           continue;
@@ -1202,7 +1517,7 @@
         if (kind) {
           const item = { name: entry.name, bytes: data, kind, archiveScope };
           if (kind === 'sut') {
-            const parts = entry.name.replace(/\\/g, '/').split('/');
+            const parts = norm.split('/');
             const leaf = parts.pop();
             sutItems.push({ item, directory: parts.join('/'), base: leaf.toLowerCase().replace(/\.sut$/, '') });
           }
@@ -1211,20 +1526,21 @@
           continue;
         }
         if (zip.isZip(data)) {
-          if (depth >= 3) {
+          if (depth >= MAX_ARCHIVE_DEPTH) {
             failure(entry.name, '压缩包嵌套过深，未展开这个成员');
             continue;
           }
           // The outer directory was readable. An invalid child archive is
           // not a reason to discard its intact siblings.
           try {
-            const inner = expandArchive(entry.name, data, depth + 1);
+            const inner = expandArchive(entry.name, data, depth + 1, budget);
             const childPath = entry.name + ' / ';
             inner.files.forEach(f => files.push({ ...f, name: childPath + f.name }));
             inner.skipped.forEach(s => skipped.push(childPath + s));
             inner.failed.forEach(f => failure(childPath + f.name, f.error));
             inner.warnings.forEach(w => warnings.push(w));
           } catch (e) { failure(entry.name, e); }
+          if (budget.byteLimitHit || budget.fileLimitHit) break;
           continue;
         }
         skipped.push(entry.name);
@@ -1240,7 +1556,7 @@
         for (const tool of gimpTools) if (!used.has(tool)) skipped.push(tool.name);
         if (used.size < gimpTools.length) warnings.push('部分 GIMP 工具预设没有唯一的同目录同名笔尖，已跳过这些预设。');
       }
-      bindZipCompanionPats(direct);
+      bindZipCompanionPats(direct, warnings);
       bindDecryptedGroups(true);
       if (bindDecryptedGroups(false))
         warnings.push('压缩包里的同名 CSP 笔刷和配套素材无法唯一对应，已分开载入，没有猜测配对。');
@@ -1257,7 +1573,16 @@
         });
       }
 
-      if (!files.length) {
+      if (budget.byteLimitHit && !budget.byteWarned) {
+        budget.byteWarned = true;
+        warnings.unshift('压缩包累计解压体积超过上限（' + formatBudgetSize(budget.maxBytes) + '），已安全截断剩余内容');
+      }
+      if (budget.fileLimitHit && !budget.fileWarned) {
+        budget.fileWarned = true;
+        warnings.unshift('压缩包累计文件数超过上限（' + budget.maxFiles + '），已安全截断剩余内容');
+      }
+
+      if (!files.length && !budget.byteLimitHit && !budget.fileLimitHit) {
         warnings.push(/\.brushlibrary$/i.test(zipName) ? unknownLibrary :
           '压缩包里没有找到可识别的笔刷文件（支持 .abr/.tpl/.bru/.brush/.brushset，或包含 .sut + _decrypted 的压缩包）');
       } else if (skipped.length) {

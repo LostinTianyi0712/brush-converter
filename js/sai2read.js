@@ -170,7 +170,7 @@
      只有快照里对不上的键，才允许被写侧算出来的值覆盖；其余一律回写源文本。
      与 BRU 的 _rawMeta patch 表同一思路（只补差，不整块重建）。 */
   const SNAPSHOT_KEYS = [
-    'angle', 'angleJitterDeg', 'bruRotationMode', 'dynamicsControlAngle', 'tiltAngleDyn', 'source',
+    'angle', 'angleJitterDeg', 'bruRotationMode', 'dynamicsControlAngle', 'angleFollowStroke', 'tiltAngleDyn', 'source',
     'sizePx', 'sizeJitterPct', 'spacingPct', 'sai2Scaling', 'roundness', 'roundnessJitterPct',
     'scatterOn', 'scatterPct', 'scatterCount', 'countJitterPct', 'scatterBothAxes',
     'colorDynamicsOn', 'colorJitterFgBg', 'jitterSecondary', 'jitterStrokeSecondary',
@@ -178,7 +178,7 @@
     'dynamicsJitterStrokeHue', 'dynamicsJitterStrokeSaturation', 'dynamicsJitterStrokeLightness',
     'opacity', 'hardness', 'flowPct', 'minSizeRatio', 'minOpacityRatio',
     'pressureSize', 'pressureOpacity', 'pressureSmudge', 'keepOpacity',
-    'smudgeAmount', 'wetEdgesAmount', 'colorStretch', 'smoothingStrength',
+    'smudgeOn', 'smudgeAmount', 'wetEdgesOn', 'wetEdgesAmount', 'colorStretch', 'smoothingStrength',
     'textureDepth', 'textureScale', 'textureInverted', 'name', 'sai2ShapeName', 'sai2TextureName'
   ];
 
@@ -207,11 +207,25 @@
       p[key] = value;
       iniText[key] = String(value);
     }
-    const density = p.Opacity === undefined ? (p.Density === undefined ? 100 : p.Density) : p.Opacity;
+    const finiteNum = function (v) {
+      if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+      if (typeof v === 'string' && v.trim() !== '') {
+        const n = Number(v);
+        return Number.isFinite(n) ? n : null;
+      }
+      return null;
+    };
+    const opNum = finiteNum(p.Opacity);
+    const denNum = finiteNum(p.Density);
+    const density = opNum !== null ? opNum : (denNum !== null ? denNum : 100);
     /* Density 只按它自己取 flow；没有 Density 时不再把 Opacity 复制成流量
        （官方 [Parameters] 里没有 Density/Opacity，二者都是本项目内部约定） */
-    const flowRaw = p.Density !== undefined && isFinite(Number(p.Density)) ? Number(p.Density) : undefined;
-    const angle = p.Angle === undefined ? 0 : p.Angle;
+    const flowRaw = denNum !== null ? denNum : undefined;
+    const angleNum = finiteNum(p.Angle);
+    const angle = angleNum !== null ? angleNum : 0;
+    const shapeSizeNum = finiteNum(p.ShapeSize);
+    const spacingNum = finiteNum(p.Spacing);
+    const hardNum = finiteNum(p.EdgeHardness);
     const base = String(fileName || 'sai2-brush').replace(/\.ini$/i, '').replace(/^.*[\\/]/, '');
     const scatPct = Math.max(0, Math.min(1000, Number(p.Scattering) || 0));
     const scatCnt = Math.max(1, Math.min(20, Math.round(Number(p.Count) || 1)));
@@ -220,25 +234,27 @@
     const satJ = Math.max(0, Math.min(1, (Number(p.SaturationJitter) || 0) / 100));
     const briJ = Math.max(0, Math.min(1, (Number(p.BrightnessJitter) || 0) / 100));
     const colOn = colJ > 0.001 || hueJ > 0.001 || satJ > 0.001 || briJ > 0.001;
-    const angCtl = p.AngleControl === undefined ? 1 : Number(p.AngleControl);
+    const angCtlNum = finiteNum(p.AngleControl);
+    const angCtl = angCtlNum === null ? 1 : angCtlNum;
     const followsDir = angCtl === 1;
     const followsTilt = angCtl === 2;
     const perTip = p.ApplyToEachShape === undefined ? undefined : Number(p.ApplyToEachShape) === 1;
     /* 官方注释：Scaling 0～200，缺省 100；0 是合法值，不能用 || 100 兜底 */
     const scalingVal = p.Scaling === undefined || String(p.Scaling).trim() === '' || !isFinite(Number(p.Scaling))
       ? undefined : Math.max(0, Math.min(200, Number(p.Scaling)));
+    const opacityVal = Math.max(0, Math.min(1, density / 100));
     const brush = {
       name: base,
         tip: null,
-        sizePx: p.ShapeSize === undefined ? 100 : Math.max(1, Math.min(5000, p.ShapeSize)),
-        spacingPct: p.Spacing === undefined ? 25 : Math.max(0, Math.min(1000, p.Spacing)),
-        opacity: Math.max(0, Math.min(1, density / 100)),
+        sizePx: shapeSizeNum === null ? 100 : Math.max(1, Math.min(5000, shapeSizeNum)),
+        spacingPct: spacingNum === null ? 25 : Math.max(0, Math.min(1000, spacingNum)),
+        opacity: opacityVal,
         flowPct: flowRaw === undefined ? undefined : Math.max(0, Math.min(1, flowRaw / 100)),
         minSizeRatio: 0,
         minOpacityRatio: 0,
         pressureSize: true,
         pressureOpacity: false,
-        hardness: p.EdgeHardness === undefined ? 1 : Math.max(0, Math.min(1, p.EdgeHardness / 100)),
+        hardness: hardNum === null ? 1 : Math.max(0, Math.min(1, hardNum / 100)),
         angle: angle,
         dynamicsControlAngle: followsDir ? 6 : (followsTilt ? 3 : undefined),
         bruRotationMode: followsDir ? 1 : (followsTilt ? 4 : 0),
@@ -262,7 +278,7 @@
         colorPerTip: perTip,
         sai2Scaling: scalingVal,
         source: 'sai2',
-        _sai2SourceOpacity: Math.max(0, Math.min(1, density / 100)),
+        _sai2SourceOpacity: opacityVal,
         _sai2ini: p,
         _sai2iniText: iniText
     };

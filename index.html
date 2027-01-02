@@ -26,13 +26,15 @@
   <div class="actions">
     <button id="btnConvert" class="btn primary convert-top" disabled>转换并下载</button>
     <button id="btnCancel" class="btn ghost" style="display:none">取消</button>
-    <div class="nav-row" data-nav-row="1">
-      <button id="btnSelectAll" class="btn ghost" title="全选/取消全选所有笔刷">全选笔刷</button>
-      <button id="btnCompare" class="btn ghost" title="查看原参数与目标格式的对比">参数对比</button>
-    </div>
-    <div class="nav-row" data-nav-row="2">
-      <button id="btnShare" class="btn ghost" title="分享/保存到文件（iOS 可用）">分享保存</button>
-      <button id="btnClear" class="btn ghost" title="清空列表">清空</button>
+    <div class="quick-tools">
+      <div class="nav-row" data-nav-row="1">
+        <button id="btnSelectAll" class="btn ghost" title="全选/取消全选所有笔刷">全选笔刷</button>
+        <button id="btnCompare" class="btn ghost" title="查看原参数与目标格式的对比">参数对比</button>
+      </div>
+      <div class="nav-row is-single" data-nav-row="2">
+        <button id="btnShare" hidden class="btn ghost" title="分享/保存到文件（iOS 可用）">分享保存</button>
+        <button id="btnClear" class="btn ghost" title="清空列表">清空列表</button>
+      </div>
     </div>
   </div>
 </header>
@@ -71,11 +73,11 @@
         <div class="dz-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
         </div>
-        <p class="dz-title dz-sub">拖到窗口任意位置，或<button id="btnPickBrush" type="button" class="btn ghost" aria-label="选择笔刷文件">点击选择</button></p>
-        <div class="dz-formats" aria-label="常见支持格式">
-          <span>Procreate</span><span>画世界Pro</span><span>Photoshop</span><span>CSP / 优动漫</span><span>天生会画</span><span>Krita</span><span>SAI2</span><span>GIMP</span>
+        <div class="dz-actions dz-title">
+          <button id="btnPickBrush" type="button" class="btn primary" aria-label="选择笔刷文件">选择笔刷文件</button>
+          <button id="btnPickFolder" type="button" class="btn ghost dz-folder-btn">选择文件夹</button>
         </div>
-        <button id="btnPickFolder" type="button" class="btn ghost dz-folder-btn">选择文件夹</button>
+        <p class="dz-formats dz-sub" aria-label="常见支持格式">Procreate · 画世界Pro · PS · CSP · 天生会画 · Krita · SAI2 · GIMP 等</p>
         <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
         <!-- Do not restrict accept: iOS document pickers can gray out custom brush types. The parser validates selected files. -->
         <input id="fileInput" type="file" multiple hidden>
@@ -118,6 +120,8 @@
             <option value="kbundle">Krita 资源包 .bundle</option>
             <option value="medibang">MediBang 本地笔刷包 .zip</option>
             <option value="mbini">MediBang 云笔刷包 .zip</option>
+            <option value="gdyn">GIMP 动态（仅参数）.gdyn</option>
+            <option value="bs">MediBang 笔刷脚本（近似）.bs</option>
             <option value="myb">MyPaint 笔刷 .myb</option>
             <option value="sai2">SAI2 散布笔刷包 .zip</option>
           </optgroup>
@@ -151,7 +155,7 @@
       格式专属面板按 data-for 跟随目标格式显示，由 app.js 的 initOptionGroups() 控制。 -->
       <div class="opt-groups">
         <details class="advanced-opts opt-group" id="advOpts">
-          <summary><span class="og-title">高级设置</span><span class="og-changed" hidden></span><span class="og-sum" id="advSum"></span></summary>
+          <summary><span class="og-title">高级设置</span><span class="og-changed" hidden></span></summary>
           <div class="og-body">
             <div class="og-sec">
               <div class="opt-section">尺寸与间距</div>
@@ -168,6 +172,24 @@
             </div>
             <div class="og-sec">
               <div class="opt-section">格式专属</div>
+              <div class="fmt-panel" data-for="ibispaint">
+                <div class="fmt-title">爱笔思画</div>
+                <div class="opt-row">
+                  <div class="opt">
+                    <label for="optIbisPaper">Photoshop 纸纹</label>
+                    <select id="optIbisPaper">
+                      <option value="separate" selected>保留独立纹理</option>
+                      <option value="stamp">能合成时放入笔尖</option>
+                    </select>
+                    <small>合成后无需另选纹理，纸纹会随笔尖移动。仅支持部分正片叠底、颜色加深和线性加深笔刷，其他笔刷仍保留独立纹理。</small>
+                  </div>
+                  <div class="opt">
+                    <label for="optIbisSmallSize">附带小笔径版（px）</label>
+                    <input id="optIbisSmallSize" type="number" min="1" max="1000" step="any" placeholder="留空关闭">
+                    <small>在爱笔思画中从大笔径缩小，点距可能过疏。填写常用的小笔径，另存一支校准点距的版本。仅适用于大于 30 px、无动态和纹理的 Photoshop 固定采样单笔。手动指定间距时关闭。</small>
+                  </div>
+                </div>
+              </div>
               <div class="fmt-panel" data-for="prbr">
                 <div class="fmt-title">Infinite Painter</div>
                 <div class="opt-row">
@@ -344,6 +366,14 @@
                   </select>
                 </div>
                 <div class="opt">
+                  <label for="optReferenceFrame">跨软件笔尖与纸纹</label>
+                  <select id="optReferenceFrame" aria-describedby="frameHint">
+                    <option value="target" selected>按目标软件换算（推荐）</option>
+                    <option value="legacy">旧版兼容（保留原图框）</option>
+                  </select>
+                  <div class="hint" id="frameHint">适用于 Photoshop、Procreate 与画世界之间的转换。旧稿的笔尖比例、印章间距或纸纹大小变了，可试旧版兼容。</div>
+                </div>
+                <div class="opt">
                   <label for="optScatterScale">散布换算系数（× 源值）</label>
                   <select id="optScatterScale">
                     <option value="auto" selected>按来源（Procreate等比例，PS使用校准系数）</option>
@@ -397,7 +427,7 @@
         </details>
 
         <details class="opt-group" id="outOpts">
-          <summary><span class="og-title">命名与打包</span><span class="og-changed" hidden></span><span class="og-sum" id="outSum"></span></summary>
+          <summary><span class="og-title">命名与打包</span><span class="og-changed" hidden></span></summary>
           <div class="og-body">
             <div class="opt-row">
               <div class="opt">
@@ -500,7 +530,6 @@
       <section class="studio-panel card" aria-label="素材与笔刷设置">
         <div class="studio-format-control">
           <label class="opt">目标格式<select id="studioFormat"></select></label>
-          <p id="studioFormatHint" class="hint"></p>
         </div>
         <div id="studioDrop" class="studio-drop">
           <button type="button" id="studioPick" class="btn ghost">选择图片</button>
@@ -510,7 +539,7 @@
           <select id="studioQueue" size="4" disabled></select>
         </label>
         <button type="button" id="studioRemove" class="btn tiny ghost" disabled>移除当前笔刷</button>
-        <p id="studioStatus" class="hint studio-status" role="status">导入图片开始制作</p>
+        <p id="studioStatus" class="hint studio-status" role="status" hidden></p>
         <fieldset id="studioSettings" class="studio-settings" disabled aria-label="当前笔刷参数">
           <label class="opt">笔刷名称<input id="studioName" type="text" maxlength="120"></label>
           <label class="opt">笔尖提取
@@ -594,39 +623,137 @@
     </div>
     <div id="ulHint" class="hint"></div>
   </section>
-  <div class="footer-legal">
-          <details class="license-notice"><summary>MIT 开源协议</summary><pre id="mitLicense" tabindex="0" aria-label="MIT 开源协议正文">MIT License
+  <div class="footer-legal" hidden>
+          <details class="license-notice"><summary>MITNC-1.1 协议</summary><pre id="mitLicense" tabindex="0" aria-label="MITNC-1.1 协议正文">MIT + No Capture License (MITNC-1.1)
+SPDX-License-Identifier: LicenseRef-MITNC-1.1
+Source-Available License (Not OSI Open Source)
 
 Copyright (c) 2026 BrushConv contributors
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Subject to the exclusions and conditions below (including Section 2(e)),
+permission is hereby granted, free of charge, to any person or entity
+other than an Excluded Party obtaining a copy of this software, source
+code, research, prose, documentation, benchmarks, datasets, weights,
+configurations, and associated files (the "Work"), to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell the Work.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. NOTICE, CMI, AND FLOW-DOWN. Every copy or substantial portion of the
+Work must keep the above copyright notice, this entire license (including
+Sections 1 and 2), the SPDX identifier, and any attribution or
+rights-management identifier the author links to this license. Where
+protected as copyright management information (17 U.S.C. § 1202(c)) or
+electronic rights-management information, none of it may be removed or
+altered in copying, scraping, ingestion, or distribution. "Covered
+Artifact" means the Work, any substantial portion or direct modification
+of it, and any dataset, synthetic training corpus, benchmark, or
+fine-tuned weights incorporating or derived from it (not independent
+third-party material or unrelated end-user apps in ordinary commerce).
+Redistributed or sublicensed Covered Artifacts remain subject to this
+license. Grants under this license to Excluded Parties are void.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. NO CAPTURE EXCLUSION AND RESERVATION OF RIGHTS. This Section limits the
+grant. All text and data mining rights are expressly reserved (including
+EU Directive 2019/790 Art. 4(3) and equivalent laws worldwide) and
+licensed only to non-Excluded parties, except as non-waivable law
+requires. No copyright, patent, database, or other right is granted to an
+Excluded Party, absent written terms with the copyright holder.
+(a) Excluded Party. Any public or private entity whose Controlled Group
+trains, post-trains, or commissions a general-purpose or foundation AI
+model on publicly available third-party works (directly or via base models
+or synthetic data) and, for that model, its family, or successors:
+(i) Asymmetric Research Restriction: offers a public model that blocks or
+materially degrades lawful scientific, software, defensive security, or
+AI/ML research (including pretraining, architecture, tokenizer, optimizer,
+or scaling) by policy, classifier, or capability cap, while keeping an
+internal or privileged model free of that restriction or cap; or
+(ii) Asymmetric VIP Gating: externally offers or deploys a general-purpose
+frontier model or capability tier to an invitation-only, discretionarily
+vetted, government-selected, or exclusive partner group, but withholds
+substantially equivalent capabilities from the public on practically
+obtainable, non-discriminatory published terms ("Public Terms").
+"Controlled Group" means the entity, its predecessors, assignors,
+successors and assigns, any entity controlling, controlled by, or under
+common control with it (by majority voting ownership or power to direct
+management or policies), and any coordinating joint venture or funded
+proxy. Excluded Parties also include (A) officers, directors, employees,
+contractors, and agents, solely while acting for such a Controlled Group;
+and (B) any third-party cloud distributor, marketplace, or hosting
+intermediary, solely while and to the extent it hosts, fine-tunes,
+evaluates, operates, or commercially distributes a model or service whose
+restriction or gating triggers Section 2(a)(i) or 2(a)(ii) for an Excluded
+Party, or supplies it training or evaluation data (never its unrelated
+products, open-source teams, or non-Excluded customer workloads).
+(b) Safe Harbors. Conduct as to a model does not trigger Section 2(a) if
+the Controlled Group (i) publicly releases unrestricted weights of the
+uncapped or gated model (or a substantially equivalent one) for public use
+and research. Nor is an entity excluded solely for: (ii) narrow safeguards
+strictly against unlawful acts, CSAM, non-consensual intimate imagery,
+CBRN weapons, or unauthorized active cyberattacks or malware, never as a
+pretext for Section 2(a) conduct; (iii) mandatory sanctions, export
+controls, or binding law; (iv) one non-commercial pre-release testing,
+red-teaming, or rollout window of up to 90 consecutive days from earliest
+external access across a model family, not reset by renaming or
+relaunching, after which the model goes generally available, open-weight,
+or is permanently withdrawn; (v) for Section 2(a)(ii) only, strictly
+internal models, non-commercial academic peer-review checkpoints up to 180
+days before publication, bespoke single-client vertical models trained
+predominantly on that client's proprietary data, or narrow single-domain
+defensive cyber or bio vetting programs, while the Controlled Group's
+general-purpose frontier models stay available on Public Terms; or (vi)
+Public Terms pricing, usage quotas, or objective capacity waitlists.
+(c) Excluded Uses. All reservable rights are reserved against any Excluded
+Party, and any crawler, pipeline, harness, model, or service run by or for
+one, to access, copy, scrape, ingest, train, post-train, reinforce,
+distill, evaluate, benchmark, generate synthetic data from, modify,
+distribute, or use any Covered Artifact for any purpose ("Excluded Uses").
+(d) No Pass-Through; Independent Users; Good Faith. No licensee or data
+intermediary may sublicense, transfer, sell, curate, or knowingly supply a
+Covered Artifact for use by an Excluded Party; mere public hosting is not
+a breach. Notwithstanding any other provision of this license, an
+independent non-Excluded licensee may send any Covered Artifact to any
+third-party AI service for its own non-Excluded purposes, and that service
+may only perform ephemeral session-scoped inference, transient prompt
+caching, and legally required security and abuse logging strictly for that
+licensee (transient tokenized caches need not retain notices). No right is
+granted to that service, including via its terms of service, to retain it
+beyond that scope or for any other Excluded Use. Non-Excluded licensees
+are not in breach for good-faith dealings with a party not publicly
+announced as an Excluded Party, absent actual knowledge or written notice.
+(e) Status Flip, Exit Ramp, Termination, Severability. On becoming an
+Excluded Party, an entity's rights end immediately and prospectively: no
+rights in later versions and no new or continuing Excluded Use on any
+copy, though its earlier compliant artifacts do not retroactively
+infringe. It and every member of its Controlled Group, including
+later-formed ones, stay excluded (within any Section 2(a)(A)-(B) limit)
+until 30 consecutive days of publicly verifiable cure of all triggering
+conduct (e.g., satisfying Section 2(b)(i)); a Section 2(a)(B) intermediary
+is cured 30 consecutive days after ceasing the covered activity, or when
+its principal completes its cure; prospective rights then resume
+automatically, without excusing prior infringement or overriding an
+uncured breach termination. Any breach of Section 1 or 2 ends the
+breaching party's rights; a non-Excluded licensee curing an unintentional
+breach within 30 days of written notice is reinstated. Compliant
+downstream recipients are unaffected. If any term is unenforceable, the
+rest survives and no right passes to any Excluded Party, as far as lawful.
+
+3. DISCLAIMER. THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK OR THE USE
+OR OTHER DEALINGS IN THE WORK.
 </pre></details>
           <details class="license-notice"><summary>第三方声明与素材说明</summary><pre id="thirdPartyLicense" tabindex="0" aria-label="第三方声明与素材说明正文">BrushConv 第三方声明与素材说明
 
 范围
-本项目的原创程序代码采用 MIT 协议，见 LICENSE / app/LICENSE.txt。
-MIT 不替代第三方库原有许可，不授予第三方笔刷、图片、商标或商业软件的权利。
+本项目的原创程序代码采用 MITNC-1.1（MIT + No Capture）协议，见 LICENSE / app/LICENSE.txt。
+MITNC-1.1 不替代第三方库原有许可，不授予第三方笔刷、图片、商标或商业软件的权利。
 
 原图和模板
 Procreate、画世界Pro、Photoshop、CLIP STUDIO PAINT / 优动漫、天生会画、Krita 等名称属于各自权利人。
-图库 ZIP、core/hsj-shapes.js 内嵌原图，以及 core/*Template.js 中的外部软件样本/二进制模板和 test/fixtures、research 下的外来样本，不在本项目原创代码 MIT 授权范围内。
-其中原创的解析、读写与模板处理代码仍按 MIT 授权。素材、样本和模板的来源及再分发权限应单独核对；本文件不声称已取得所有素材的再许可。
+图库 ZIP、core/hsj-shapes.js 内嵌原图，以及 core/*Template.js 中的外部软件样本/二进制模板和 test/fixtures、research 下的外来样本，不在本项目原创代码 MITNC-1.1 授权范围内。
+其中原创的解析、读写与模板处理代码仍按 MITNC-1.1 授权。素材、样本和模板的来源及再分发权限应单独核对；本文件不声称已取得所有素材的再许可。
 用户导入/转换的笔刷及纹理权利不因使用本工具而改变。项目协议不授权传播他人的笔刷。
 
 pako 2.1.0 — MIT AND Zlib
@@ -951,10 +1078,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 </pre></details>
   </div>
   <div class="footer-tools" aria-label="实用操作">
-    <button id="btnLog" class="btn ghost" title="导出本次运行日志">导出日志</button>
-    <button id="btnGlossary" type="button" class="btn ghost" title="查看笔刷参数名词解释">名词解释</button>
+    <button id="btnLog" class="btn ghost" title="导出本次运行日志" hidden>导出日志</button>
+    <button id="btnGlossary" type="button" class="btn ghost" title="查看笔刷参数名词解释" hidden>名词解释</button>
     <button id="btnReward" type="button" class="btn ghost" title="查看微信赞赏码">赞赏码</button>
-    <button id="btnCheckUpdate" type="button" class="btn ghost" title="检查更新" aria-label="检查更新"><span class="ico" aria-hidden="true">↻</span><span class="lbl">检查更新</span></button>
+    <button id="btnCheckUpdate" type="button" class="btn ghost" title="检查更新">检查更新</button>
     <span id="ver"></span>
     <button id="btnUpdateGo" type="button" class="btn ghost" hidden>刷新页面</button>
   </div>

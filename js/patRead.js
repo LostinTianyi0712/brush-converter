@@ -1,8 +1,9 @@
-/* 追加：读取 Photoshop .pat 图案文件（模式 1/2/3，8 位通道，raw/PackBits） */
+/* 追加：读取 Photoshop .pat 图案文件（模式 1/2/3，8 或 16 位通道，raw/PackBits） */
 (function (root) {
   'use strict';
   const isNode = typeof module !== 'undefined' && module.exports && typeof process !== 'undefined';
   const pat = isNode ? require('./pat.js') : root.BC.pat;
+  const util = isNode ? require('./util.js') : root.BC.util;
 
   function u32(b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
   function u16(b, o) { return (b[o] << 8) | b[o + 1]; }
@@ -20,18 +21,16 @@
     if (compression === 0) {
       if (data.length < rowBytes * h) throw new Error('像素通道长度不足');
       if (depthBytes === 1) return new Uint8Array(data.subarray(0, n));
-      const out = new Uint8Array(n);
-      for (let i = 0; i < n; i++) out[i] = data[i * 2];
-      return out;
+      return data.subarray(0,rowBytes * h);
     }
     // PackBits 的整张行长表在所有行数据前，必须有足够的字节填满每一行。
     let input = 2 * h;
     if (input > data.length) throw new Error('PackBits 行长表截断');
-    const out = new Uint8Array(n), wide = depthBytes === 2 ? new Uint8Array(rowBytes) : null;
+    const out = new Uint8Array(rowBytes * h);
     for (let y = 0; y < h; y++) {
       const stop = input + u16(data, y * 2);
       if (stop > data.length) throw new Error('PackBits 第 ' + (y + 1) + ' 行数据截断');
-      const outAt = y * w, row = wide || out.subarray(outAt, outAt + w);
+      const outAt = y * rowBytes, row = out.subarray(outAt, outAt + rowBytes);
       let pos = 0;
       while (input < stop) {
         const tag = data[input++];
@@ -50,18 +49,18 @@
         }
       }
       if (pos !== rowBytes) throw new Error('PackBits 第 ' + (y + 1) + ' 行像素不足');
-      if (wide) for (let x = 0; x < w; x++) out[outAt + x] = wide[x * 2];
     }
     return out;
   }
 
-  function readPat(bytes) {
+  function readPat(bytes, options) {
     if (!bytes || bytes.length < 4 || String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== '8BPT') return [];
     if (bytes.length < 10) throw new Error('PAT 数据不完整：文件头截断');
     const count = u32(bytes, 6);
     const out = [], warnings = [];
     let p = 10;
     for (let i = 0; i < count; i++) {
+      const start = p;
       let next = 0, name = '';
       try {
         if (p + 16 > bytes.length) throw new Error('缺少图案记录头');
@@ -85,15 +84,19 @@
         const listLen = u32(bytes, p + 4), slots = u32(bytes, p + 24);
         if (listLen < 20) throw new Error('像素通道表长度无效');
         next = p + 8 + listLen;
+        if (mode !== 1 && mode !== 2 && mode !== 3) {
+          const modeNames = { 0: 'Bitmap(0)', 4: 'CMYK(4)', 7: 'Multichannel(7)', 8: 'Duotone(8)', 9: 'Lab(9)' };
+          throw new Error('不支持的图案色彩模式 ' + (modeNames[mode] || String(mode)) + '（仅支持灰度/索引色/RGB）');
+        }
         if (slots > 64) throw new Error('像素通道表长度无效');
         if (!w || !h) throw new Error('尺寸无效 ' + w + '×' + h);
         if (w * h > 100000000) throw new Error('尺寸超限 ' + w + '×' + h);
         const bound = Math.min(next, bytes.length);
         p += 28;
         const wanted = mode === 3 ? 3 : 1;
-        const planes = [];
+        const samples = [];
         // 只要求生成图案所必需的通道。剩余空槽与全局 phry 不参与像素。
-        for (let slot = 0; slot < slots && planes.length < wanted; slot++) {
+        for (let slot = 0; slot < slots && samples.length < wanted; slot++) {
           if (p + 4 > bound) throw new Error('必需的像素通道缺失');
           const written = u32(bytes, p);
           p += 4;
@@ -110,10 +113,11 @@
           if (bottom - top !== h || right - left !== w) throw new Error('通道尺寸不匹配');
           if ((depth !== 8 && depth !== 16) || (compression !== 0 && compression !== 1))
             throw new Error('像素编码不受支持');
-          planes.push(decodePlane(bytes.subarray(p + 23, end), w, h, depth / 8, compression));
+          samples.push(decodePlane(bytes.subarray(p + 23, end), w, h, depth / 8, compression));
           p = end;
         }
-        if (planes.length !== wanted) throw new Error('必需的像素通道缺失');
+        if (samples.length !== wanted) throw new Error('必需的像素通道缺失');
+        const planes = util.patternPlanes8(samples,w*h,mode);
         let gray = planes[0];
         const n = w * h;
         if (mode === 2) {
@@ -127,7 +131,13 @@
           gray = new Uint8Array(n);
           for (let k = 0; k < n; k++) gray[k] = Math.round((planes[0][k] + planes[1][k] + planes[2][k]) / 3);
         }
-        out.push({ id, name, width:w, height:h, mode, gray });
+        const item = { id, name, width:w, height:h, mode, gray };
+        // Salvaged pixels are still useful. Only complete, supported 8-bit
+        // records can also attest to a companion file's original tile.
+        if (options?.verifyCompanion && next <= bytes.length && u16(bytes,4) === 1 &&
+            u32(bytes,start) === 1 && (mode === 1 || mode === 2 || mode === 3) &&
+            samples.every(plane => plane.length === n)) item.complete8 = true;
+        out.push(item);
         p = next;
       } catch (error) {
         // 只有可信的记录边界才允许继续读取后面的健康图案。

@@ -29,6 +29,16 @@
   const jpeg = dep('jpeg', 'jpeg', './jpeg.js');
   const png = dep('png', 'png', './png.js');
 
+  function jpegRef() {
+    if (isNode) return jpeg;
+    return (root.BC && root.BC.jpeg) || null;
+  }
+
+  function pngRef() {
+    if (isNode) return png;
+    return (root.BC && root.BC.png) || null;
+  }
+
   /* 纹理库本身必须**惰性**取：网页端是懒加载的——用户在界面上点了「下载纹理库」
      之后才把 hsj-textures.js 注入 root.BC。如果在模块初始化时就把它抓进常量，
      懒加载完成后这里仍是 null，网页端就永远用不上（桌面端因为 require 在启动时
@@ -43,6 +53,23 @@
   const CACHE_MAX = 8;
   const cache = new Map();   /* id -> {w,h,gray}；Map 的插入序就是 LRU 序 */
   const broken = new Set();  /* 解不开的 id，避免每次导出都重试解码 */
+  /* 内容指纹缓存：反查时要把 156 张全算一遍 md5（每张 10–30ms 解码），
+     算过一次就记住，后续单次反查只剩查表 + 一次 md5。 */
+  const sigCache = new Map();   /* id -> 'WxH:md5' */
+  const NOT_READY = {};
+  let lastSrc = null;
+
+  /* 源引用变化（例如网页端刚懒加载完或用户替换了纹理库）时立即清缓存，避免旧态残留 */
+  function syncSource() {
+    const src = srcRef();
+    if (src !== lastSrc) {
+      cache.clear();
+      broken.clear();
+      sigCache.clear();
+      lastSrc = src;
+    }
+    return src;
+  }
 
   function b64ToBytes(b64) {
     if (isNode) return new Uint8Array(Buffer.from(b64, 'base64'));
@@ -82,20 +109,22 @@
     return { w: w, h: h, gray: gray };
   }
 
-  function decodeOne(id) {
-    const src = srcRef();
-    if (!src || typeof src.get !== 'function') return null;
-    const b64 = src.get(id);
+  function decodeOne(id, src) {
+    const ref = src !== undefined ? src : srcRef();
+    if (!ref || typeof ref.get !== 'function') return NOT_READY;
+    const b64 = ref.get(id);
     if (!b64 || typeof b64 !== 'string' || b64.length < 24) return null;
     const bytes = b64ToBytes(b64);
     if (bytes.length < 16) return null;
     let img = null;
     if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) {
-      if (!jpeg) return null;
-      img = typeof jpeg.decode === 'function' ? jpeg.decode(bytes) : jpeg.parse(bytes);
+      const jpegDec = jpegRef();
+      if (!jpegDec || (typeof jpegDec.decode !== 'function' && typeof jpegDec.parse !== 'function')) return NOT_READY;
+      img = typeof jpegDec.decode === 'function' ? jpegDec.decode(bytes) : jpegDec.parse(bytes);
     } else if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) {
-      if (!png) return null;
-      img = png.decode(bytes);
+      const pngDec = pngRef();
+      if (!pngDec || typeof pngDec.decode !== 'function') return NOT_READY;
+      img = pngDec.decode(bytes);
     } else {
       return null;
     }
@@ -103,14 +132,20 @@
   }
 
   function normId(id) {
-    const key = String(id === null || id === undefined ? '' : id).trim();
+    const key = String(id === null || id === undefined ? '' : id)
+      .trim()
+      .replace(/\u0000+$/, '')
+      .trim()
+      .toLowerCase();
     return /^pt\d+$/.test(key) ? key : null;
   }
 
   /** 取一张内置纹理的灰度像素。命中返回 {w,h,gray}，任何情况下取不到都返回 null。 */
   function gray(id) {
+    const src = syncSource();
     const key = normId(id);
     if (!key) return null;
+    if (!src || typeof src.get !== 'function') return null;
     if (cache.has(key)) {
       const v = cache.get(key);
       cache.delete(key); cache.set(key, v);      /* 刷新 LRU 序 */
@@ -118,7 +153,8 @@
     }
     if (broken.has(key)) return null;
     let got = null;
-    try { got = decodeOne(key); } catch (e) { got = null; }
+    try { got = decodeOne(key, src); } catch (e) { got = null; }
+    if (got === NOT_READY) return null;
     if (!got) { broken.add(key); return null; }
     cache.set(key, got);
     if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
@@ -127,14 +163,12 @@
 
   /** 是否真能取到像素（含缓存与已判死的 id），供 UI/报告判断要不要提示「需下载纹理库」。 */
   function has(id) {
+    const src = syncSource();
     const key = normId(id);
     if (!key) return false;
+    if (!src || typeof src.get !== 'function') return false;
     return cache.has(key) || (!broken.has(key) && !!gray(key));
   }
-
-  /* 内容指纹缓存：反查时要把 156 张全算一遍 md5（每张 10–30ms 解码），
-     算过一次就记住，后续单次反查只剩查表 + 一次 md5。 */
-  const sigCache = new Map();   /* id -> 'WxH:md5' */
 
   function md5Of(bytes) {
     const util = isNode ? require('./util.js') : (root.BC && root.BC.util);
@@ -143,12 +177,35 @@
   }
 
   function sigOf(id) {
-    if (sigCache.has(id)) return sigCache.get(id);
-    const g = gray(id);
-    if (!g || !g.gray) { sigCache.set(id, null); return null; }
+    const src = syncSource();
+    const key = normId(id);
+    if (!key) return null;
+    if (!src || typeof src.get !== 'function') return null;
+    if (sigCache.has(key)) return sigCache.get(key);
+    let g = null;
+    if (cache.has(key)) {
+      g = gray(key);
+    } else if (broken.has(key)) {
+      sigCache.set(key, null);
+      return null;
+    } else {
+      let res = null;
+      try { res = decodeOne(key, src); } catch (e) { res = null; }
+      if (res === NOT_READY) return null;
+      if (!res) {
+        broken.add(key);
+        sigCache.set(key, null);
+        return null;
+      }
+      cache.set(key, res);
+      if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+      g = res;
+    }
+    if (!g || !g.gray) { sigCache.set(key, null); return null; }
     const h = md5Of(g.gray);
-    const sig = h ? (g.w + 'x' + g.h + ':' + h) : null;
-    sigCache.set(id, sig);
+    if (!h) return null;
+    const sig = g.w + 'x' + g.h + ':' + h;
+    sigCache.set(key, sig);
     return sig;
   }
 
@@ -156,12 +213,14 @@
    *  用于 BRU 写 f6：源笔刷的纹理若是画世界内置的那张，就该写回它自己的编号，
    *  而不是一律写死 'pt24'。 */
   function matchId(w, h, grayArr) {
+    const src = syncSource();
     const W = w | 0, H = h | 0;
     if (!(W > 0 && H > 0) || !grayArr || grayArr.length !== W * H) return null;
+    if (!src || typeof src.get !== 'function') return null;
     const target = md5Of(grayArr);
     if (!target) return null;
     const want = W + 'x' + H + ':' + target;
-    const total = (srcRef() && srcRef().count) || 0;
+    const total = src.count || 0;
     for (let i = 1; i <= total; i++) {
       const id = 'pt' + i;
       if (sigOf(id) === want) return id;
@@ -362,7 +421,7 @@
     return out;
   }
 
-  function clearCache() { cache.clear(); broken.clear(); sigCache.clear(); }
+  function clearCache() { cache.clear(); broken.clear(); sigCache.clear(); lastSrc = null; }
 
   const api = {
     gray: gray,

@@ -54,36 +54,17 @@
   m.GRAIN_BAKE_FLOW_MAX_SRC = 0.85;
   m.GRAIN_BAKE_FLOW_RATIO_TRIGGER = 0.90;
 
-  /* ---------- 主笔画布混合模式 f69（已真机标定全 12 项：第384/389轮 MuMu 3.4.5 三底色带 0.4 RGB 精度实测） ---------- */
-  m.PROCREATE_CANVAS_BLEND_TO_BRU = {
-    1: 1,   // Multiply 正片叠底 (RMS 0.21)
-    2: 2,   // Screen 滤色 (RMS 0.3)
-    3: 3,   // Add / Linear Dodge 线性减淡·添加 (RMS 0.00)
-    4: 4,   // Darken 变暗 (RMS 0.00)
-    9: 5,   // Color Burn 颜色加深 (RMS 0.3)
-    10: 6,  // Color Dodge 颜色减淡 (RMS 0.3)
-    11: 7,  // Overlay 叠加 (RMS 0.3)
-    17: 8,  // Soft Light 柔光 (R384+R389 实测)
-    21: 9,  // Divide 划分 (RMS 0.4)
-    13: 10, // Color 颜色 (R389 实测)
-    14: 11, // Luminosity 明度 (R389 实测)
-    16: 12  // Saturation 饱和度 (R389 实测)
-  };
-  m.PROCREATE_CANVAS_BLEND_NAMES = {
-    1: '正片叠底', 2: '滤色', 3: '线性减淡（添加）', 4: '变暗', 5: '排除', 6: '差值',
-    7: '变亮', 8: '线性加深', 9: '颜色加深', 10: '颜色减淡', 11: '叠加', 12: '强光',
-    13: '颜色', 14: '明度', 15: '色相', 16: '饱和度', 17: '柔光', 18: '深色', 19: '浅色',
-    20: '减去', 21: '划分', 22: '线性光', 23: '亮光', 24: '点光', 25: '实色混合',
-    26: '更深的颜色', 27: '更浅的颜色'
-  };
-
-  // 第550轮：按同一张标定表逆查；f69 的编号不等于 Procreate 的编号。
-  const BRU_CANVAS_TO_PROCREATE = new Map([[0, 0]]);
-  for (const [pc, bru] of Object.entries(m.PROCREATE_CANVAS_BLEND_TO_BRU)) {
-    BRU_CANVAS_TO_PROCREATE.set(bru, Number(pc));
-  }
+  // R384/R389 measured the BRU operations. R872 confirmed the separate
+  // Procreate IDs on iPad. Convert in both directions using ir.CANVAS_BLEND.
+  const pcCanvasNames = [
+    '正常', '正片叠底', '滤色', '添加', '变亮', '排除', '差值', '减去', '线性加深',
+    '颜色减淡', '颜色加深', '叠加', '强光', '颜色', '明度', '色相', '饱和度', '柔光',
+    '背后', '变暗', '实色混合', '亮光', '线性光', '点光', '浅色', '深色', '划分'
+  ];
+  m.canvasLabel = code => pcCanvasNames[code];
   m.procreateCanvasBlend = function (code) {
-    return BRU_CANVAS_TO_PROCREATE.get(code) ?? null;
+    if (!Number.isInteger(code)) return null;
+    return ir.CANVAS_BLEND.toProcreate(code, 'bru') ?? null;
   };
 
   function hasConsistentProcreateCanvasBlend(brush) {
@@ -107,16 +88,25 @@
   };
 
   m.mapCanvasBlendMode = function (brush) {
-    if (!hasConsistentProcreateCanvasBlend(brush)) return null;
-    const mapped = m.PROCREATE_CANVAS_BLEND_TO_BRU[Number(brush.blendMode)];
-    return mapped === undefined ? null : mapped;
+    if (hasConsistentProcreateCanvasBlend(brush)) {
+      const mapped = ir.CANVAS_BLEND.toBru(Number(brush.blendMode), 'procreate');
+      return mapped === undefined ? null : mapped;
+    }
+    if (brush && brush.source !== 'procreate' && brush.source !== 'bru') {
+      const raw = brush.canvasBlendMode !== undefined ? brush.canvasBlendMode : brush.blendMode;
+      if (raw !== undefined && raw !== null && raw !== '' && raw !== 0 && raw !== 'normal' && ir && ir.CANVAS_BLEND) {
+        const mapped = ir.CANVAS_BLEND.toBru(raw, brush.source);
+        if (mapped !== undefined && mapped > 0) return mapped;
+      }
+    }
+    return null;
   };
 
   m.canvasBlendUnmappedName = function (brush) {
     if (!hasConsistentProcreateCanvasBlend(brush)) return null;
     const mode = Number(brush.blendMode);
-    if (!mode || m.PROCREATE_CANVAS_BLEND_TO_BRU[mode] !== undefined) return null;
-    return m.PROCREATE_CANVAS_BLEND_NAMES[mode] || ('模式 ' + mode);
+    if (!mode || ir.CANVAS_BLEND.toBru(mode, 'procreate') !== undefined) return null;
+    return pcCanvasNames[mode] || ('模式 ' + mode);
   };
 
   /* ---------- 烘焙强度 × flow 补偿能力配对（第400轮） ----------
@@ -169,6 +159,30 @@
     return n > 1 ? Math.sqrt(n) : 1;
   };
 
+  // 第366轮实测数量 1/3/6 的 K95 为 0.99/2.29/3.51。归一单枚后，
+  // 在相邻档之间按幂律插值，6 枚以上沿用实测拟合指数 0.70 外推。
+  // 以 Photoshop 标称散布半径为目标。数量抖动保留独立控制，按最大数量估算。
+  function abrMultiScatterScale(count) {
+    const factor = count <= 3 ? Math.pow(count, Math.log(2.29) / Math.log(3))
+      : count <= 6 ? 2.29 * Math.pow(count / 3, Math.log2(3.51 / 2.29))
+      : 3.51 * Math.pow(count / 6, 0.70);
+    return Math.round(1000 / factor) / 1000;
+  }
+
+  // 画世界实测 100% 单轴偏移 145.1/144.4 px，第366轮单枚 K=1、多枚 K_hsj(cnt) 见 abrMultiScatterScale。
+  // 与 BRU→PS 使用相同的直径百分比。所有真实 ABR 散布笔均按画世界物理扩宽定律 1/K_hsj(cnt) 换算，
+  // 不因存在压感散布/数量控制或双笔组合而跌回历史 0.15 兜底。
+  m.abrScatterScale = function (b, dualRoute) {
+    const single = !b.dualOn && !b.dualTip && !b.dualSubBrush && !b.bruDualEnabled && !b.bruDualRefUuid;
+    if (b.scatterOn === true && b.source === 'abr' && b._rawPreset && !b._pcLinkedSecondary) {
+      const cnt = Math.max(1, Math.round(Number(b.scatterCount) || 1));
+      if (cnt <= 1) return 1;
+      if (cnt <= 16) return abrMultiScatterScale(cnt);
+    }
+    return b.scatterOn === true && b.scatterCount === 1 && b.dynamicsControlScatter === 0 &&
+      b.dynamicsControlCount === 0 && single ? 1 : 0.15;
+  };
+
   m.compensateScatterPct = function (brush, opts, subFlatInk) {
     if (subFlatInk) return 0;
     if (!brush || brush.scatterPct === undefined) return undefined;
@@ -183,7 +197,7 @@
     let sc = 1;
     if (brush.source !== 'bru') {
       if (opts && opts.scatterScale !== undefined) sc = opts.scatterScale;
-      else if (brush.source === 'abr') sc = 0.15;
+      else if (brush.source === 'abr') sc = m.abrScatterScale(brush);
       else if (brush.source === 'procreate' && !brush._bruExtra) {
         // 数量已合并到一枚时，用实际写出的数量计算扩宽补偿。
         sc = 1 / m.scatterDivisorProcreate(m.compensateScatterCount(brush));
@@ -265,12 +279,12 @@
     return null;
   };
 
-  // Native hard-mix Grain is an ink pattern, rather than a paper wash. The
+  // Procreate Subtract (7) is an ink mask in the calibrated samples. The
   // 2026-12-11 iPad reference has clear holes at depth=1; the wash depth cap
   // adds a uniform gray floor. Round 509 native strokes require coverage
-  // multiplication: BRU's same-named Hard Mix saturates the core instead.
+  // multiplication: BRU Hard Mix saturates the core instead.
   // Explicit target settings and BRU round trips already use BRU conventions.
-  m.isProcreateHardMixGrain = function (brush) {
+  m.isProcreateSubtractGrain = function (brush) {
     return !!(brush && brush.source === 'procreate' && brush.hasTexture &&
       !brush._bruExtra && !brush._bruTexParams && !brush._nativeTexFromBru &&
       brush.bruTextureBlendMode === undefined && Number(brush.grainBlendMode) === 7);
@@ -333,7 +347,7 @@
   // 两轴同时移半周期又重合。只检测密集、近方形的点阵，排除条纹和普通方格。
   m.staggeredDotScale = function (brush, plain) {
     const p = brush._params;
-    if (!m.isProcreateHardMixGrain(brush) || !p || Number(p.textureApplication) !== 1 ||
+    if (!m.isProcreateSubtractGrain(brush) || !p || Number(p.textureApplication) !== 1 ||
         Number(p.textureOrientation) !== 1 || !brush._rawGrain || brush._patternPixels ||
         brush.dualOn || !(brush.textureDepth >= 0.99) || !(brush.textureScale > 0) ||
         !plain || plain.w !== plain.h || plain.w < 128) return null;
@@ -394,9 +408,38 @@
     return mean >= 0.4 * 255 && mean <= 0.8 * 255;
   };
 
+  // A rasterized round tip no longer carries a library path. Verify
+  // concentric alpha contours before treating it as a neutral round dab.
+  // Reject holes, offset stamps, flattened tips and irregular edges.
+  function roundMaskKind(tip) {
+    const n = tip?.w, pixels = tip?.rgba;
+    if (!(n >= 64 && n <= 2048 && n === tip.h && pixels?.length === n*n*4)) return;
+    const levels = [32,128,224], outer = [0,0,0], inner = [n*n,n*n,n*n];
+    for (let y=0, i=3; y<n; y++) {
+      const dy = y + .5 - n/2;
+      for (let x=0; x<n; x++, i+=4) {
+        if (pixels[i] > 8 && (pixels[i-3]<248 || pixels[i-2]<248 || pixels[i-1]<248)) return;
+        const dx = x + .5 - n/2, r = dx*dx + dy*dy;
+        for (let j=0; j<levels.length; j++) {
+          if (pixels[i] >= levels[j]) outer[j] = Math.max(outer[j],r);
+          else inner[j] = Math.min(inner[j],r);
+        }
+      }
+    }
+    for (let j=0; j<levels.length; j++) {
+      outer[j] = Math.sqrt(outer[j]);
+      inner[j] = Math.sqrt(inner[j]);
+    }
+    // Allow two antialiasing pixels plus 1% for the sampled perimeter.
+    if (outer.some((r,j) => r - inner[j] > 2 + .01*n) ||
+        outer[0] > n/2 + 1 || outer[0] < .35*n || inner[2] < .05*n) return;
+    if (inner[2] > .32*n && outer[0] - inner[2] < .08*n) return 'hard';
+    if (outer[2] < .25*n && inner[1] > .15*n && outer[1] < .35*n) return 'soft';
+  }
+
   // 固定图案的黑区就是留白。f123 非零会给留白铺底，降低亮度也消不掉这层底色。
   // 仅覆盖满深度、无调色的单笔。区分高反差图案和低反差的满幅硬圆铺纸。
-  m.fixedGrainMask = function (b, plain, opts) {
+  m.fixedGrainMask = function (b, plain, opts, raster) {
     if (b.source !== 'procreate' || b._params?.textureApplication !== 1 || b.grainBlendMode !== 1 ||
         !b._rawGrain?.length || b._patternPixels || b._bruExtra || b._bruTexParams || b._nativeTexFromBru ||
         b.dualOn || b.dualSubBrush || b.bruDualRefUuid || b._pcLinkedSecondary ||
@@ -410,9 +453,10 @@
     let std = m.grainStd(plain);
     if (std < 8 && b.pressureOpacity) std = m.grainStd(plain, true);
     if (std < 8) return false;
-    const hard = b.shapeFromLibrary && /(?:^|[\\/])Brush-Preset-Hard[.]png$/i.test(b.bundledShapePath);
+    const round = raster && roundMaskKind(b.tip);
+    const hard = round === 'hard' || b.shapeFromLibrary && /(?:^|[\\/])Brush-Preset-Hard[.]png$/i.test(b.bundledShapePath);
     // 软圆满深度纸纹若仅有透明度压感，压感只调笔迹，不应回填纹理暗部。
-    if (b.pressureOpacity) return !!(b.shapeFromLibrary && /(?:^|[\\/])Brush-Preset-Soft[.]png$/i.test(b.bundledShapePath) &&
+    if (b.pressureOpacity) return !!((round === 'soft' || b.shapeFromLibrary && /(?:^|[\\/])Brush-Preset-Soft[.]png$/i.test(b.bundledShapePath)) &&
       !b.pressureSize && !b.textureRotation &&
       b._params.dynamicsPressureOpacity === 1 && b._params.dynamicsPressureOpacityTransfer === 0);
     if (hard && !b.pressureSize && std < 40) return true;
@@ -466,6 +510,17 @@
     if (b._params.textureApplication === 1 && !b.grainRotationFollow && !b.textureInverted &&
         (b.grainBlendMode === 10 || b.grainBlendMode === 20) && !b.scatterOn &&
         b.textureDepth >= 0.99 && spacing >= 0 && spacing <= 1.5) return 'spray';
+    // 递归混色的满深度正片叠底图库颗粒，满流量重复盖印会填平原纹理。
+    // 沿用独立层的周期换算；不支持滚动，避免在有方向性的纸纹上套用。
+    // 只对无载荷的密集混色笔放宽锥度限制。按 bruMixSettings 的混色门槛，
+    // 避免把有载荷的水粉或不混色的铅笔切换到独立层（第293轮实绘）。
+    const taperedMixer = b._params.dynamicsLoad === 0 && b.dynamicsLoad === 0 &&
+      b.dynamicsMix >= 0.5 && b._params.textureMovement > 0 &&
+      b._params.dynamicsPressureOpacityTransfer === 0 && spacing > 0 && spacing <= 2;
+    if (b._params.renderingRecursiveMixing && !b._params.renderingMaxTransfer && !b._params.renderingModulatedTransfer &&
+        b._params.textureApplication === 0 && b.grainFromLibrary && b.grainBlendMode === 1 && (!b.taperOn || taperedMixer) &&
+        !b.textureInverted && !b.grainRotationFollow && !b.textureRotation && !b.scatterOn && !b.wetEdgesOn &&
+        b.textureDepth >= 0.99 && b.flowPct === 1 && spacing >= 0 && spacing <= 15) return 'moving';
     if (!(spacing > 0 && spacing <= 10)) return null;
     if (b._params.textureApplication === 0 && b._params.textureMovement === 1 && !b.textureInverted &&
         b.grainBlendMode === 20 && b._rawGrain?.length && b.scatterOn && b.textureScale < 0.1 &&
@@ -496,16 +551,150 @@
     return null;
   };
 
-  // 有些散布笔和固定纸纹笔只让压力控制不透明度。将压力系数折到最小不透明度，
-  // 并保持流量恒定，避免同一压力被乘两次。
-  m.opacityOnlyFloor = function (b, opts, match) {
+  // 只在单笔且纹理参数均可表达时使用独立层。第224轮内嵌双笔和自定义纹理会无墨。
+  m.abrGrainLayer = function (b, opts = {}) {
+    const p = b._patternPixels, spacing = opts.spacingOverride > 0 ? opts.spacingOverride : b.spacingPct;
+    if (opts.fidelity === false || opts.grainBake === false || opts.bruGrainLayer === 'off' || opts.texAssetId || b.texAssetId ||
+        b.dualOn || b.dualTip || b.dualSubBrush || b.bruDualEnabled || b.bruDualRefUuid || b._pcLinkedSecondary ||
+        b.scatterOn || b.wetEdgesOn || b.bruTextureBlendMode !== undefined || b.bruTexturePerTip !== undefined ||
+        typeof b.abrTextureCoverage !== 'boolean' || b.textureBrightness || b.textureContrast ||
+        b.textureRotation || b.grainRotationFollow || b.dynamicsControlTextureDepth ||
+        !(spacing > 0 && spacing <= m.GRAIN_LAYER_MAX_SPACING) ||
+        !(b.textureDepth > 0 && b.textureDepth <= 1 && b.textureScale >= 0.01 && b.textureScale <= 20) ||
+        !p || p.mode !== 1 || !(p.w > 0 && p.h > 0 && p.w <= 2048 && p.h <= 2048) ||
+        p.data?.length !== p.w * p.h) return false;
+    const mode = b.textureBlendMode;
+    return mode === 'Mltp' || mode === 'linearBurn' || mode === 'LBrn' || (mode === 'CBrn' && !b.abrTextureCoverage);
+  };
+
+  // Photoshop prVr.Mnm and the projected response below are relative
+  // to full pressure. Convert once against the final f25 at export time.
+  // A caller-supplied BRU minFlowRatio is already an absolute f51 value.
+  m.abrFlowFloor = function (b, opts) {
+    if (b.source !== 'abr' || b.dynamicsControlFlow !== 2 || b.pressureFlow === false ||
+        opts?.pressure === false || (opts?.pressure === undefined && opts?.pressureMode === 'off')) return;
+    const floor = b.minFlowRatio !== undefined ? b.minFlowRatio : b.abrMinFlowRatio;
+    if (floor === undefined) return 0;
+    if (Number.isFinite(floor) && floor >= 0 && floor <= 1) return floor;
+  };
+
+  // BRU's shared transfer switch gates f14 and f51. Map one valid
+  // flow response to the latter only, leaving the f139 strength neutral.
+  // Preserve explicit target edits, native bridges and dual layer layouts.
+  m.projectedFlowFloor = function (b, opts) {
+    if (!['csp','mtd','gopaint','krita','gdyn'].includes(b.source) ||
+        b._bruExtra || b._bruPressure || b._rawBru || b.dualOn || b.dualSubBrush ||
+        b.bruDualEnabled || b._gopaintSubUuid || b.bruDualRefUuid ||
+        opts?.pressure === false || (opts?.pressure === undefined && opts?.pressureMode === 'off')) return;
+    const gain = ir?.flowResponse(b)?.gain;
+    if (!(gain > 0 && gain <= 1)) return;
+    const manual = b.minFlowRatio, influence = b.bruPressureFlowInfluence;
+    if (manual !== undefined) {
+      if (Number.isFinite(manual) && manual >= 0 && manual <= 1) return manual;
+      return;
+    }
+    if (influence !== undefined) {
+      if (Number.isFinite(influence) && Math.abs(influence) <= 100) return 0;
+      return;
+    }
+    return 1 - gain;
+  };
+
+  // A user can keep an edited BRU floor or influence while disabling a
+  // previously active independent Flow. Do not treat an untouched native
+  // off switch, a Studio brush or a shared BRU gate as that edit.
+  m.mutedFlowEdit = function (b, opts = {}) {
+    if (!b.pressureOpacity || opts.pressure === false ||
+        (!Number.isFinite(b.minFlowRatio) && !Number.isFinite(b.bruPressureFlowInfluence)) ||
+        (b.pressureFlow !== false && (b.dynamicsControlFlow == null || b.dynamicsControlFlow === 2)) ||
+        !['abr','procreate','krita','csp','mtd','gopaint'].includes(b.source) ||
+        b.dualOn || b.dualSubBrush || b.bruDualEnabled || b.bruDualRefUuid || b._gopaintSubUuid ||
+        b._pcLinkedSecondary || b._bruExtra || b._bruPressure || b._rawBru) return false;
+    const base = b.source === 'gopaint' ? b.gopaintPropBase :
+      b.source === 'krita' ? b._rawParsedFlags : b._rawNormalized;
+    const original = {...b, pressureFlow:base?.pressureFlow, dynamicsControlFlow:base?.dynamicsControlFlow};
+    // Check whether the source had Flow, without restoring its old ceiling
+    // to the export when the user also moved the static slider.
+    if (b.source === 'csp' || b.source === 'mtd') original.flowPct = b._cspStroke?.flowPct;
+    if (b.source === 'abr') original.abrMinFlowRatio = base?.abrMinFlowRatio ?? 0;
+    return ir.flowResponse(original)?.gain > 0;
+  };
+
+  // Only a separately written Procreate layer has its own f47, f14 and
+  // f51. Avoid applying a child's response to a flattened tip, and leave
+  // special pair ink corrections and native BRU returns on their own paths.
+  function independentPencilLayer(b) {
+    const base = b._rawNormalized;
+    if (!b._rawArchive?.length || !base || b.dualOn || b._nativeDualFromBru ||
+        b._wetOverlayEdgeSub || b._pcScatterFlowApplied || b._pcGlazeOpacityApplied ||
+        b._nativeTexFromBru || b._bruTexParams || b._bruFieldSet || b._pcPairInkAdjusted) return false;
+    if (b._pcLinkedSecondary) return !b.bruDualEnabled && !b.bruDualRefUuid;
+    const child = b.bruDualSubBrush;
+    return !!(b.bruDualEnabled && b.bruDualRefUuid && child?._pcLinkedSecondary &&
+      child.source === 'procreate' && !child._bruExtra &&
+      (b.bruDualRefUuid === child.pkgId || b.bruDualRefUuid === child.bruUuid));
+  }
+
+  // Apple Pencil supplies independent response strengths, not BRU
+  // endpoints. A disabled Flow must still leave Opacity usable.
+  m.pencilTransfer = function (b, opts, match) {
     const p = b._params;
+    if (b.source !== 'procreate' || b._bruExtra || b._bruPressure || b._rawBru ||
+        (match?.dense === 'spray' && b.wetEdgesOn) || opts.pressure === false || opts.fidelity === false ||
+        !Number.isFinite(p?.dynamicsPressureOpacityTransfer)) return;
+    const alpha = p.dynamicsPressureOpacity;
+    const opacityFloor = b.pressureOpacity && alpha > 0 && alpha <= 1 &&
+      Number.isFinite(b.minOpacityRatio) && b.minOpacityRatio === b._rawNormalized?.minOpacityRatio
+      ? 1 - alpha * (1 - b.minOpacityRatio) : undefined;
+    if (b.dualOn || b.dualSubBrush || b.bruDualEnabled || b.bruDualRefUuid || b._pcLinkedSecondary) {
+      if (!independentPencilLayer(b)) return;
+      // Keep the other channel live when the user disables Opacity, and
+      // keep Flow fixed when only the minimum Opacity was edited.
+      if (alpha !== 0 || b.pressureOpacity) {
+        if (!(alpha > 0 && alpha <= 1) || (!b.pressureOpacity && !b._rawNormalized?.pressureOpacity) ||
+            m.isWetOverlayGlaze(b)) return;
+        if (p.dynamicsPressureOpacityTransfer === 0 && b.pressureOpacity &&
+            !b.pressureFlow && b.minFlowRatio === undefined && b.bruPressureFlowInfluence === undefined)
+          return {gain:0, opacityFloor};
+      }
+    }
+    if (!(p.dynamicsPressureOpacityTransfer > 0 && p.dynamicsPressureOpacityTransfer <= 1)) return;
+    return {gain:ir.flowResponse(b)?.gain ?? 0, opacityFloor};
+  };
+
+  // 有些散布笔、固定纸纹笔和递归混色笔只让压力控制不透明度。将压力系数折到最小不透明度，
+  // 并保持流量恒定，避免同一压力被乘两次。
+  m.opacityOnlyFloor = function (b, opts, match, textureBaked) {
+    const p = b._params;
+    // f47 同时启用两路传递。颗粒烘入笔尖后（往返时可能只剩笔尖），
+    // 源端明确关闭流量压感仍要将 f51 置为 100%，避免默认最小流量再乘一次压力。
+    const tipOnly = (textureBaked || !b.hasTexture || opts.noTextureBake) &&
+      !b._bruPressure && !b._nativeTexFromBru && !b._bruTexParams &&
+      !b.dualSubBrush && !b.bruDualEnabled && !b.wetEdgesOn && !b.pressureFlow;
+    const recursivePaper = match?.dense && p?.renderingRecursiveMixing && !p.renderingMaxTransfer &&
+      !p.renderingModulatedTransfer && b.grainFromLibrary && !b.wetEdgesOn;
     if (b.source !== 'procreate' || b._bruExtra || b.dualOn || b.bruDualRefUuid || b._pcLinkedSecondary ||
-        (!b.scatterOn && !match?.fixedPaperFill) || !b.pressureOpacity || opts.pressure === false || opts.fidelity === false ||
+        (!tipOnly && !b.scatterOn && !match?.fixedPaperFill && !recursivePaper) ||
+        !b.pressureOpacity || opts.pressure === false || opts.fidelity === false ||
         !(p?.dynamicsPressureOpacity > 0 && p.dynamicsPressureOpacity <= 1) ||
         p.dynamicsPressureOpacityTransfer !== 0 || b.minFlowRatio !== undefined ||
         b.bruPressureFlowInfluence !== undefined || !Number.isFinite(b.minOpacityRatio)) return undefined;
     return 1 - p.dynamicsPressureOpacity * (1 - b.minOpacityRatio);
+  };
+
+  // A Flow edit cancels the fixed f51 above, but not an untouched
+  // Pencil opacity response. Re-evaluate only f14 using the imported
+  // Flow settings so all paper, pressure and fidelity guards still apply.
+  m.flowEditOpacityFloor = function (b, opts, match, textureBaked) {
+    const base = b._rawNormalized;
+    if (b.source !== 'procreate' || !base?.pressureOpacity || !b.pressureOpacity ||
+        b._params?.dynamicsPressureOpacityTransfer !== 0 || b.opacity !== base.opacity ||
+        b.minOpacityRatio !== base.minOpacityRatio || b.dualSubBrush || b.bruDualEnabled ||
+        b._rawBru || b._bruPressure || b._nativeTexFromBru || b._bruTexParams ||
+        (b.pressureFlow === base.pressureFlow && b.minFlowRatio === base.minFlowRatio &&
+          b.bruPressureFlowInfluence === base.bruPressureFlowInfluence)) return;
+    return m.opacityOnlyFloor({...b, pressureFlow:base.pressureFlow, minFlowRatio:base.minFlowRatio,
+      bruPressureFlowInfluence:base.bruPressureFlowInfluence}, opts, match, textureBaked);
   };
 
   // 自动间距的高散布喷点在通用 10% 下容易断开，保留手动间距和普通印章。
@@ -599,7 +788,46 @@
     return soft >= rgba.length / 4 * 0.2;
   };
 
-  m.computeGrainUiDepth = function (brush, match) {
+  // 固定纸纹的颜色加深不能直接用正片叠底的同一深度。第366轮实测
+  // 正片叠底下透墨率为 1 - depth*(1-gray)。用原图和压力范围估计单次
+  // 覆盖，保留完整灰阶图，避免改笔尖或在无实测的情况下猜写 f84 枚举。
+  m.fixedBurnPaperDepth = function (b, match, opts = {}) {
+    const p = b._params, raw = b._rawNormalized, gray = match?.plain?.gray;
+    if (match?.dense !== 'spray' || !match.grainLayer || match.uiDepthOverride !== 1 || !gray?.length ||
+        b.source !== 'procreate' || !b.grainFromLibrary || !b.hasTexture || b._bruTexParams || b._nativeTexFromBru ||
+        b.bruTextureBlendMode !== undefined || b.scatterOn || b.dualOn || b.dualSubBrush || b.wetEdgesOn ||
+        (b.grainBlendMode !== 10 && b.grainBlendMode !== 20) || raw?.grainBlendMode !== b.grainBlendMode ||
+        b.textureDepth !== 1 || raw.textureDepth !== 1 || p?.grainDepth !== 1 || p.textureApplication !== 1 ||
+        !p.renderingRecursiveMixing || p.renderingMaxTransfer || p.renderingModulatedTransfer ||
+        p.dynamicsLoad !== 0 || p.dynamicsMix !== 0 || b.opacity !== 1 || b.flowPct !== 1 ||
+        b.textureInverted || b.textureRotation || b.textureContrast || b.textureBrightness || b.grainDepthJitter ||
+        b.procreatePressureCurves?.dynamicsPressureOpacityCurve || b.procreatePressureCurves?.dynamicsPressureSizeCurve ||
+        opts.noTextureBake || opts.bruGrainLayer === 'off' || opts.minSizeRatio !== undefined ||
+        opts.pressureCurve !== undefined || opts.pressureCurves !== undefined) return undefined;
+    const floor = m.opacityOnlyFloor(b, opts, match, false), minSize = b.pressureSize ? b.minSizeRatio : 1;
+    if (!(floor >= 0 && floor < 1 && minSize >= 0 && minSize <= 1)) return undefined;
+    const bins = new Uint32Array(256);
+    for (let i = 0; i < gray.length; i++) bins[gray[i]]++;
+    if (bins[0] + bins[255] === gray.length) return undefined;
+    // 最小二乘拟合 a - depth*a*(1-g) ≈ max(0,1-(1-a)/g)。
+    // 取等距压力中点，按线宽加权。每支笔只扫描一次纸纹，后续仅处理直方图。
+    let xy = 0, xx = 0;
+    for (let i = 0; i < 64; i++) {
+      const pressure = (i + 0.5) / 64;
+      const a = floor + (1 - floor) * pressure, width = minSize + (1 - minSize) * pressure;
+      for (let j = 0; j < 255; j++) {
+        if (!bins[j]) continue;
+        const g = j / 255, x = a * (1 - g), weight = bins[j] * width;
+        const burn = g > 0 ? Math.max(0, 1 - (1 - a) / g) : 0;
+        xy += weight * x * (a - burn);
+        xx += weight * x * x;
+      }
+    }
+    const depth = xy / xx;
+    return depth > 0 && depth < 1 ? depth : undefined;
+  };
+
+  m.computeGrainUiDepth = function (brush, match, opts) {
     let uiDepth = Math.max(0, Math.min(1, brush.textureDepth === undefined ? 1 : Number(brush.textureDepth) || 0));
     // 主笔移动纹理已烘焙，副笔纸纹又衰减一次。只限制同为模式 8 的深纹双笔。
     // 第519轮辉石岩，保留纸纹方向，画世界深度 55% → 25%。
@@ -611,10 +839,10 @@
     // 主笔深度只参与上面的双深纹标定。独立层来自副笔时，按副笔自身的
     // 深度应用原有纸纹补偿，不能重复使用主笔烘焙深度或其截断值。
     if (sub && Number.isFinite(sub.textureDepth)) uiDepth = Math.max(0, Math.min(1, sub.textureDepth));
-    if (match && match.grainLayer && !match.fromSubGrain && m.isProcreateHardMixGrain(brush)) return uiDepth;
+    if (match && match.grainLayer && !match.fromSubGrain && m.isProcreateSubtractGrain(brush)) return uiDepth;
     if (match && match.grainLayer) {
       if (match.uiDepthOverride > 0) {
-        uiDepth = match.uiDepthOverride;
+        uiDepth = m.fixedBurnPaperDepth(brush, match, opts) ?? match.uiDepthOverride;
       } else {
         const hiResDeep = !!(brush._params && !brush._bruExtra && !match.fromSubGrain &&
           Number(brush._params.textureApplication) === 1 &&
@@ -850,12 +1078,16 @@
       counterexample: '固定画布纹理(texApp=1)或大间距(>0.5%)不适用',
       why: '极密间距逐章叠加会压黑，按 spacingPct×0.2 封顶流量',
       when: function (b, ctx) {
+        const srcSp = Number.isFinite(Number(b.spacingPct)) ? Number(b.spacingPct) : ctx.spacingPct;
         return b.source === 'procreate' && !b._bruExtra && !!b._params &&
           !!b._params.renderingMaxTransfer && !!b._params.renderingModulatedTransfer &&
           !b._params.renderingRecursiveMixing && Number(b._params.textureApplication) === 0 &&
-          ctx.textureBaked && ctx.spacingPct <= 0.5 && ctx.sizePx >= 30 && Number(b.textureDepth) >= 0.99 && ctx.effFlow >= 0.5;
+          ctx.textureBaked && srcSp <= 0.5 && ctx.spacingPct <= 5 && ctx.sizePx >= 30 && Number(b.textureDepth) >= 0.99 && ctx.effFlow >= 0.5;
       },
-      apply: function (b, ctx) { return Math.max(0.05, Math.min(ctx.effFlow, Math.round(ctx.spacingPct * 200) / 1000)); }
+      apply: function (b, ctx) {
+        const srcSp = Number.isFinite(Number(b.spacingPct)) ? Number(b.spacingPct) : ctx.spacingPct;
+        return Math.max(0.05, Math.min(ctx.effFlow, Math.round(srcSp * 200) / 1000));
+      }
     },
     {
       id: 'unsat-grain-bake',
@@ -865,6 +1097,7 @@
       when: function (b, ctx) {
         return b.source === 'procreate' && !b._bruExtra && !b._pcLinkedSecondary &&
           !!b._params && ctx.textureBaked && !ctx.hasTexLayer &&
+          !(b._pcNativeGlazeTransfer && b.flowPct !== b._rawNormalized?.flowPct) &&
           ctx.spacingPct >= m.GRAIN_BAKE_FLOW_MIN_SPACING &&
           ctx.effFlow < m.GRAIN_BAKE_FLOW_MAX_SRC &&
           ctx.bakeRatio > 0 && ctx.bakeRatio < m.GRAIN_BAKE_FLOW_RATIO_TRIGGER;
@@ -915,7 +1148,7 @@
           Number(p.dynamicsLoad) <= 0.15 && Number(p.dynamicsPressureOpacity) > 0.1 &&
           !(match && match.grainLayer);
       },
-      apply: function (b, baseOp) { return b._pcGlazeOpacityApplied ? baseOp : lowLoadGlaze(baseOp); }
+      apply: function (b, baseOp) { return b._pcGlazeOpacityApplied || b._pcNativeGlazeTransfer ? baseOp : lowLoadGlaze(baseOp); }
     },
     {
       id: 'dense-light-glaze-grain',
@@ -1056,11 +1289,11 @@
       counterexample: '镂空双笔(6/7)或 >500px 超大组合笔不适用',
       why: '对齐 Sub01 残留的合并前默认尺寸到主笔尺寸',
       when: function (c) {
-        return c.isNativeProDual && !c.isHollowDual && c.mainSize > 0 && c.mainSize <= 500 &&
+        return c.isNativeProDual && !c.subSizeEdited && !c.isHollowDual && c.mainSize > 0 && c.mainSize <= 500 &&
           (c.rawSubSize > c.mainSize || (c.subHasStaleDefaultPSz && c.mainSpacing > 0));
       },
       apply: function (c, out) {
-        out.subSize = Math.max(1, Math.round(c.mainSize));
+        out.subSize = c.preciseSize ? c.mainSize : Math.max(1, Math.round(c.mainSize));
         out.sizeSynced = true;
       }
     },
@@ -1070,12 +1303,13 @@
       counterexample: '非离散副笔或 <=500px 笔刷不适用',
       why: '按主副 maxSize 比对齐超大组合笔的副笔滑块位置',
       when: function (c) {
-        return !c.isHollowDual && c.isDiscreteOuterSub && c.mainSize > 500 &&
+        return !c.subSizeEdited && !c.isHollowDual && c.isDiscreteOuterSub && c.mainSize > 500 &&
           c.subHasStaleDefaultPSz && c.rawSubSize < c.mainSize * 0.5 &&
           c.subMaxSize > 0 && c.mainMaxSize > 0;
       },
       apply: function (c, out) {
-        out.subSize = Math.max(1, Math.min(m.BRU_MAX_SIZE_PX, Math.round(c.mainSize * (c.subMaxSize / c.mainMaxSize))));
+        const size = c.mainSize * (c.subMaxSize / c.mainMaxSize);
+        out.subSize = c.preciseSize ? size : Math.max(1, Math.min(m.BRU_MAX_SIZE_PX, Math.round(size)));
         out.sizeSynced = true;
       }
     },
@@ -1107,7 +1341,7 @@
       counterexample: '固定网点、无压感不透明度、关闭流量和原生画世界往返不参与',
       why: '第519轮流光纱实绘，保留颗粒极性，有限补偿主笔流量',
       when: function (c) {
-        return c.isNativeProDual && m.isProcreateHardMixGrain(c.brush) &&
+        return c.isNativeProDual && m.isProcreateSubtractGrain(c.brush) &&
           Number(c.brush.procreateDualBlendMode) === 0 && Number(c.p.textureApplication) === 0 &&
           c.sub.hasTexture && Number(c.sp.textureApplication) === 0 && c.p.renderingModulatedTransfer &&
           Number(c.p.dynamicsPressureOpacity) > 0 && c.mainSpacing > 0 && c.mainSpacing <= 0.5 &&
@@ -1219,7 +1453,12 @@
     const sp = (sub && sub._params) || {};
     const isNativeProDual = !!(brush && brush.source === 'procreate' && !brush._nativeDualFromBru &&
       brush._params && sub && sub._params);
-    const rawSubSize = Math.max(1, Math.round(info.diameter || (brush && brush.sizePx) || 100));
+    // Native Procreate slider values and BRU f8 both support fractional pixels.
+    // Round/clamp neither layer before the common export scale. A deliberately
+    // resized child is no longer a stale preset, even if larger than the parent.
+    const preciseSize = isNativeProDual && !brush._bruExtra && !sub._bruExtra &&
+      Number.isFinite(sub._rawNormalized?.sizePx) && Number.isFinite(info.diameter) && info.diameter > 0;
+    const rawSubSize = preciseSize ? info.diameter : Math.max(1, Math.round(info.diameter || (brush && brush.sizePx) || 100));
     const subPSz = Number(sp.paintSize);
     const ctx = {
       brush: brush || {},
@@ -1228,6 +1467,8 @@
       p: p,
       sp: sp,
       isNativeProDual: isNativeProDual,
+      preciseSize,
+      subSizeEdited: preciseSize && info.diameter !== sub._rawNormalized.sizePx,
       rawSubSize: rawSubSize,
       mainSize: Number(brush && brush.sizePx) || 0,
       mainSpacing: Number(brush && brush.spacingPct) || 0,

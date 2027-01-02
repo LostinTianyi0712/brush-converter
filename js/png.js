@@ -32,6 +32,12 @@
       const len = util.u32(bytes, p);
       const type = util.ascii(bytes, p + 4, 4);
       if (len > bytes.length - p - 12) throw new Error('PNG 数据块截断：' + type);
+      const isCritical = (bytes[p + 4] & 0x20) === 0;
+      if (isCritical || type === 'tRNS') {
+        const storedCrc = util.u32(bytes, p + 8 + len);
+        const calcCrc = util.crc32(bytes, p + 4, p + 8 + len);
+        if (storedCrc !== calcCrc) throw new Error('PNG 数据块 CRC 校验失败：' + type);
+      }
       const data = bytes.subarray(p + 8, p + 8 + len);
       if (type === 'IHDR') {
         if (len !== 13 || ihdr) throw new Error('PNG IHDR 长度或数量异常');
@@ -178,7 +184,13 @@
 
   /* Unified 8-bit PNG encoder (colorType: 6=RGBA, 2=RGB, 0=Grayscale) */
   function encodeRaw(width, height, src, bpp, colorType, level, blackMask) {
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) {
+      throw new Error('PNG 编码尺寸非法: ' + width + 'x' + height);
+    }
     const stride = width * bpp;
+    if (!src || src.length < stride * height) {
+      throw new Error('PNG 编码像素缓冲长度不足');
+    }
     const raw = new Uint8Array((stride + 1) * height);
     const zeroRow = new Uint8Array(stride);
     /* 【第283轮·性能】大图用「前 3 行投票选一种滤波，整图沿用」：原实现每行都要生成 5 份候选
@@ -351,9 +363,23 @@
 
   /* ---------- PNG text chunks (tEXt / iTXt / zTXt) ----------
      Used by Krita .kpp presets (PNG container with "preset"/"version" text keys). */
+  function latin1Decode(b, start, end) {
+    start = start || 0;
+    end = end === undefined ? b.length : end;
+    let s = '';
+    for (let i = start; i < end; i++) s += String.fromCharCode(b[i]);
+    return s;
+  }
+
+  function assertTextKey(key) {
+    if (typeof key !== 'string' || !key.length || key.indexOf('\0') >= 0) {
+      throw new Error('PNG 文本块键名非法');
+    }
+  }
+
   function readTextChunks(bytes) {
-    const out = {};
-    if (!isPng(bytes)) return out;
+    const out = Object.create(null);
+    if (!bytes || !isPng(bytes)) return out;
     let pos = 8;
     while (pos + 12 <= bytes.length) {
       const len = util.u32(bytes, pos);
@@ -364,32 +390,35 @@
       if (type === 'tEXt') {
         let z = 0;
         while (z < data.length && data[z] !== 0) z++;
-        const key = util.utf8Decode(data.subarray(0, z));
-        out[key] = util.utf8Decode(data.subarray(z + 1));
+        if (z === 0 || z >= data.length) continue;
+        const key = latin1Decode(data, 0, z);
+        out[key] = latin1Decode(data, z + 1, data.length);
       } else if (type === 'zTXt') {
         let z = 0;
         while (z < data.length && data[z] !== 0) z++;
-        const key = util.utf8Decode(data.subarray(0, z));
-        try { out[key] = util.utf8Decode(zlib.inflateLimited(data.subarray(z + 2), MAX_TEXT_INFLATE)); } catch (e) { /* ignore */ }
+        if (z === 0 || z + 2 > data.length || data[z + 1] !== 0) continue;
+        const key = latin1Decode(data, 0, z);
+        try { out[key] = latin1Decode(zlib.inflateLimited(data.subarray(z + 2), MAX_TEXT_INFLATE)); } catch (e) { /* ignore */ }
       } else if (type === 'iTXt') {
         let z = 0;
         while (z < data.length && data[z] !== 0) z++;
-        const key = util.utf8Decode(data.subarray(0, z));
-        if (z + 2 < data.length) {
-          const compressed = data[z + 1] === 1;
-          let q = z + 3;
-          let a = q;
-          while (a < data.length && data[a] !== 0) a++;
-          const lang = data.subarray(q, a);
-          q = a + 1;
-          a = q;
-          while (a < data.length && data[a] !== 0) a++;
-          const translated = data.subarray(q, a);
-          const body = data.subarray(a + 1);
-          try {
-            out[key] = util.utf8Decode(compressed ? zlib.inflateLimited(body, MAX_TEXT_INFLATE) : body);
-          } catch (e) { /* ignore */ }
-        }
+        if (z === 0 || z + 3 > data.length) continue;
+        const key = latin1Decode(data, 0, z);
+        const compressed = data[z + 1] === 1;
+        if (data[z + 1] !== 0 && data[z + 1] !== 1) continue;
+        if (compressed && data[z + 2] !== 0) continue;
+        let q = z + 3;
+        let a = q;
+        while (a < data.length && data[a] !== 0) a++;
+        if (a >= data.length) continue;
+        q = a + 1;
+        a = q;
+        while (a < data.length && data[a] !== 0) a++;
+        if (a >= data.length) continue;
+        const body = data.subarray(a + 1);
+        try {
+          out[key] = util.utf8Decode(compressed ? zlib.inflateLimited(body, MAX_TEXT_INFLATE) : body);
+        } catch (e) { /* ignore */ }
       } else if (type === 'IEND') {
         break;
       }
@@ -397,8 +426,21 @@
     return out;
   }
 
-  /* Insert tEXt chunks right after IHDR (so a PNG can carry metadata). */
+  function latin1Encode(s) {
+    const out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c > 0xff) return null;
+      out[i] = c;
+    }
+    return out;
+  }
+
+  /* Insert tEXt (or iTXt for non-Latin-1 Unicode) chunks right after IHDR. */
   function injectText(bytes, map) {
+    if (!bytes || !isPng(bytes)) throw new Error('不是有效的 PNG 图片');
+    const keys = Object.keys(map);
+    for (const key of keys) assertTextKey(key);
     const chunks = [];
     let pos = 8;
     let inserted = false;
@@ -410,12 +452,22 @@
       chunks.push(bytes.subarray(pos, end));
       pos = end;
       if (type === 'IHDR' && !inserted) {
-        for (const key of Object.keys(map)) {
-          const kb = util.utf8Encode(key);
-          const vb = util.utf8Encode(String(map[key]));
-          const data = new Uint8Array(kb.length + 1 + vb.length);
-          data.set(kb, 0); data[kb.length] = 0; data.set(vb, kb.length + 1);
-          chunks.push(crcChunk('tEXt', data));
+        for (const key of keys) {
+          const kb = latin1Encode(key) || util.utf8Encode(key);
+          const valStr = String(map[key]);
+          const latinVal = latin1Encode(valStr);
+          if (latinVal !== null) {
+            const data = new Uint8Array(kb.length + 1 + latinVal.length);
+            data.set(kb, 0); data[kb.length] = 0; data.set(latinVal, kb.length + 1);
+            chunks.push(crcChunk('tEXt', data));
+          } else {
+            const vb = util.utf8Encode(valStr);
+            const data = new Uint8Array(kb.length + 5 + vb.length);
+            data.set(kb, 0);
+            // keyword \0 compressionFlag(0) compressionMethod(0) languageTag(\0) translatedKeyword(\0) utf8Text
+            data.set(vb, kb.length + 5);
+            chunks.push(crcChunk('iTXt', data));
+          }
         }
         inserted = true;
       }
@@ -425,6 +477,9 @@
   }
 
   function injectZtxt(bytes, map) {
+    if (!bytes || !isPng(bytes)) throw new Error('不是有效的 PNG 图片');
+    const keys = Object.keys(map);
+    for (const key of keys) assertTextKey(key);
     const chunks = [];
     let pos = 8;
     let inserted = false;
@@ -436,11 +491,19 @@
       chunks.push(bytes.subarray(pos, end));
       pos = end;
       if (type === 'IHDR' && !inserted) {
-        for (const key of Object.keys(map)) {
-          const raw = util.utf8Encode(String(map[key]));
-          const comp = zlib.deflate(raw, 9);
-          const head = util.concat([util.utf8Encode(key), new Uint8Array([0, 0]), new Uint8Array(comp)]);
-          chunks.push(crcChunk('zTXt', head));
+        for (const key of keys) {
+          const kb = latin1Encode(key) || util.utf8Encode(key);
+          const valStr = String(map[key]);
+          const latinVal = latin1Encode(valStr);
+          if (latinVal !== null) {
+            const comp = zlib.deflate(latinVal, 9);
+            const head = util.concat([kb, new Uint8Array([0, 0]), new Uint8Array(comp)]);
+            chunks.push(crcChunk('zTXt', head));
+          } else {
+            const comp = zlib.deflate(util.utf8Encode(valStr), 9);
+            const head = util.concat([kb, new Uint8Array([0, 1, 0, 0, 0]), new Uint8Array(comp)]);
+            chunks.push(crcChunk('iTXt', head));
+          }
         }
         inserted = true;
       }

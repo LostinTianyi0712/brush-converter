@@ -216,8 +216,12 @@
         let data;
         if (this.method === 0) data = this._raw;
         else if (this.method === 8) {
-          try { data = zlib.inflateRaw(this._raw); }
-          catch (err) { throw new Error('ZIP 解压失败: ' + this.name + ' (' + (err && err.message ? err.message : String(err)) + ')'); }
+          try { data = zlib.inflateRawLimited(this._raw, this.size); }
+          catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            if (/exceeds limit/i.test(msg)) throw new Error('ZIP 解压后长度超出声明上限: ' + this.name + ' (' + msg + ')');
+            throw new Error('ZIP 解压失败: ' + this.name + ' (' + msg + ')');
+          }
         }
         else throw new Error('不支持的 ZIP 压缩方式 ' + this.method + ' (' + this.name + ')');
         if (!data || data.length !== this.size) throw new Error('ZIP 解压后长度异常: ' + this.name);
@@ -381,8 +385,12 @@
         let data;
         if (this.method === 0) data = raw;
         else if (this.method === 8) {
-          try { data = zlib.inflateRaw(raw); }
-          catch (err) { throw new Error('ZIP 解压失败: ' + this.name + ' (' + (err && err.message ? err.message : String(err)) + ')'); }
+          try { data = zlib.inflateRawLimited(raw, this.size); }
+          catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            if (/exceeds limit/i.test(msg)) throw new Error('ZIP 解压后长度超出声明上限: ' + this.name + ' (' + msg + ')');
+            throw new Error('ZIP 解压失败: ' + this.name + ' (' + msg + ')');
+          }
         } else {
           throw new Error('不支持的 ZIP 压缩方式 ' + this.method + ' (' + this.name + ')');
         }
@@ -422,8 +430,14 @@
     return false;
   }
 
+  const MAX_ZIP32_ENTRIES = 0xffff;
+  const MAX_ZIP32_U32 = 0xffffffff;
+
   function makeZipEntry(f, now, offset) {
+    if (offset > MAX_ZIP32_U32) throw new Error('ZIP 偏移超过标准 ZIP 上限（4GB），无法写入');
     const nameBytes = util.utf8Encode(f.name);
+    if (nameBytes.length > MAX_ZIP32_ENTRIES) throw new Error('ZIP 条目文件名过长（超过 65535 字节）: ' + f.name);
+    if (f.data.length > MAX_ZIP32_U32) throw new Error('ZIP 单条目体积超过标准 ZIP 上限（4GB）: ' + f.name);
     const crc = util.crc32(f.data);
     let data = f.data;
     let method = 0;
@@ -434,6 +448,7 @@
         method = 8;
       }
     }
+    if (data.length > MAX_ZIP32_U32) throw new Error('ZIP 单条目压缩体积超过标准 ZIP 上限（4GB）: ' + f.name);
     const local = new Uint8Array(30 + nameBytes.length);
     const dv = new DataView(local.buffer);
     dv.setUint32(0, 0x04034b50, true);
@@ -467,9 +482,12 @@
   }
 
   function finalizeZip(chunks, central, offset) {
+    if (central.length > MAX_ZIP32_ENTRIES) throw new Error('ZIP 条目数量超过标准 ZIP 上限（65535）');
     const cdStart = offset;
+    if (cdStart > MAX_ZIP32_U32) throw new Error('ZIP 文件体积超过标准 ZIP 上限（4GB），无法写入中央目录');
     let cdSize = 0;
     for (const c of central) { chunks.push(c); cdSize += c.length; }
+    if (cdSize > MAX_ZIP32_U32) throw new Error('ZIP 中央目录体积超过标准 ZIP 上限（4GB）');
     const eocd = new Uint8Array(22);
     const ev = new DataView(eocd.buffer);
     ev.setUint32(0, 0x06054b50, true);
@@ -483,6 +501,7 @@
 
   /* Write zip: files: [{name, data: Uint8Array}] */
   function write(files) {
+    if (files.length > MAX_ZIP32_ENTRIES) throw new Error('ZIP 条目数量超过标准 ZIP 上限（65535）');
     const chunks = [];
     const central = [];
     let offset = 0;
@@ -492,6 +511,7 @@
       chunks.push(e.local, e.data);
       central.push(e.cen);
       offset += e.size;
+      if (offset > MAX_ZIP32_U32) throw new Error('ZIP 文件体积超过标准 ZIP 上限（4GB）');
     }
     return finalizeZip(chunks, central, offset);
   }
@@ -499,6 +519,7 @@
   /* 【第304轮】可取消的异步 ZIP 写出：与 write(files) 共用 makeZipEntry/finalizeZip，
      逐字节输出完全一致；每若干条目或大条目让出主线程并检查 shouldAbort，避免大包写容器卡死取消按钮。 */
   async function writeAsync(files, hooks) {
+    if (files.length > MAX_ZIP32_ENTRIES) throw new Error('ZIP 条目数量超过标准 ZIP 上限（65535）');
     hooks = hooks || {};
     const tick = hooks.yieldTick || function () { return new Promise(function (r) { setTimeout(r, 0); }); };
     const chunks = [];
@@ -524,6 +545,7 @@
       chunks.push(e.local, e.data);
       central.push(e.cen);
       offset += e.size;
+      if (offset > MAX_ZIP32_U32) throw new Error('ZIP 文件体积超过标准 ZIP 上限（4GB）');
     }
     if (hooks.shouldAbort && hooks.shouldAbort()) {
       const err = new Error('已取消');
@@ -538,15 +560,21 @@
      after each entry, create_version 45 in the central directory and the brush uuid
      as the archive comment. */
   function writeGopaint(files, comment) {
+    if (files.length > MAX_ZIP32_ENTRIES) throw new Error('ZIP 条目数量超过标准 ZIP 上限（65535）');
     const chunks = [];
     const central = [];
     let offset = 0;
     const now = dosDateTime(new Date());
     const commentBytes = util.utf8Encode(comment || '');
+    if (commentBytes.length > MAX_ZIP32_ENTRIES) throw new Error('ZIP 注释长度超过标准 ZIP 上限（65535 字节）');
     for (const f of files) {
+      if (offset > MAX_ZIP32_U32) throw new Error('ZIP 偏移超过标准 ZIP 上限（4GB），无法写入');
       const nameBytes = util.utf8Encode(f.name);
+      if (nameBytes.length > MAX_ZIP32_ENTRIES) throw new Error('ZIP 条目文件名过长（超过 65535 字节）: ' + f.name);
+      if (f.data.length > MAX_ZIP32_U32) throw new Error('ZIP 单条目体积超过标准 ZIP 上限（4GB）: ' + f.name);
       const crc = util.crc32(f.data);
       const data = zlib.deflateRaw(f.data, isPrecompressed(f.data) ? 1 : 3);
+      if (data.length > MAX_ZIP32_U32) throw new Error('ZIP 单条目压缩体积超过标准 ZIP 上限（4GB）: ' + f.name);
       const local = new Uint8Array(30 + nameBytes.length);
       const dv = new DataView(local.buffer);
       dv.setUint32(0, 0x04034b50, true);
@@ -585,10 +613,12 @@
       cen.set(nameBytes, 46);
       central.push(cen);
       offset += local.length + data.length + desc.length;
+      if (offset > MAX_ZIP32_U32) throw new Error('ZIP 文件体积超过标准 ZIP 上限（4GB）');
     }
     const cdStart = offset;
     let cdSize = 0;
     for (const c of central) { chunks.push(c); cdSize += c.length; }
+    if (cdSize > MAX_ZIP32_U32) throw new Error('ZIP 中央目录体积超过标准 ZIP 上限（4GB）');
     const eocd = new Uint8Array(22 + commentBytes.length);
     const ev = new DataView(eocd.buffer);
     ev.setUint32(0, 0x06054b50, true);

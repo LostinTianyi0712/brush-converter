@@ -146,8 +146,10 @@
         pressureOpacity: pAlphaExplicit
           ? String(e.pAlpha).toLowerCase() === 'true'
           : !!(bsOpacityParam && bsOpacityParam.def > 0),
+        ...(String(e.iriNuki).toLowerCase() === 'true' ? { taperOn: true } : {}),
+        ...(String(e.type || '').toLowerCase() === 'eraser' ? { eraser: true } : {}),
         _medibangBs: bs || undefined,
-        hardness: 1,
+        hardness: type === 'eraser' && String(e.pEdge).toLowerCase() === 'true' ? 0 : 1,
         angle: 0,
         roundness: 100,
         /* Brush2.ini 的位图是笔尖/图章本身，不是颗粒纹理层；标成 true 会让
@@ -212,6 +214,7 @@
      过去这些键全部写常量，且 .bs 脚本从不写回——程序笔刷被降级成位图后脚本整份丢失
      （实测 21/37 失真）。 */
   const COMPUTED_KEYS = ['index', 'name', 'type', 'width', 'min', 'opacity', 'pSize', 'pAlpha', 'bitmapFile', 'script'];
+  const NUMERIC_KEYS = new Set(['width', 'min', 'opacity', 'option', 'option2', 'option3', 'option4', 'option5', 'group', 'cloudId']);
   /* 只在「源条目没有这个键」时使用的默认值（与旧实现的常量一致） */
   const KEY_DEFAULTS_BITMAP = { group: '-1', cloudUuid: '', option: '5', option2: '0', option3: '50', option4: '0', option5: '1' };
   const KEY_DEFAULTS_PROGRAM = { group: '-1', cloudUuid: '', option: '0', option2: '3' };
@@ -267,7 +270,7 @@
       const srcType = srcEntry && srcEntry.type || null;
       // These native engines already have exact Brush2.ini identifiers. A
       // synthesized preview must not convert e.g. water/eraser to bitmap.
-      const isBitmap = srcType ? /^bitmap/i.test(srcType) : !!(tip && tip.rgba);
+      const isBitmap = srcType ? /^bitmap/i.test(srcType) : (b.eraser === true ? false : !!(tip && tip.rgba));
       const origWidth = srcEntry ? Math.max(1, Math.min(5000, num(srcEntry.width, 10))) : null;
       const keepWidth = srcEntry && origWidth === b.sizePx;
       const keepOpacity = srcEntry && opacity === Math.max(0, Math.min(1, num(srcEntry.opacity, 1)));
@@ -276,21 +279,42 @@
       const written = Object.create(null);
       const put = function (k, v) {
         written[k] = true;
-        /* 数值相同就沿用源里的写法（"1.0" 不写成 "1"）：文本级 diff 也归零 */
-        if (srcEntry && srcEntry[k] !== undefined) {
-          const was = Number(srcEntry[k]), now = Number(v);
-          if (isFinite(was) && isFinite(now) && was === now) { sec.push(k + '=' + srcEntry[k]); return; }
+        const sv = String(v);
+        /* 仅对数值键且新旧值均非空字符串时比较数字复用原格式（如 "1.0" 不改写成 "1"），
+           字符串键（如 name）禁止走 Number() 避免 "01"→"1" 被误回退。 */
+        if (NUMERIC_KEYS.has(k) && srcEntry && srcEntry[k] !== undefined) {
+          const oldStr = String(srcEntry[k]).trim();
+          const newStr = sv.trim();
+          if (oldStr !== '' && newStr !== '') {
+            const was = Number(oldStr), now = Number(newStr);
+            if (Number.isFinite(was) && Number.isFinite(now) && was === now) { sec.push(k + '=' + srcEntry[k]); return; }
+          }
         }
-        sec.push(k + '=' + v);
+        sec.push(k + '=' + sv);
       };
       lines.push('[' + idx + ']');
       put('name', name);
-      put('type', srcType || (isBitmap ? 'bitmap' : 'program'));
+      const type = srcType || (b.eraser === true && !isBitmap ? 'eraser' : (isBitmap ? 'bitmap' : 'program'));
+      put('type', type);
+      if (type.toLowerCase() === 'eraser') {
+        // MediBang 29.1 erases with a round tip. pEdge switches between two edge profiles.
+        const soft = Number.isFinite(b.hardness) && b.hardness < 0.5;
+        if (!srcEntry || (Number.isFinite(b.hardness) && soft !== (String(srcEntry.pEdge).toLowerCase() === 'true')))
+          put('pEdge', soft ? 'true' : 'false');
+        if (!srcEntry && (b.tip?.rgba || (Number.isFinite(b.roundness) && b.roundness !== 100)))
+          warnings.push(name + '：MediBang 橡皮仅保留软硬圆头，无法保留自定义形状和位图间距。');
+      }
       put('width', keepWidth && srcEntry.width !== undefined ? srcEntry.width : String(exportWidth(b.sizePx, 30, warnings)));
       put('min', min);
       put('opacity', keepOpacity && srcEntry.opacity !== undefined ? srcEntry.opacity : unitText(opacity, 1));
-      put('pSize', (b.pressureSize === undefined ? b.pressure : b.pressureSize) ? 'true' : 'false');
-      put('pAlpha', b.pressureOpacity ? 'true' : 'false');
+      const pressureOff = opts.pressure === false || (opts.pressure === undefined && opts.pressureMode === 'off');
+      put('pSize', !pressureOff && (b.pressureSize === undefined ? b.pressure : b.pressureSize) ? 'true' : 'false');
+      put('pAlpha', !pressureOff && b.pressureOpacity ? 'true' : 'false');
+      if (!srcEntry) {
+        if (b.taperOn === true) put('iriNuki', 'true');
+      } else if (typeof b.taperOn === 'boolean' && b.taperOn !== (String(srcEntry.iriNuki).toLowerCase() === 'true')) {
+        put('iriNuki', b.taperOn ? 'true' : 'false');
+      }
       if (isBitmap && (!srcType || /^bitmap$/i.test(srcType))) {
         const override = Number.isFinite(opts.spacingOverride) && opts.spacingOverride > 0;
         if (!srcEntry || override || (Number.isFinite(b.spacingPct) && b.spacingPct !== bitmapSpacing(srcEntry)))
@@ -310,7 +334,12 @@
         reserve('brush_bitmap/' + file);
         put('bitmapFile', file);
         if (b._medibangBitmap && b._medibangTipState === util.brushFingerprint({ tip })) {
-          images.push({ name: 'brush_bitmap/' + file, data: new Uint8Array(b._medibangBitmap) });
+          // An unchanged tip may still have a flow edit. Attenuate the
+          // original bitmap so its RGB survives the preview's mask conversion.
+          const editFlow = /^bitmap$/i.test(srcType) && Number.isFinite(b.flowPct) && b.flowPct < 1;
+          const data = editFlow ? encodeBitmap(b, {...tip, rgba:png.decode(b._medibangBitmap).rgba})
+            : new Uint8Array(b._medibangBitmap);
+          images.push({ name: 'brush_bitmap/' + file, data });
         } else if (tip && tip.rgba && (!srcType || b._medibangBitmap)) {
           images.push({ name: 'brush_bitmap/' + file, data: !srcType || /^bitmap$/i.test(srcType)
             ? encodeBitmap(b, tip) : png.encode(tip.w, tip.h, tip.rgba) });
@@ -330,9 +359,13 @@
         images.push({ name: 'brush_script/' + file, data: new Uint8Array(srcScript) });
       } else if (srcEntry && srcEntry.script) {
         const missingScript = sanitizeFile(srcEntry.script);
-        if (missingScript) reserve('brush_script/' + missingScript);
-        put('script', missingScript);
-        warnings.push(name + '：MediBang 原笔刷缺少 .bs 脚本，只保留原类型和脚本引用。');
+        if (missingScript) {
+          reserve('brush_script/' + missingScript);
+          put('script', missingScript);
+          warnings.push(name + '：MediBang 原笔刷缺少 .bs 脚本，只保留原类型和脚本引用。');
+        } else {
+          warnings.push(name + '：MediBang 原笔刷缺少 .bs 脚本且原脚本名无效，已跳过脚本引用。');
+        }
       }
       /* 源条目的其余键：先按源里的原始顺序带回，再补齐缺失的默认值 */
       const defaults = srcEntry ? {} : isBitmap ? KEY_DEFAULTS_BITMAP : KEY_DEFAULTS_PROGRAM;

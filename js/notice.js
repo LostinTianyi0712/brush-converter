@@ -17,27 +17,79 @@
       '输入支持 Photoshop ABR / TPL、Procreate、画世界Pro、优动漫 SUT / MTD、天生会画、Krita、GIMP、MyPaint、Painter 等格式；ZIP 会自动解包。<br>' +
       '下载受浏览器限制时，可在结果列表逐个保存，或使用「分享保存」。' +
       '</div>' +
-      '<div class="modal-thanks">特别感谢：<a href="https://github.com/tohsakarat/Brush-Converter" target="_blank" rel="noopener">tohsakarat / Brush-Converter</a>（提供了 PS6 文件格式规范与 ABR 参数解析参考，本项目仅参考其公开规范与思路，未使用其代码）</div>' +
+      '<div class="modal-extra" data-notice-extra>' +
+        '<div class="modal-extra-tools">' +
+          '<button type="button" class="btn ghost" data-notice-action="glossary">名词解释</button>' +
+          '<button type="button" class="btn ghost" data-notice-action="log">导出日志</button>' +
+        '</div>' +
+        '<div class="modal-extra-legal" data-notice-legal></div>' +
+      '</div>' +
       '<div class="modal-note">此公告仅在第一次打开时显示，之后可在页面底部点「公告」再次查看。</div>' +
       '<div class="modal-actions"><button type="button" data-close>我知道了</button></div>';
   }
+  function attachNoticeExtras(card) {
+    var legal = card && typeof card.querySelector === 'function' ? card.querySelector('[data-notice-legal]') : null;
+    if (legal && typeof document.getElementById === 'function' && typeof document.createElement === 'function') {
+      [
+        ['mitLicense', 'MITNC-1.1 协议'],
+        ['thirdPartyLicense', '第三方声明与素材说明']
+      ].forEach(function (pair) {
+        var src = document.getElementById(pair[0]);
+        if (!src) return;
+        var details = document.createElement('details');
+        details.className = 'license-notice';
+        var summary = document.createElement('summary');
+        summary.textContent = pair[1];
+        var pre = document.createElement('pre');
+        pre.tabIndex = 0;
+        pre.textContent = src.textContent;
+        details.appendChild(summary);
+        details.appendChild(pre);
+        legal.appendChild(details);
+      });
+    }
+    if (card && typeof card.addEventListener === 'function') {
+      card.addEventListener('click', function (e) {
+        var btn = e && e.target && typeof e.target.closest === 'function' ? e.target.closest('[data-notice-action]') : null;
+        if (!btn) return;
+        var act = btn.getAttribute('data-notice-action');
+        var target = document.getElementById(act === 'glossary' ? 'btnGlossary' : 'btnLog');
+        if (target && !target.disabled && typeof target.click === 'function') target.click();
+      });
+    }
+  }
   function show() {
     var old = document.querySelector('.modal-backdrop');
-    if (old) old.remove();
+    if (old) { if (typeof old._closeModal === 'function') old._closeModal(); else old.remove(); }
     var back = document.createElement('div');
     back.className = 'modal-backdrop';
     var card = document.createElement('div');
     card.className = 'modal-card';
     card.innerHTML = html();
+    attachNoticeExtras(card);
     const quark = window.BCApp?.updateUi?.PAN_URLS?.quark;
     if (quark) card.querySelector('[data-quark-download]').href = quark;
     back.appendChild(card);
     document.body.appendChild(back);
-    back.addEventListener('click', function (e) {
-      if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) {
-        try { localStorage.setItem(KEY, '1'); } catch (err) { /* ignore */ }
-        back.remove();
+    var closed = false;
+    function onKey(e) {
+      if (back.isConnected === false) { close(); return; }
+      if (e && e.key === 'Escape') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        close();
       }
+    }
+    function close() {
+      if (closed) return;
+      closed = true;
+      if (typeof document.removeEventListener === 'function') document.removeEventListener('keydown', onKey);
+      try { localStorage.setItem(KEY, '1'); } catch (err) { /* ignore */ }
+      back.remove();
+    }
+    back._closeModal = close;
+    if (typeof document.addEventListener === 'function') document.addEventListener('keydown', onKey);
+    back.addEventListener('click', function (e) {
+      if (e.target === back || (e.target && e.target.hasAttribute('data-close'))) close();
     });
   }
   function init() {

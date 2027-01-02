@@ -44,25 +44,38 @@
       let info = marker & 0x0f;
       let p = off + 1;
       let obj;
-      function readLength() {
-        if (info !== 0x0f) return info;
-        const m = bytes[p]; p++;
-        const n = 1 << (m & 0x0f);
-        const v = readUint(bytes, p, n);
-        p += n;
-        return v;
-      }
       /* 第201轮（第189轮审查 P2-#14）：长度字段来自文件，先核对剩余字节够不够，再按长度循环/分配。
          以前 UTF-16 字符串或数组声明 2^32 个元素会直接跑满循环直到 OOM。 */
       function needBytes(n) {
         if (!(n >= 0) || p + n > bytes.length) throw new Error('plist 长度越界：对象 ' + idx + ' 声明 ' + n + ' 字节，文件只剩 ' + Math.max(0, bytes.length - p));
       }
+      function readLength() {
+        if (info !== 0x0f) return info;
+        needBytes(1);
+        const m = bytes[p]; p++;
+        if ((m >> 4) !== 1) throw new Error('plist 长度编码异常');
+        const exp = m & 0x0f;
+        if (exp > 3) throw new Error('plist 长度字节宽异常');
+        const n = 1 << exp;
+        needBytes(n);
+        const v = readUint(bytes, p, n);
+        p += n;
+        return v;
+      }
       switch (type) {
         case 0x0: obj = info === 0x08 ? false : info === 0x09 ? true : null; break;
-        case 0x1: obj = readSint(bytes, p, 1 << info); break;
-        case 0x2: {
+        case 0x1: {
+          if (info > 4) throw new Error('plist 整数字节宽异常');
           const n = 1 << info;
-          const dv = new DataView(bytes.buffer, bytes.byteOffset + p, Math.min(n, 8));
+          needBytes(n);
+          obj = readSint(bytes, p, n);
+          break;
+        }
+        case 0x2: {
+          if (info !== 2 && info !== 3) throw new Error('plist 浮点字节宽异常');
+          const n = 1 << info;
+          needBytes(n);
+          const dv = new DataView(bytes.buffer, bytes.byteOffset + p, n);
           if (n === 4) {
             const f32 = dv.getFloat32(0, false);
             const dec = Number(f32.toPrecision(7));
@@ -73,6 +86,8 @@
           break;
         }
         case 0x3: {
+          if (info !== 3) throw new Error('plist 日期字节宽异常');
+          needBytes(8);
           const dv = new DataView(bytes.buffer, bytes.byteOffset + p, 8);
           obj = new Date((dv.getFloat64(0, false) + 978307200) * 1000);
           break;
@@ -87,7 +102,13 @@
           obj = s;
           break;
         }
-        case 0x8: obj = { $uid: readUint(bytes, p, info + 1) }; break;
+        case 0x8: {
+          const n = info + 1;
+          if (n > 8) throw new Error('plist UID 字节宽异常');
+          needBytes(n);
+          obj = { $uid: readUint(bytes, p, n) };
+          break;
+        }
         case 0xa:
         case 0xb:
         case 0xc: {
@@ -132,9 +153,13 @@
       if (i < 0 || i >= arr.length) throw new Error('plist UID 越界: ' + i);
       return readObject(arr[i], 0);
     }
-    /* 【第196轮】resolve 的结果缓存：uid → 已展开的值；resolving 用于检测环。 */
+    /* 【第196轮】resolve 的结果缓存：uid → 已展开的值；resolving 用于检测环。
+       同时为直接共享的 $array / $dict 节点提供基于对象引用的 WeakMap 记忆化与 WeakSet 环断开，
+       彻底消除共享 DAG 指数爆炸与直接对象环。 */
     const resolveMemo = new Map();
     const resolving = new Set();
+    const nodeMemo = new WeakMap();
+    const nodeResolving = new WeakSet();
     function resolve(v, depth, stack) {
       if (depth > MAX_DEPTH) return null;
       if (v === null || v === undefined) return v;
@@ -155,25 +180,41 @@
         return r;
       }
       if (v.$array) {
+        if (nodeMemo.has(v)) return nodeMemo.get(v);
+        if (nodeResolving.has(v)) return null;
+        nodeResolving.add(v);
         const out = [];
-        for (const r of v.$array) out.push(resolve(readObject(r, depth + 1), depth + 1, stack));
+        try {
+          for (const r of v.$array) out.push(resolve(readObject(r, depth + 1), depth + 1, stack));
+        } finally {
+          nodeResolving.delete(v);
+        }
+        nodeMemo.set(v, out);
         return out;
       }
       if (v.$dict) {
+        if (nodeMemo.has(v)) return nodeMemo.get(v);
+        if (nodeResolving.has(v)) return null;
+        nodeResolving.add(v);
         const out = {};
-        for (const [kRef, vRef] of v.$dict) {
-          const key = rawKey(kRef);
-          if (key === null || key === '$class') continue;
-          out[key] = resolve(readObject(vRef, depth + 1), depth + 1, stack);
+        try {
+          for (const [kRef, vRef] of v.$dict) {
+            const key = rawKey(kRef);
+            if (key === null || key === '$class') continue;
+            out[key] = resolve(readObject(vRef, depth + 1), depth + 1, stack);
+          }
+          // resolve archived class name if present
+          const classRef = rawGet(v, '$class');
+          if (classRef !== undefined) {
+            let cls = readObject(classRef, 0);
+            if (cls && cls.$uid !== undefined) cls = objAt(cls.$uid);
+            const cn = rawGet(cls, '$classname');
+            if (cn !== undefined) out.__class = resolve(readObject(cn, 0), 0, stack);
+          }
+        } finally {
+          nodeResolving.delete(v);
         }
-        // resolve archived class name if present
-        const classRef = rawGet(v, '$class');
-        if (classRef !== undefined) {
-          let cls = readObject(classRef, 0);
-          if (cls && cls.$uid !== undefined) cls = objAt(cls.$uid);
-          const cn = rawGet(cls, '$classname');
-          if (cn !== undefined) out.__class = resolve(readObject(cn, 0), 0, stack);
-        }
+        nodeMemo.set(v, out);
         return out;
       }
       return v;

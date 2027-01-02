@@ -19,6 +19,7 @@
   const util = isNode ? require('./util.js') : root.BC.util;
   const zip = isNode ? require('./zip.js') : root.BC.zip;
   const png = isNode ? require('./png.js') : root.BC.png;
+  const ir = isNode ? require('./ir.js') : root.BC.ir;
 
   /* 第206轮 R204-01：天生会画 grainScale → 纹理平铺边长（画布像素）的实测系数，见 parseOne 注释。
      与 gobrushWrite.js 同名常量保持一致（test/halftone_texture206_test.js 锁定）。 */
@@ -208,14 +209,20 @@
 
   /* brush name lives in the flag 0xB0 parameter block, sub-record tag 2 */
   function nameFromInfo(info) {
-    info = infoBlock(info, 0xb0);
-    // scan for a sub-record [tag 0x02][flag 0xB0][u32 len][UTF-8 name]
-    const limit = Math.min(info.length - 6, 2 * 1024 * 1024);
+    const tags = extractParamTags(info);
+    if (tags[2] && tags[2].length) {
+      const s = readTlvString(tags[2]).trim();
+      if (s && !/^[0-9a-f\-]{20,}$/i.test(s)) return s;
+    }
+    // 仅在缺失且确为规范 0xB0 块时扫描，避免退回整份 info 扫进 PNG 像素出乱码
+    const block = recordWalkPayload(info, 0xb0) || paramBlockPayload(info);
+    if (!block) return '';
+    const limit = Math.min(block.length - 6, 2 * 1024 * 1024);
     for (let i = 0; i < limit; i++) {
-      if (info[i] !== 0x02 || info[i + 1] !== 0xB0) continue;
-      const len = le32(info, i + 2);
-      if (!len || len > 256 || i + 6 + len > info.length) continue;
-      const s = readTlvString(info.subarray(i + 6, i + 6 + len)).trim();
+      if (block[i] !== 0x02 || block[i + 1] !== 0xB0) continue;
+      const len = le32(block, i + 2);
+      if (!len || len > 256 || i + 6 + len > block.length) continue;
+      const s = readTlvString(block.subarray(i + 6, i + 6 + len)).trim();
       if (s && !/^[0-9a-f\-]{20,}$/i.test(s)) return s;
     }
     return '';
@@ -233,6 +240,59 @@
     return extractProps(info).values;
   }
 
+  // Shape > Scatter sets the angular range. Stroke > Jitter moves the
+  // centre independently, with a quadratic response (MatePad, 40px disc:
+  // 0, 25, 50, 100 give footprints about 40, 49, 76, 196px). Native
+  // editing still uses the two slider values. Project only at export.
+  function scatterForExport(b, opts) {
+    if (b?.source !== 'gopaint' || opts?.fidelity === false ||
+        b.dualOn || b.dualSubBrush ||
+        !b.gopaintPropBlock || !b.gopaintPropBase || b.gopaintProps?.shapeRandomized !== 0) return;
+    const p=b.gopaintProps, m=b.gopaintPropMeta, base=b.gopaintPropBase;
+    const angle=p.shapeScatter, jitter=p.strokeJitter;
+    const axis=(a,g)=>a?.type==='VALUE' && a.group===g && a.min===0 && a.max===200;
+    if (!axis(m?.shapeScatter,'shapeAction') || !axis(m?.strokeJitter,'strokeProperties') ||
+        !Number.isInteger(angle) || angle<0 || angle>100 || !Number.isInteger(jitter) ||
+        jitter<0 || jitter>200 || (!angle && !jitter) || angle!==base.scatterPct ||
+        jitter!==base.jitterPct) return;
+    const edited=b.angleJitterDeg!==base.angleJitterDeg;
+    if (edited && !Number.isFinite(b.angleJitterDeg)) return;
+    const angleJitterDeg=edited ? b.angleJitterDeg : angle*1.8;
+    // Changing the number of dabs or the position must not disable the
+    // angular axis. An explicit scatter radius is already in target units.
+    if (b.scatterPct!==base.scatterPct || b.scatterOn!==base.scatterOn)
+      return {angleJitterDeg};
+    const shift=b.jitterPct;
+    if (!Number.isFinite(shift) || shift<0 || shift>200) return {angleJitterDeg};
+    return {angleJitterDeg,scatterOn:shift>0,scatterPct:195*(shift/100)**2,
+      scatterBothAxes:shift>0 && (jitter===0 || b.scatterBothAxes!==false)};
+  }
+
+  // Native editing uses the slider itself. Other formats instead take the
+  // step as a percentage of diameter. The 100px and 120px MatePad checks
+  // agree on the sparse range. Dense strokes and scatter have separate floors.
+  const STAMP_MAX_STEP = 259.25;
+  function stampDistancePct(b, opts) {
+    if (b.source !== 'gopaint' || opts?.fidelity === false || opts?.spacingOverride > 0 ||
+        b.dualOn || b.dualSubBrush || b.scatterOn || b.scatterCount > 1 || b.gopaintProps?.strokeJitter ||
+        !b.gopaintPropBlock || !b.tip) return;
+    const meta = b.gopaintPropMeta?.strokeSpacing, s = b.gopaintProps?.strokeSpacing;
+    if (meta?.type !== 'VALUE' || meta.group !== 'strokeProperties' || meta.min !== 0 || meta.max !== 100 ||
+        !Number.isInteger(s) || s < 30 || s > 100 || s !== b.gopaintPropBase?.spacingPct ||
+        s !== b.spacingPct) return;
+    const step = STAMP_MAX_STEP * (s / 100) ** 2;
+    if (step * b.sizePx >= 1000) {
+      // The slider is quadratic in the diameter but the rasterizer adds
+      // about 0.4 px until the top quarter of the slider. The offset
+      // disappears at 100. Tested on 80/84/100/120 px straight stamps,
+      // including noninteger diameters read back from the toolbar.
+      const pixels = Math.round(b.sizePx);
+      if (pixels >= 80 && pixels <= 120)
+        return step + 40 * Math.min(1, (100 - s) / 25) / b.sizePx;
+      return step;
+    }
+  }
+
   // 华为把最小间距定义为连续笔触。仅接受原生 VALUE 的实际 0；
   // 旧文件缺失字段或刻度未知时，仍走历史回退，不拿解析器的默认 0 当实值。
   function spacingFromProps(records) {
@@ -243,7 +303,7 @@
     return value >= 1 && value <= 1000 ? value : 25;
   }
 
-  function extractParams(info) {
+  function extractParams(info, primary) {
     const fullInfo = info;
     info = infoBlock(info, 0xb0);
     const out = { size: 0, opacity: undefined, flow: undefined, scatter: 0 };
@@ -268,13 +328,21 @@
       }
     }
     const props = extractPropValues(fullInfo);
-    if (props.propertiesMaxAlpha !== undefined) out.opacity = props.propertiesMaxAlpha;
+    // At a 100% upper bound, the primary toolbar value is linear. Do
+    // not discard an explicit zero, or infer this for a secondary brush.
+    const toolbarAlpha = primary && props.propertiesMaxAlpha === 100 &&
+      out.opacity >= 0 && out.opacity <= 100;
+    if (toolbarAlpha) {
+      const low = Math.max(0, Math.min(100, props.propertiesMinAlpha ?? 0));
+      out.opacity = low + (100 - low) * out.opacity / 100;
+    } else if (props.propertiesMaxAlpha !== undefined) out.opacity = props.propertiesMaxAlpha;
     // tag5 is a percentage between the current minimum and maximum bounds.
     if (props.shapeScatter !== undefined) out.scatter = props.shapeScatter;
     // 线条→抖动 / 掉落：原生样本（楷书）分别是 64%/19%，之前完全没读，重建时会丢成 0
     if (props.strokeJitter !== undefined) out.jitter = Math.max(0, Math.min(200, props.strokeJitter));
     if (props.strokeFallOff !== undefined) out.falloff = Math.max(0, Math.min(100, props.strokeFallOff));
     if (props.grainDepth !== undefined) out.textureDepth = props.grainDepth / 100;
+    if (props.grainMode === 1 && props.grainUsingPaperScale === 0) out.fixedGrain = true;
     // 第206轮 R204-01：纹理「比例」当前值（原生 0x18）。楷书样本 15、模板 25；MatePad 实测 5/25/50 三档。
     if (props.grainScale !== undefined && props.grainScale > 0 && props.grainScale <= 1000) out.grainScale = props.grainScale;
     if (props.renderingFlow !== undefined) out.flowPct = Math.max(0, Math.min(1, props.renderingFlow / 100));
@@ -286,7 +354,8 @@
     const effectiveSize = out.minSizePct + (maxSize - out.minSizePct) * out.size / 100;
     if (effectiveSize > 0) out.minSizeRatio = Math.max(0, Math.min(1, out.minSizePct / effectiveSize));
     // 最小不透明度是独立属性，不能被无关的 propertiesMaxSize 门控吞掉
-    if (props.propertiesMinAlpha !== undefined && props.propertiesMaxAlpha > 0) out.minOpacityRatio = Math.max(0, Math.min(1, props.propertiesMinAlpha / props.propertiesMaxAlpha));
+    const alphaRef = toolbarAlpha ? out.opacity : props.propertiesMaxAlpha;
+    if (props.propertiesMinAlpha !== undefined && alphaRef > 0) out.minOpacityRatio = Math.max(0, Math.min(1, props.propertiesMinAlpha / alphaRef));
     
     /* 【第409轮（作者：Lead）】GoPaint 的属性名是明文 key（真样本 119 个），此前只有 12 个映射到
        统一模型，其余靠 propRawBlock 整块透传 —— BRU↔GoPaint 往返不丢字节，但 ABR/Procreate→GoPaint
@@ -311,6 +380,18 @@
       const v = Number(props.pencilTiltAlpha);
       if (Number.isFinite(v)) out.tiltOpacityDyn = Math.max(0, Math.min(1, v / 100));
     }
+    if (props.pencilTiltGradient !== undefined) {
+      const v = Number(props.pencilTiltGradient);
+      if (Number.isFinite(v)) out.tiltGradationDyn = Math.max(0, Math.min(1, v / 100));
+    }
+    if (props.pencilTiltBleed !== undefined) {
+      const v = Number(props.pencilTiltBleed);
+      if (Number.isFinite(v)) out.tiltSpreadDyn = Math.max(0, Math.min(1, v / 100));
+    }
+    if (props.pencilTiltAngle !== undefined) {
+      const v = Number(props.pencilTiltAngle);
+      if (Number.isFinite(v)) out.tiltAngleDeg = Math.max(0, Math.min(90, v));
+    }
     if (props.dynamicsSpeedSize !== undefined) {
       const v = Number(props.dynamicsSpeedSize);
       out.speedSizePct = v;
@@ -326,6 +407,17 @@
       if (Number.isFinite(v) && v >= 0) out.speedOpacityDyn = Math.max(0, Math.min(1, v / 100));
     }
     if (props.shapeRoundnessJitter !== undefined) out.roundnessJitterPct = Math.max(0, Math.min(100, Number(props.shapeRoundnessJitter)));
+    if (props.shapePressureRoundness !== undefined) {
+      const rv = Number(props.shapePressureRoundness);
+      if (Number.isFinite(rv) && Math.abs(rv) > 0) {
+        out.dynamicsControlRoundness = 2;
+        out.minRoundnessRatio = Math.max(0, Math.min(1, 1 - Math.abs(rv) / 100));
+      }
+    }
+    if (props.shapeTiltRoundness !== undefined) {
+      const tv = Number(props.shapeTiltRoundness);
+      if (Number.isFinite(tv)) out.tiltRoundnessDyn = Math.max(0, Math.min(1, Math.abs(tv) / 100));
+    }
     if (props.grainBrightness !== undefined) out.textureBrightness = Number(props.grainBrightness);
     if (props.grainContrast !== undefined) out.textureContrast = Number(props.grainContrast);
     if (props.grainDepthMin !== undefined) out.grainDepthMinimum = Math.max(0, Math.min(1, Number(props.grainDepthMin) / 100));
@@ -541,6 +633,7 @@
       warnings.push(label + '：方位、侧旋或部分/反向旋转只在原格式保留，跨格式不当作完整路径跟随。');
     return {
       angle, roundness, dynamicsControlAngle: follows ? 6 : undefined, bruRotationMode: follows ? 1 : 0,
+      shapeAzimuth: raw.shapeAzimuth === 1 ? true : undefined,
       // GoPaint 标签与统一轴相反：shapeFlipY=水平翻转=flipX；shapeFlipX=垂直翻转=flipY。
       flipX: !!Number(raw.shapeFlipY), flipY: !!Number(raw.shapeFlipX)
     };
@@ -549,7 +642,11 @@
   // 平铺周期以画布像素计；主、副笔的比例要分别除以各自的纹理图宽度。
   // 真机标定 5/25/50 → 14.4/360/1440 px（300dpi），并非 7/180/720 的半周期。
   function grainFields(params, grain) {
+    // Same 2048px grain at 50: a 16-repeat tile measured 90px in
+    // rolling mode and 156.25px in fixed mode (MatePad, r832).
+    const k = params.fixedGrain ? 1 : GOPAINT_TILE_K;
     return {
+      ...(params.fixedGrain && grain ? {textureCanvasSpace:true} : {}),
       hasTexture: (params.textureDepth || 0) > 0,
       textureDepth: params.textureDepth || 0,
       textureBrightness: params.textureBrightness,
@@ -559,8 +656,13 @@
       textureOffsetJitter: params.textureOffsetJitter,
       gopaintGrainScale: params.grainScale,
       textureScale: (grain && grain.w > 0 && params.grainScale > 0)
-        ? Math.round(GOPAINT_TILE_K * params.grainScale * params.grainScale / grain.w * 10000) / 10000 : undefined
+        ? Math.round(k * params.grainScale * params.grainScale / grain.w * 10000) / 10000 : undefined
     };
+  }
+
+  function linkedSubUuid(info) {
+    const tags = extractParamTags(info);
+    return tags[34] ? readTlvString(tags[34]).trim() : '';
   }
 
   function parseOne(bytes, fileName) {
@@ -571,7 +673,13 @@
     const infoFiles = [];
     for (const e of entries) {
       if (e.dir) continue;
-      const data = e.data();
+      let data;
+      try {
+        data = e.data();
+      } catch (err) {
+        warnings.push('天生会画条目 ' + e.name + ' 读取失败：' + (err && err.message || err));
+        continue;
+      }
       if (/^shape_.*\.png$/i.test(e.name)) {
         shape = decodePng(data);
         shapeUuid = e.name.replace(/^shape_/i, '').replace(/\.png$/i, '');
@@ -581,16 +689,25 @@
       } else if (/^snapshot_light_.*\.png$/i.test(e.name)) snapshot = snapshot || decodePng(data);
       else if (/^snapshot_.*\.png$/i.test(e.name)) snapshot = snapshot || decodePng(data);
       else if (/^brush_.*\.info$/i.test(e.name)) {
-        infoFiles.push({ uuid: e.name.replace(/^brush_/, '').replace(/\.info$/i, ''), data: data });
+        infoFiles.push({ uuid: e.name.replace(/^brush_/i, '').replace(/\.info$/i, ''), data: data });
       }
     }
     /* 双笔刷的 .gobrush 里有两条 brush_*.info：主笔刷一条、副笔刷「<名>-副」一条，
        而 shape/grain 资源只属于主笔刷。以前是「后出现的覆盖前面的」——读出来的是副笔刷的
        属性块（75 条，主笔刷 119 条），连笔刷名都变成「-副」。
-       现在按 shape（其次 grain）的 uuid 配对，配不上才退回第一条。 */
-    const picked = infoFiles.filter(function (x) { return x.uuid === shapeUuid; })[0] ||
-      infoFiles.filter(function (x) { return x.uuid === grainUuid; })[0] ||
-      infoFiles[0] || null;
+       现在按 shape（其次 grain）的 uuid 大小写不敏感配对；若无外层图命中且存在多份 .info，
+       再按 paramTags[34] 非空或 doubleBrushSwitch === 1 识别主笔，最后才退回第一条。 */
+    const shapeUuidLower = shapeUuid.toLowerCase();
+    const grainUuidLower = grainUuid.toLowerCase();
+    let picked = (shapeUuidLower && infoFiles.find(function (x) { return x.uuid.toLowerCase() === shapeUuidLower; })) ||
+      (grainUuidLower && infoFiles.find(function (x) { return x.uuid.toLowerCase() === grainUuidLower; })) ||
+      null;
+    if (!picked && infoFiles.length > 1) {
+      picked = infoFiles.find(function (x) { return !!linkedSubUuid(x.data); }) ||
+        infoFiles.find(function (x) { return extractProps(x.data).values.doubleBrushSwitch === 1; }) ||
+        null;
+    }
+    if (!picked) picked = infoFiles[0] || null;
     if (picked) { infoFile = picked.data; brushUuid = picked.uuid; }
     if (infoFile) {
       const resPngs = extractResourcePngs(infoFile);
@@ -606,7 +723,7 @@
     }
     let name = infoFile ? nameFromInfo(infoFile) : '';
     if (!name) name = (fileName || 'gobrush').replace(/\.[^.]+$/, '');
-    const params = infoFile ? extractParams(infoFile) : { size: 0 };
+    const params = infoFile ? extractParams(infoFile, true) : { size: 0 };
     const pressureCurves = infoFile ? extractPressureCurves(infoFile) : {global:null,parameters:{}};
     /* 属性/参数块的原始快照：写侧只能「透传它没有专门映射的属性」，没有这份快照就只能
        整块用模板（真实导出「调色刀」）的值覆盖掉源笔刷（原生样本 22~34/119 项被改）。 */
@@ -624,7 +741,7 @@
     const maxSizePct = params.maxSizePct > 0 ? params.maxSizePct : 262;
     const minSizePct = params.minSizePct || 0;
     const sizePx = params.size >= 0 && params.size <= 100
-      ? (minSizePct + (maxSizePct - minSizePct) * params.size / 100) * 2.3 : 100;
+      ? Math.max(1, (minSizePct + (maxSizePct - minSizePct) * params.size / 100) * 2.3) : 100;
     const spacingPct = spacingFromProps(props);
     let opacity = params.opacity === undefined ? 1 : Math.max(0, Math.min(1, params.opacity / 100));
     const brush = {
@@ -654,12 +771,18 @@
       sizeJitterPct: params.sizeJitterPct,
       opacityJitterPct: params.opacityJitterPct,
       roundnessJitterPct: params.roundnessJitterPct,
+      ...(params.dynamicsControlRoundness !== undefined ? { dynamicsControlRoundness: params.dynamicsControlRoundness } : {}),
+      ...(params.minRoundnessRatio !== undefined ? { minRoundnessRatio: params.minRoundnessRatio } : {}),
       speedSizePct: params.speedSizePct,
       speedOpacityPct: params.speedOpacityPct,
       speedSizeDyn: params.speedSizeDyn,
       speedOpacityDyn: params.speedOpacityDyn,
       tiltSizeDyn: params.tiltSizeDyn,
       tiltOpacityDyn: params.tiltOpacityDyn,
+      ...(params.tiltRoundnessDyn !== undefined ? { tiltRoundnessDyn: params.tiltRoundnessDyn } : {}),
+      tiltGradationDyn: params.tiltGradationDyn,
+      tiltSpreadDyn: params.tiltSpreadDyn,
+      tiltAngleDeg: params.tiltAngleDeg,
       smoothingStrength: params.smoothingStrength,
       wetEdgesOn: params.wetEdgesOn,
       wetEdgesAmount: params.wetEdgesAmount,
@@ -689,6 +812,15 @@
       scatterBothAxes: true,
       gopaintPressureCurve: pressureCurves.global || undefined,
       gopaintPressureCurves: pressureCurves.parameters,
+      pressureCurve: (function () {
+        const g = pressureCurves.global;
+        if (!Array.isArray(g) || g.length < 2) return undefined;
+        const linear = g.length === 2 && g[0].x === 0 && g[0].y === 0 && g[1].x === 255 && g[1].y === 255;
+        if (linear) return undefined;
+        return g.map(function (pt) {
+          return { x: Math.max(0, Math.min(1, Number(pt.x) / 255)), y: Math.max(0, Math.min(1, Number(pt.y) / 255)) };
+        });
+      })(),
       ...grainFields(params, grain),
       /* 属性块全量（119 条自描述记录）。写侧 gobrushWrite 用它做「只透传未知、不覆盖已知」：
          gopaintProps   = {属性 key: 0x18 当前值}
@@ -697,6 +829,18 @@
          gopaintParams  = {参数 tag: payload}
          gopaintPropBase= 写侧显式映射依赖的那几个字段在「刚解析完」时的值——写的时候拿它和
                           当前值比，就知道用户到底动没动这一项（不动就照抄源值，动了才按映射写）。 */
+      // R871. With moving grain +100 follows a horizontal, vertical or
+      // diagonal stroke. A fraction is not a fixed rotation in radians.
+      ...(props.values.grainMode === 0 && props.values.grainRotation === 100
+        ? {grainRotationFollow:true} : {}),
+      ...(Number.isFinite(props.values.grainRotation) ? {gopaintGrainRotation:props.values.grainRotation} : {}),
+      ...(props.values.propertiesPixelate === undefined ? {} : {gopaintPixelate:props.values.propertiesPixelate === 1}),
+      ...(props.values.propertiesPixelateGridOnPen === undefined ? {} :
+        {gopaintGridOnPen:props.values.propertiesPixelateGridOnPen === 1}),
+      ...(Number.isFinite(props.values.propertiesPixelateGridSpacing)
+        ? {gopaintGridSpacing:props.values.propertiesPixelateGridSpacing} : {}),
+      canvasBlendMode: ir.CANVAS_BLEND.fromAny(props.values.renderingBlendMode, 'gopaint'),
+      textureBlendMode: ir.goGrainName(props.values.grainBlendMode),
       gopaintProps: props.values,
       gopaintPropMeta: props.meta,
       gopaintPropCurves: props.curves,
@@ -728,12 +872,19 @@
         jitterSizePct: params.jitterSizePct,
         jitterOpacityPct: params.jitterOpacityPct,
         roundnessJitterPct: params.roundnessJitterPct,
+        ...(params.dynamicsControlRoundness !== undefined ? { dynamicsControlRoundness: params.dynamicsControlRoundness } : {}),
+        ...(params.minRoundnessRatio !== undefined ? { minRoundnessRatio: params.minRoundnessRatio } : {}),
         speedSizePct: params.speedSizePct,
         speedOpacityPct: params.speedOpacityPct,
         speedSizeDyn: params.speedSizeDyn,
         speedOpacityDyn: params.speedOpacityDyn,
         tiltSizeDyn: params.tiltSizeDyn,
         tiltOpacityDyn: params.tiltOpacityDyn,
+        ...(params.tiltRoundnessDyn !== undefined ? { tiltRoundnessDyn: params.tiltRoundnessDyn } : {}),
+        tiltGradationDyn: params.tiltGradationDyn,
+        tiltSpreadDyn: params.tiltSpreadDyn,
+        tiltAngleDeg: params.tiltAngleDeg,
+        shapeAzimuth: props.values.shapeAzimuth === 1 ? true : undefined,
         smoothingStrength: params.smoothingStrength,
         wetEdgesOn: params.wetEdgesOn,
         wetEdgesAmount: params.wetEdgesAmount,
@@ -761,8 +912,25 @@
       },
       source: 'gopaint'
     };
+    // A confirmed Shape > Scatter rotates the dab. Without Stroke >
+    // Jitter there is no displacement of the centre (MRDI-W10, 16.0.0.256).
+    // Keep the original slider in scatterPct for native editor round trips,
+    // but do not enable positional scattering on subsequent conversions.
+    const shapeAxis = props.meta.shapeScatter, positionAxis = props.meta.strokeJitter;
+    if (!params.dualOn && props.values.shapeRandomized === 0 &&
+        props.values.strokeJitter === 0 && params.scatter > 0 && params.scatter <= 100 &&
+        shapeAxis?.type === 'VALUE' && shapeAxis.group === 'shapeAction' &&
+        shapeAxis.min === 0 && shapeAxis.max === 200 &&
+        positionAxis?.type === 'VALUE' && positionAxis.group === 'strokeProperties' &&
+        positionAxis.min === 0 && positionAxis.max === 200) {
+      brush.angleJitterDeg = brush.gopaintPropBase.angleJitterDeg = params.scatter * 1.8;
+      brush.scatterOn = brush.gopaintPropBase.scatterOn = false;
+      brush.scatterBothAxes = false;
+    }
     if (params.dualOn && infoFiles.length >= 2) {
-      const subEntry = infoFiles.find(function (x) { return x !== picked; });
+      const subRef = paramTags[34] ? readTlvString(paramTags[34]).trim().toLowerCase() : '';
+      const subEntry = (subRef && infoFiles.find(function (x) { return x !== picked && x.uuid.toLowerCase() === subRef; })) ||
+        infoFiles.find(function (x) { return x !== picked; });
       if (subEntry && subEntry.data) {
         const subRes = extractResourcePngs(subEntry.data);
         const subTip = (subRes.shape || subRes.grayShape) ? decodePng(subRes.shape || subRes.grayShape, 'lum') : null;
@@ -770,11 +938,12 @@
         const subParams = extractParams(subEntry.data);
         const subRecords = extractProps(subEntry.data);
         const subProps = subRecords.values;
+        const subAxes = pressureAxes(subProps, warnings, '天生会画副笔');
         const subGeometry = shapeGeometry(subRecords, warnings, '天生会画副笔');
         const subMax = subParams.maxSizePct > 0 ? subParams.maxSizePct : 262;
         const subMin = subParams.minSizePct || 0;
         const subSizePx = subParams.size >= 0 && subParams.size <= 100
-          ? (subMin + (subMax - subMin) * subParams.size / 100) * 2.3 : sizePx;
+          ? Math.max(1, (subMin + (subMax - subMin) * subParams.size / 100) * 2.3) : sizePx;
         const subSpacing = spacingFromProps(subRecords);
         const subOpacity = subParams.opacity === undefined ? 1 : Math.max(0, Math.min(1, subParams.opacity / 100));
         const subScatter = subParams.scatter || 0;
@@ -790,7 +959,7 @@
             pencilPressureAlpha: subProps.pencilPressureAlpha,
             pencilPressureFlow: subProps.pencilPressureFlow
           },
-          ...pressureAxes(subProps, warnings, '天生会画副笔'),
+          ...subAxes,
           minSizeRatio: subParams.minSizeRatio === undefined ? 1 : subParams.minSizeRatio,
           minOpacityRatio: subParams.minOpacityRatio === undefined ? 1 : subParams.minOpacityRatio,
           tip: subTip || null,
@@ -803,9 +972,10 @@
           gopaintPropBase: {
             ...subGeometry, spacingPct:subSpacing, sizePx:subSizePx, diameter:Math.max(1, Math.round(subSizePx)),
             minSizeRatio:subParams.minSizeRatio ?? 1, opacity:subOpacity, minOpacityRatio:subParams.minOpacityRatio ?? 1,
-            flowPct:subParams.flowPct ?? 1
+            flowPct:subParams.flowPct ?? 1, dynamicsControlFlow:subAxes.dynamicsControlFlow
           },
-          gopaintPropMeta: {strokeSpacing:subRecords.meta.strokeSpacing},
+          gopaintPropMeta: {strokeSpacing:subRecords.meta.strokeSpacing,
+            pencilPressureFlow:subRecords.meta.pencilPressureFlow},
           scatterOn: subScatter > 0,
           scatterPct: subScatter,
           // 原生副笔拥有独立的纹理值与资源，不能把主笔比例或模板的 1 套过来。
@@ -830,11 +1000,19 @@
     ['pressure', 'pressureSize', 'pressureOpacity', 'dynamicsControlFlow', 'angle', 'roundness', 'dynamicsControlAngle', 'bruRotationMode',
       'taperOn', 'taperSize', 'taperOpacity', 'taperStartLength', 'taperEndLength',
       'smudgeOn', 'smudgeAmount', 'smudgeSize', 'smudgeOpacity',
+      'canvasBlendMode', 'textureBlendMode', 'grainRotationFollow', 'gopaintGrainRotation',
+      'gopaintPixelate', 'gopaintGridSpacing', 'gopaintGridOnPen',
       'wetEdgesOn', 'wetEdgesAmount', 'burntEdgesAmount', 'alphaThreshold', 'alphaThresholdAmount', 'smoothingStrength', 'textureScale'
     ].forEach(function (k) { brush.gopaintPropBase[k] = brush[k]; });
     // 第303轮：记录原始笔尖/纹理指纹，供写侧判断参数改动时是否可原位改写 .info（保住 0xd0 原生资源与 UUID）
     brush._rawTipState = util.brushFingerprint({ tip: brush.tip });
     brush._rawGrainState = util.brushFingerprint({ grain: brush.grain });
+    brush._rawDualTipState = util.brushFingerprint({ dualTip: brush.dualTip, subTip: brush.dualSubBrush && brush.dualSubBrush.tip });
+    brush._rawDualGrainState = util.brushFingerprint({ grain: brush.dualSubBrush && brush.dualSubBrush.grain });
+    if (brush.hasTexture && brush.gopaintGrainRotation && !brush.grainRotationFollow)
+      warnings.push('天生会画的纹理旋转部分跟随或负向刻度仅原格式保留，跨格式未转成固定角度');
+    if (brush.gopaintPixelate) warnings.push('天生会画的像素化及网格仅原格式保留');
+    if (brush.canvasBlendMode === 'behind') warnings.push('天生会画的「背后」可转入 Procreate 和 Krita，其他目标请核对叠色顺序');
     return { brush: brush, snapshot: snapshot, warnings: warnings };
   }
 
@@ -844,61 +1022,70 @@
     if (!zip.isZip(bytes)) throw new Error('.gobrush 不是 ZIP 容器（请提供样例以便适配）');
     const entries = zip.read(bytes);
     const inner = [];
+    const groupWarnings = [];
     let groupName = '';
+    let groupInfoFailed = false;
     for (const e of entries) {
       if (e.dir) continue;
-      if (/\.gobrush(es)?$/i.test(e.name)) inner.push({ name: e.name, data: e.data() });
+      if (/\.gobrush(es)?$/i.test(e.name)) inner.push({ name: e.name, entry: e });
       else if (/^brushgroup\.info$/i.test(e.name)) {
         // real brushgroup.info = u16(3,2,9) + u32(restLen) + tag0 flag0xA0 payload {
         //   tag1 uuid string, tag2 group name (UTF-8), tag3 u32 }
-        const raw = e.data();
-        let parsed = '';
         try {
-          if (raw.length > 10) {
-            const rest = (raw[6] | (raw[7] << 8) | (raw[8] << 16) | (raw[9] << 24)) >>> 0;
-            let i = 10;
-            const end = Math.min(raw.length, 10 + rest);
-            while (i + 6 <= end) {
-              const tag = raw[i], flag = raw[i + 1];
-              const len = (raw[i + 2] | (raw[i + 3] << 8) | (raw[i + 4] << 16) | (raw[i + 5] << 24)) >>> 0;
-              if (i + 6 + len > end) break;
-              const payload = raw.subarray(i + 6, i + 6 + len);
-              if (flag === 0xa0 && tag === 0) {
-                // outer record -> walk nested
-                let j = 0;
-                while (j + 6 <= payload.length) {
-                  const t2 = payload[j], f2 = payload[j + 1];
-                  const l2 = (payload[j + 2] | (payload[j + 3] << 8) | (payload[j + 4] << 16) | (payload[j + 5] << 24)) >>> 0;
-                  if (j + 6 + l2 > payload.length) break;
-                  if (f2 === 0xa0 && t2 === 2) parsed = util.utf8Decode(payload.subarray(j + 6, j + 6 + l2)).trim();
-                  j += 6 + l2;
+          const raw = e.data();
+          let parsed = '';
+          try {
+            if (raw.length > 10) {
+              const rest = (raw[6] | (raw[7] << 8) | (raw[8] << 16) | (raw[9] << 24)) >>> 0;
+              let i = 10;
+              const end = Math.min(raw.length, 10 + rest);
+              while (i + 6 <= end) {
+                const tag = raw[i], flag = raw[i + 1];
+                const len = (raw[i + 2] | (raw[i + 3] << 8) | (raw[i + 4] << 16) | (raw[i + 5] << 24)) >>> 0;
+                if (i + 6 + len > end) break;
+                const payload = raw.subarray(i + 6, i + 6 + len);
+                if (flag === 0xa0 && tag === 0) {
+                  // outer record -> walk nested
+                  let j = 0;
+                  while (j + 6 <= payload.length) {
+                    const t2 = payload[j], f2 = payload[j + 1];
+                    const l2 = (payload[j + 2] | (payload[j + 3] << 8) | (payload[j + 4] << 16) | (payload[j + 5] << 24)) >>> 0;
+                    if (j + 6 + l2 > payload.length) break;
+                    if (f2 === 0xa0 && t2 === 2) parsed = util.utf8Decode(payload.subarray(j + 6, j + 6 + l2)).trim();
+                    j += 6 + l2;
+                  }
                 }
+                i += 6 + len;
               }
-              i += 6 + len;
             }
+          } catch (err) { parsed = ''; }
+          if (parsed) { groupName = parsed; continue; }
+          const txt = util.utf8Decode(raw);
+          const re = /[\u4e00-\u9fffA-Za-z0-9][\u4e00-\u9fffA-Za-z0-9 _\-]{0,39}/g;
+          let mm, best = '';
+          while ((mm = re.exec(txt))) {
+            if (mm[0].trim().length > best.trim().length) best = mm[0].trim();
           }
-        } catch (err) { parsed = ''; }
-        if (parsed) { groupName = parsed; continue; }
-        const txt = util.utf8Decode(raw);
-        const re = /[\u4e00-\u9fffA-Za-z0-9][\u4e00-\u9fffA-Za-z0-9 _\-]{0,39}/g;
-        let mm, best = '';
-        while ((mm = re.exec(txt))) {
-          if (mm[0].trim().length > best.trim().length) best = mm[0].trim();
+          groupName = best || '';
+        } catch (err) {
+          groupInfoFailed = true;
+          groupWarnings.push(e.name + ' 解析失败：' + (err && err.message || err));
         }
-        groupName = best || '';
       }
     }
     if (!inner.length) {
       const one = parseOne(bytes, fileName);
       one.brush._rawGobrush = bytes;
       one.brush._rawBrushState = util.brushFingerprint(one.brush);
-      return { brushes: [one.brush], warnings: one.warnings, snapshot: one.snapshot, groupName: '' };
+      return { brushes: [one.brush], warnings: one.warnings.concat(groupWarnings), snapshot: one.snapshot, groupName: '' };
     }
-    const brushes = [], warnings = new Set();
+    const brushes = [], warnings = new Set(groupWarnings);
     let snapshot = null;
+    let skippedCount = 0;
     for (const ib of inner) {
       try {
-        const one = parse(ib.data, ib.name, depth + 1);
+        const one = parse(ib.entry.data(), ib.name, depth + 1);
+        if (one.skippedCount) skippedCount += one.skippedCount;
         if (!snapshot && one.snapshot) snapshot = one.snapshot;
         one.brushes.forEach(function (b) {
           if (!b.name) b.name = groupName;
@@ -909,17 +1096,24 @@
         // control. Preserve that notice without repeating group-wide ones.
         for (const warning of one.warnings) warnings.add(warning);
       } catch (err) {
-        warnings.add(ib.name + ' 解析失败：' + err.message);
+        skippedCount++;
+        warnings.add(ib.name + ' 解析失败：' + (err && err.message || err));
       }
     }
     if (!brushes.length) throw new Error('.gobrushes 中没有可解析的笔刷');
     if (groupName) warnings.add('笔刷集名称：' + groupName);
-    const rawGroup = {bytes:bytes,count:brushes.length,name:groupName};
-    brushes.forEach(function (b, index) {
-      b._rawGoGroup = rawGroup; b._rawGoIndex = index;
-      b._rawBrushState = util.brushFingerprint(b);
-    });
-    return { brushes: brushes, warnings: [...warnings], snapshot: snapshot, groupName: groupName };
+    if (skippedCount === 0 && !groupInfoFailed) {
+      const rawGroup = {bytes:bytes,count:brushes.length,name:groupName};
+      brushes.forEach(function (b, index) {
+        b._rawGoGroup = rawGroup; b._rawGoIndex = index;
+        b._rawBrushState = util.brushFingerprint(b);
+      });
+    } else {
+      brushes.forEach(function (b) {
+        b._rawBrushState = util.brushFingerprint(b);
+      });
+    }
+    return { brushes: brushes, warnings: [...warnings], snapshot: snapshot, groupName: groupName, skippedCount: skippedCount };
   }
 
   // 只认证实际观察到的双笔容器：外层素材属于主笔，副笔的素材在自己的 D0 记录，
@@ -963,7 +1157,7 @@
       layer(m.data(), primary, secondary) && layer(s.data(), secondary, '');
   }
 
-  const api = { isGobrush, isGobrushSet, parse, extractProps, extractParamTags, verifiedNativeDual };
+  const api = { isGobrush, isGobrushSet, parse, extractProps, extractParamTags, verifiedNativeDual, stampDistancePct, scatterForExport, STAMP_MAX_STEP };
   if (isNode) module.exports = api;
   else root.BC = Object.assign(root.BC || {}, { gobrush: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

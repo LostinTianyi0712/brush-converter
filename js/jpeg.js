@@ -22,7 +22,7 @@
     if (!isJpeg(bytes)) throw new Error('不是 JPEG');
     let p = 2;
     const qt = [], dcT = [], acT = [];
-    let frame = null, restartInterval = 0, sosOff = -1, sosTables = null;
+    let frame = null, adobe = null, restartInterval = 0, sosOff = -1, sosTables = null;
 
     function u16() { const v = (bytes[p] << 8) | bytes[p + 1]; p += 2; return v; }
 
@@ -33,11 +33,14 @@
       if (m === 0x00 || m === 0xff) { p--; continue; }
       if (m === 0xd8 || m === 0xd9) continue;
       if (m === 0x01 || (m >= 0xd0 && m <= 0xd7)) continue;
+      if (p + 2 > bytes.length) throw new Error('JPEG 段截断');
       const len = u16();
       const end = p + len - 2;
+      if (len < 2 || end > bytes.length) throw new Error('JPEG 段长度异常');
       if (m === 0xdb) {
         while (p < end) {
           const pq = bytes[p] >> 4, tq = bytes[p] & 15; p++;
+          if (p + (pq ? 128 : 64) > end) throw new Error('JPEG 量化表截断');
           const z = new Uint16Array(64);
           for (let i = 0; i < 64; i++) z[i] = pq ? u16() : bytes[p++];
           const t = new Uint16Array(64);
@@ -46,10 +49,12 @@
         }
       } else if (m === 0xc4) {
         while (p < end) {
+          if (p + 17 > end) throw new Error('JPEG Huffman 表截断');
           const tc = bytes[p] >> 4, th = bytes[p] & 15; p++;
           const counts = bytes.subarray(p, p + 16); p += 16;
           let total = 0;
           for (let i = 0; i < 16; i++) total += counts[i];
+          if (p + total > end) throw new Error('JPEG Huffman 表截断');
           const vals = bytes.subarray(p, p + total); p += total;
           const table = new Map();
           let code = 0, k = 0;
@@ -62,17 +67,34 @@
       } else if (m === 0xc2) {
         return decodeProgressive(bytes);
       } else if (m === 0xc0 || m === 0xc1) {
+        if (len < 8) throw new Error('JPEG 帧头截断');
         const prec = bytes[p++];
         if (prec !== 8) throw new Error('only 8-bit JPEG');
         const h = u16(), w = u16();
         const nc = bytes[p++];
+        if (nc !== 1 && nc !== 3 && nc !== 4) throw new Error('JPEG 分量数无效: ' + nc);
+        if (len !== 8 + 3 * nc) throw new Error('JPEG 帧头分量长度异常');
         const comps = [];
         for (let i = 0; i < nc; i++) { comps.push({ id: bytes[p], hs: bytes[p + 1] >> 4, vs: bytes[p + 1] & 15, tq: bytes[p + 2] }); p += 3; }
         frame = { w: w, h: h, comps: comps };
+      } else if (m === 0xee) {
+        if (end - p >= 12 &&
+          bytes[p] === 0x41 && bytes[p + 1] === 0x64 && bytes[p + 2] === 0x6f &&
+          bytes[p + 3] === 0x62 && bytes[p + 4] === 0x65 && bytes[p + 5] === 0) {
+          adobe = {
+            version: bytes[p + 6],
+            flags0: (bytes[p + 7] << 8) | bytes[p + 8],
+            flags1: (bytes[p + 9] << 8) | bytes[p + 10],
+            transformCode: bytes[p + 11]
+          };
+        }
       } else if (m === 0xdd) {
+        if (len !== 4) throw new Error('JPEG 重启间隔段无效');
         restartInterval = u16();
       } else if (m === 0xda) {
+        if (len < 6) throw new Error('JPEG 扫描头截断');
         const ns = bytes[p];
+        if (!ns || p + 1 + ns * 2 > end) throw new Error('JPEG 扫描头分量异常');
         let q = p + 1;
         sosTables = [];
         for (let i = 0; i < ns; i++) { sosTables.push({ id: bytes[q], td: bytes[q + 1] >> 4, ta: bytes[q + 1] & 15 }); q += 2; }
@@ -86,11 +108,14 @@
     if (sosOff < 0) throw new Error('no SOS');
 
     const data = [];
-    for (let i = sosOff; i < bytes.length - 1; i++) {
+    for (let i = sosOff; i < bytes.length; i++) {
       if (bytes[i] === 0xff) {
-        const n = bytes[i + 1];
-        if (n === 0x00) { data.push(0xff); i++; continue; }
-        if (n >= 0xd0 && n <= 0xd7) { data.push(0xff, n); i++; continue; }
+        let j = i + 1;
+        while (j < bytes.length && bytes[j] === 0xff) j++;
+        if (j >= bytes.length) break;
+        const n = bytes[j];
+        if (n === 0x00) { data.push(0xff); i = j; continue; }
+        if (n >= 0xd0 && n <= 0xd7) { data.push(0xff, n); i = j; continue; }
         break;
       }
       data.push(bytes[i]);
@@ -119,12 +144,20 @@
        hs/vs 按 JPEG 规范只能是 1..4；一旦出现 0，hmax=0 → mcusX = w/(8*0) = Infinity，
        下面的 MCU 双层循环永不收敛（或直接吃光内存）。同时给总 MCU 数设上限：
        1e6 个 MCU = 64M 像素，远超笔刷纹理实际需要的 4096x4096。 */
+    let blocksPerMcu = 0;
     for (const c of frame.comps) {
       if (!(c.hs >= 1 && c.hs <= 4) || !(c.vs >= 1 && c.vs <= 4)) {
         throw new Error('JPEG 采样因子非法（须为 1..4）: ' + c.hs + 'x' + c.vs);
       }
+      blocksPerMcu += c.hs * c.vs;
+    }
+    if (blocksPerMcu > 10) {
+      throw new Error('JPEG MCU 采样超限: ' + blocksPerMcu);
     }
     if (!(frame.w > 0 && frame.h > 0) || !isFinite(frame.w) || !isFinite(frame.h)) throw new Error('JPEG 尺寸非法');
+    if (frame.w * frame.h > 16 * 1024 * 1024) {
+      throw new Error('JPEG 数据量超限: ' + frame.w + 'x' + frame.h);
+    }
     const hmax = Math.max.apply(null, frame.comps.map(c => c.hs));
     const vmax = Math.max.apply(null, frame.comps.map(c => c.vs));
     if (!(hmax >= 1) || !(vmax >= 1)) throw new Error("JPEG 采样因子非法: " + hmax + "x" + vmax);
@@ -132,6 +165,13 @@
     if (!isFinite(mcusX) || !isFinite(mcusY) || mcusX * mcusY > 1000000) {
       throw new Error("JPEG 数据量超限: " + frame.w + "x" + frame.h + " (MCU " + mcusX + "x" + mcusY + ")");
     }
+    const compTables = frame.comps.map((c, ci) => {
+      const t = sosTables.find(x => x.id === c.id) || sosTables[ci] || { td: 0, ta: 0 };
+      if (!dcT[t.td] || !acT[t.ta]) {
+        throw new Error('JPEG 缺少必需的 Huffman 表 (DC=' + t.td + ', AC=' + t.ta + ')');
+      }
+      return t;
+    });
     const planes = frame.comps.map(c => {
       const cw = Math.ceil(Math.ceil(frame.w * c.hs / hmax) / 8) * 8;
       const ch = Math.ceil(Math.ceil(frame.h * c.vs / vmax) / 8) * 8;
@@ -142,7 +182,7 @@
 
     function decodeBlock(ci) {
       const c = frame.comps[ci];
-      const t = sosTables.find(x => x.id === c.id) || sosTables[ci] || { td: 0, ta: 0 };
+      const t = compTables[ci];
       coeff.fill(0);
       const t0 = huff(dcT[t.td]);
       preds[ci] += t0 === 0 ? 0 : extend(receive(t0), t0);
@@ -194,24 +234,46 @@
       }
     }
 
+    const clamp8 = v => v < 0 ? 0 : (v > 255 ? 255 : Math.round(v));
     const out = new Uint8Array(frame.w * frame.h * 4);
+    const nc = frame.comps.length;
+    const colorTransform = nc === 3 ? (adobe ? adobe.transformCode !== 0 : true)
+      : (nc === 4 ? (adobe ? adobe.transformCode !== 0 : false) : false);
     for (let y = 0; y < frame.h; y++) {
       for (let x = 0; x < frame.w; x++) {
         const vals = [];
-        for (let ci = 0; ci < frame.comps.length; ci++) {
+        for (let ci = 0; ci < nc; ci++) {
           const c = frame.comps[ci], pl = planes[ci];
           const sx = Math.floor(x * c.hs / hmax), sy = Math.floor(y * c.vs / vmax);
           vals.push(pl.data[sy * pl.w + sx]);
         }
         let r, g, b;
-        if (vals.length >= 3) {
-          const Y = vals[0], Cb = vals[1] - 128, Cr = vals[2] - 128;
-          r = Y + 1.402 * Cr; g = Y - 0.344136 * Cb - 0.714136 * Cr; b = Y + 1.772 * Cb;
+        if (nc === 4) {
+          let C, M, Ye, K;
+          if (!colorTransform) {
+            C = 255 - vals[0]; M = 255 - vals[1]; Ye = 255 - vals[2]; K = 255 - vals[3];
+          } else {
+            const Y = vals[0], Cb = vals[1] - 128, Cr = vals[2] - 128;
+            C = clamp8(Y + 1.402 * Cr);
+            M = clamp8(Y - 0.344136 * Cb - 0.714136 * Cr);
+            Ye = clamp8(Y + 1.772 * Cb);
+            K = 255 - vals[3];
+          }
+          r = 255 - clamp8(C * (1 - K / 255) + K);
+          g = 255 - clamp8(M * (1 - K / 255) + K);
+          b = 255 - clamp8(Ye * (1 - K / 255) + K);
+        } else if (nc === 3) {
+          if (!colorTransform) {
+            r = vals[0]; g = vals[1]; b = vals[2];
+          } else {
+            const Y = vals[0], Cb = vals[1] - 128, Cr = vals[2] - 128;
+            r = Y + 1.402 * Cr; g = Y - 0.344136 * Cb - 0.714136 * Cr; b = Y + 1.772 * Cb;
+          }
         } else { r = g = b = vals[0]; }
         const o = (y * frame.w + x) * 4;
-        out[o] = Math.max(0, Math.min(255, Math.round(r)));
-        out[o + 1] = Math.max(0, Math.min(255, Math.round(g)));
-        out[o + 2] = Math.max(0, Math.min(255, Math.round(b)));
+        out[o] = clamp8(r);
+        out[o + 1] = clamp8(g);
+        out[o + 2] = clamp8(b);
         out[o + 3] = 255;
       }
     }
@@ -225,12 +287,14 @@
     const u16 = i => bytes[i] * 256 + bytes[i + 1];
     const components = new Map();
     let p = 2, scans = 0, budget = 0, mcus = 0;
+    let dqtMask = 0, dcHuffMask = 0, acHuffMask = 0;
     while (p < bytes.length) {
       if (bytes[p++] !== 0xff) break;
       while (bytes[p] === 0xff) p++;
       const marker = bytes[p++];
       if (marker === 0xd9) {
         if (!scans || [...components.values()].some(c => c.steps[0] < 0)) throw new Error('JPEG 渐进扫描不完整');
+        if ([...components.values()].some(c => !(dqtMask & (1 << c.tq)))) throw new Error('JPEG 渐进缺少量化表');
         return bytes.subarray(0, p);
       }
       if (p + 2 > bytes.length) break;
@@ -243,14 +307,14 @@
         if ((n !== 1 && n !== 3 && n !== 4) || len !== 8 + 3 * n) throw new Error('JPEG 渐进分量数无效');
         let maxH = 1, maxV = 1, blocksPerMcu = 0;
         for (let q = start + 6; q < end; q += 3) {
-          const id = bytes[q], hs = bytes[q + 1] >> 4, vs = bytes[q + 1] & 15;
-          if (!hs || hs > 4 || !vs || vs > 4 || components.has(id) || bytes[q + 2] > 3) {
+          const id = bytes[q], hs = bytes[q + 1] >> 4, vs = bytes[q + 1] & 15, tq = bytes[q + 2];
+          if (!hs || hs > 4 || !vs || vs > 4 || components.has(id) || tq > 3) {
             throw new Error('JPEG 渐进采样因子或分量无效');
           }
           maxH = Math.max(maxH, hs);
           maxV = Math.max(maxV, vs);
           blocksPerMcu += hs * vs;
-          components.set(id, { blocks:hs * vs, steps:new Int8Array(64).fill(-1) });
+          components.set(id, { blocks:hs * vs, tq, steps:new Int8Array(64).fill(-1) });
         }
         if (n > 1 && blocksPerMcu > 10) throw new Error('JPEG 渐进 MCU 采样超限');
         mcus = Math.ceil(w / (8 * maxH)) * Math.ceil(h / (8 * maxV));
@@ -265,7 +329,10 @@
         let blocks = 0;
         for (let q = start + 1; q < end - 3; q += 2) {
           const id = bytes[q], c = components.get(id), tables = bytes[q + 1];
-          if (!c || seen.has(id) || (tables >> 4) > 3 || (tables & 15) > 3) throw new Error('JPEG 渐进扫描分量无效');
+          const td = tables >> 4, ta = tables & 15;
+          if (!c || seen.has(id) || td > 3 || ta > 3) throw new Error('JPEG 渐进扫描分量无效');
+          if (ss === 0 && ah === 0 && !(dcHuffMask & (1 << td))) throw new Error('JPEG 渐进缺少 DC Huffman 表: ' + td);
+          if (ss > 0 && !(acHuffMask & (1 << ta))) throw new Error('JPEG 渐进缺少 AC Huffman 表: ' + ta);
           seen.add(id);
           blocks += c.blocks;
           for (let k = ss; k <= se; k++) {
@@ -292,6 +359,7 @@
           const spec = bytes[q++];
           if ((spec & 15) > 3 || (spec >> 4) > 1) throw new Error('JPEG 量化表无效');
           q += spec >> 4 ? 128 : 64;
+          dqtMask |= 1 << (spec & 15);
         }
         if (q !== end) throw new Error('JPEG 量化表截断');
       } else if (marker === 0xc4) {
@@ -308,6 +376,8 @@
           }
           if (!count || count > 256 || q + count > end) throw new Error('JPEG Huffman 表截断');
           q += count;
+          if ((spec >> 4) === 0) dcHuffMask |= 1 << (spec & 15);
+          else acHuffMask |= 1 << (spec & 15);
         }
       } else if (marker === 0xdd || marker === 0xdc) {
         if (len !== 4) throw new Error('JPEG 重启或行数段无效');
@@ -638,6 +708,7 @@
         for (i = 0; i < componentsLength; i++)
           components[i].pred = 0;
         eobrun = 0;
+        successiveACState = 0;
 
         if (componentsLength == 1) {
           component = components[0];
@@ -678,6 +749,7 @@
 
         // find marker
         bitsCount = 0;
+        while (offset < data.length - 1 && data[offset] === 0xFF && data[offset + 1] === 0xFF) offset++;
         marker = (data[offset] << 8) | data[offset + 1];
         if (marker < 0xFF00) {
           throw new Error("marker was not found");
@@ -1222,8 +1294,8 @@
             // The default transform for three components is true
             colorTransform = true;
             // The adobe transform marker overrides any previous setting
-            if (this.adobe && this.adobe.transformCode)
-              colorTransform = true;
+            if (this.adobe)
+              colorTransform = this.adobe.transformCode !== 0;
             else if (typeof this.opts.colorTransform !== 'undefined')
               colorTransform = !!this.opts.colorTransform;
 
@@ -1261,8 +1333,8 @@
             // The default transform for four components is false
             colorTransform = false;
             // The adobe transform marker overrides any previous setting
-            if (this.adobe && this.adobe.transformCode)
-              colorTransform = true;
+            if (this.adobe)
+              colorTransform = this.adobe.transformCode !== 0;
             else if (typeof this.opts.colorTransform !== 'undefined')
               colorTransform = !!this.opts.colorTransform;
 

@@ -68,6 +68,35 @@
       if (hasNative()) { try { return new Uint8Array(native.inflateRawSync(Buffer.from(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength))); } catch (e) { /* 落到 pako */ } }
       return getPako().inflateRaw(bytes);
     },
+    inflateRawLimited: function (bytes, limit) {
+      if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('Invalid inflate limit');
+      if (hasNative()) {
+        try {
+          const out = new Uint8Array(native.inflateRawSync(Buffer.from(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength), { maxOutputLength: limit }));
+          if (out.length > limit) throw new Error('Inflated data exceeds limit');
+          return out;
+        } catch (e) {
+          if ((e && e.code === 'ERR_BUFFER_TOO_LARGE') || String(e && e.message).indexOf('exceeds limit') >= 0 || String(e && e.message).indexOf('Cannot create a Buffer larger than') >= 0) {
+            throw new Error('Inflated data exceeds limit');
+          }
+          /* 其它错误落到 pako，让它给出更具体的报错 */
+        }
+      }
+      const decoder = new (getPako().Inflate)({ raw: true, chunkSize: Math.min(32768, Math.max(1, limit + 1)) });
+      let size = 0;
+      const chunks = [];
+      decoder.onData = function (chunk) {
+        size += chunk.length;
+        if (size > limit) throw new Error('Inflated data exceeds limit');
+        chunks.push(chunk);
+      };
+      decoder.push(bytes, true);
+      if (decoder.err || !decoder.ended) throw new Error(decoder.msg || 'Incomplete compressed data');
+      const out = new Uint8Array(size);
+      let offset = 0;
+      chunks.forEach(function (chunk) { out.set(chunk, offset); offset += chunk.length; });
+      return out;
+    },
     deflateRaw: function (bytes, level) {
       const lv = level === undefined ? 9 : level;
       if (nativeDeflateOk(bytes)) {

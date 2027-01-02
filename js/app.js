@@ -12,8 +12,9 @@
   const progressEl = $('#progress');
 
   const state = { files: [], converting: false, activeJob: false, saving: false, studioPreparing: false, cancelRequested: false,
+    shapeLibLoading: false, hsjShapesLoading: false, hsjTexLoading: false,
     // #262 导入中也能「清空」：用 token 让正在跑的导入循环立即停手，不再把卡片塞回来
-    importToken: 0, importing: 0, lastWarnings: [], searchQuery: '', filterKind: 'all' };
+    importToken: 0, clearToken: 0, importing: 0, lastWarnings: [], searchQuery: '', filterKind: 'all' };
   function isBusy() { return state.converting || state.activeJob || state.saving || state.studioPreparing; }
   function isImporting() { return state.importing > 0; }
 
@@ -56,12 +57,16 @@
 
   function readFileBytes(file, opts) {
     const shouldCancel = opts && typeof opts.shouldCancel === 'function' ? opts.shouldCancel : null;
+    if (!file) return Promise.reject(new Error('读取文件失败'));
     // 大文件分块读取：避免一次性分配两份内存，支持中途取消并显示进度
-    if (!file || file.size <= 32 * 1024 * 1024 || typeof file.slice !== 'function') {
+    if (file.size <= 32 * 1024 * 1024 || typeof file.slice !== 'function') {
       return new Promise((resolve, reject) => {
         if (shouldCancel && shouldCancel()) return reject(new Error('已停止本次导入'));
         const fr = new FileReader();
-        fr.onload = () => resolve(new Uint8Array(fr.result));
+        fr.onload = () => {
+          if (shouldCancel && shouldCancel()) return reject(new Error('已停止本次导入'));
+          resolve(new Uint8Array(fr.result));
+        };
         fr.onerror = () => reject(new Error('读取文件失败'));
         fr.readAsArrayBuffer(file);
       });
@@ -169,6 +174,8 @@
     // #262 导入没完成前不能开转，否则解析中的卡片跟输出对不上
     btnConvert.disabled = !total || busy || isImporting();
     fileInput.disabled = busy;
+    const folderInput = $('#folderInput');
+    if (folderInput) folderInput.disabled = busy;
     btnClear.disabled = busy;
     ['#btnLog', '#btnShare', '#btnShareResult', '#btnSelectAll', '#btnSaveDirectory', '#btnCompare', '#btnPickBrush', '#btnPickFolder'].forEach(function (id) { const el=$(id); if(el)el.disabled=busy; });
     // data-dep-off：由设置分组按其它选项暂时禁用的项（如「按来源分文件夹」只在单独文件模式可用），转换结束后不能被这里重新放开
@@ -228,6 +235,7 @@
       kpp: 'Krita KPP',
       gbr: 'GIMP GBR',
       gih: 'GIMP GIH',
+      gdyn: 'GIMP 动态 .gdyn', bs: 'MediBang 脚本 .bs',
       myb: 'MyPaint MYB',
       prbr: 'Infinite Painter PRBR',
       ibispaint: '爱笔思画 IPV',
@@ -276,9 +284,58 @@
     } catch (e) { /* 用默认 512 */ }
     return cap;
   }
-  function downsampleParsedTips(parsed) {
+  // 笔尖上限不控制纸纹。共用的主副图只计一次，实际解码量超过预算
+  // 才缩小后续大颗粒，并向用户说明哪些素材可能丢失细节。
+  function createImportImageBudget() {
+    const desktop = typeof window !== 'undefined' && window.BrushDesktop;
+    const budget = (desktop ? 1800 : 768) * 1024 * 1024;
+    const counted = new WeakSet(), grains = new WeakMap();
+    let used = 0;
+    function count(image, bytes) {
+      if (!image || typeof image !== 'object' || counted.has(image)) return;
+      counted.add(image);
+      used += bytes || 0;
+    }
+    function grain(t, warnings) {
+      if (!t || !t.rgba || !t.w || !t.h) return t;
+      if (grains.has(t)) return grains.get(t);
+      const bytes = t.rgba.byteLength || (t.w * t.h * 4), side = Math.max(t.w,t.h);
+      if (!counted.has(t) && side > 512 && used + bytes > budget) {
+        const w = Math.max(1, Math.round(t.w * 512 / side)), h = Math.max(1, Math.round(t.h * 512 / side));
+        let rgba;
+        try { rgba = BC.png.resize(t.rgba, t.w, t.h, w, h); }
+        catch (e) {
+          count(t,bytes);
+          if (Array.isArray(warnings)) warnings.push('颗粒纹理缩小失败，已保留原图：' + (e.message || e));
+          return t;
+        }
+        const small = { w, h, rgba };
+        grains.set(t,small);
+        count(small,rgba.byteLength);
+        const note = '解码图像已达到内存预算，部分颗粒纹理已缩小至最长边 512px。若需保留原图，请分批导入。';
+        if (Array.isArray(warnings) && !warnings.includes(note)) warnings.push(note);
+        return small;
+      }
+      count(t,bytes);
+      return t;
+    }
+    function apply(b, warnings) {
+      for (const layer of [b,b.dualSubBrush,b.dualBrush]) {
+        if (layer?.tip?.rgba) count(layer.tip,layer.tip.rgba.byteLength);
+        else if (layer?.tip?.data) count(layer.tip,layer.tip.data.byteLength);
+        if (layer?._grainRgba) layer._grainRgba = grain(layer._grainRgba,warnings);
+      }
+      if (b.dualTip?.rgba) count(b.dualTip,b.dualTip.rgba.byteLength);
+      else if (b.dualTip?.data) count(b.dualTip,b.dualTip.data.byteLength);
+    }
+    return {count, apply, grain, reached:() => used >= budget};
+  }
+
+  function downsampleParsedTips(parsed, shouldCancel) {
     const cap = parsedTipLimit();
     const list = (parsed && parsed.brushes) || [];
+    const images = createImportImageBudget();
+    const warnings = parsed && (parsed.warnings || (parsed.warnings = []));
     const resized = new WeakMap();
     let scaled = 0;
     function shrink(t) {
@@ -298,9 +355,10 @@
     }
     // 只在大批缩图超出时间预算时暂停，小包可以同步完成。
     const token = state.importToken;
+    const cancelled = typeof shouldCancel === 'function' ? shouldCancel : function () { return token !== state.importToken; };
     let index = 0;
     function run() {
-      if (token !== state.importToken) return cap;
+      if (cancelled()) return cap;
       const deadline = Date.now() + 12;
       while (index < list.length) {
         const b = list[index++];
@@ -308,11 +366,22 @@
         const sourceTip = b.tip, sourceDual = b.dualTip;
         b.tip = shrink(sourceTip);
         b.dualTip = shrink(sourceDual);
+        if (b.dualSubBrush) {
+          if (b.dualSubBrush.tip) b.dualSubBrush.tip = shrink(b.dualSubBrush.tip);
+        }
+        if (b.dualBrush) {
+          if (b.dualBrush.tip) b.dualBrush.tip = shrink(b.dualBrush.tip);
+        }
+        images.apply(b, warnings);
         if (b.tip !== sourceTip || (b.dualOn && b.dualTip !== sourceDual)) {
           b._importTipLimit = Math.min(cap, b._importTipLimit || cap);
         }
         if (b.embeddedTips && b.embeddedTips.length) b.embeddedTips = b.embeddedTips.map(function (t) {
-          const small = shrink(t);
+          const small = t?.isSubGrain ? images.grain(t, warnings) : shrink(t);
+          if (!t?.isSubGrain) {
+            if (small && small.rgba) images.count(small, small.rgba.byteLength);
+            else if (small && small.data) images.count(small, small.data.byteLength);
+          }
           // BRU 的 f121 仍按原图 MD5 寻址。预览缩图共用原始压缩字节，不拷贝大图。
           if (small !== t && t.raw) small.raw = t.raw;
           if (small !== t && t.isSubGrain) small.isSubGrain = true;
@@ -329,14 +398,15 @@
     return run();
   }
 
-  async function adoptParsed(rec, bytes, parsed, displayName, sourceFile) {
+  async function adoptParsed(rec, bytes, parsed, displayName, sourceFile, shouldCancel) {
     const token = state.importToken;
+    const cancelled = typeof shouldCancel === 'function' ? shouldCancel : function () { return token !== state.importToken; };
     try {
-      const limit = downsampleParsedTips(parsed);
+      const limit = downsampleParsedTips(parsed, cancelled);
       rec.tipLimit = typeof limit === 'number' ? limit : await limit;
     } catch (e) { pushLog('笔尖压缩失败（继续用原图）：' + ((e && e.message) || e)); }
-    if (token !== state.importToken) return;
-    rec.sizeBytes = (bytes && bytes.length) || (sourceFile && sourceFile.size) || rec.sizeBytes || 0;
+    if (cancelled()) return;
+    rec.sizeBytes = (bytes && bytes.byteLength) || (sourceFile && sourceFile.size) || rec.sizeBytes || 0;
     rec.pkgId = BC.util.uid();
     rec.baseName = (displayName || rec.name).replace(/\.[^.]+$/, '').split('/').pop();
     rec.kind = parsed.kind;
@@ -359,13 +429,13 @@
       (b.groupPath?.[0] || b.group || '') !== firstGroup);
     // 原始字节只在解析时需要：释放它，几百支的批量解析能省下大量内存。
     // 内置资源引用需保留原始输入，后加载/换图库才能补回主副笔尖和纹理；
-    // 大文件若保留了原始 Blob/File 引用，则不把几百 MB 字节常驻内存。
+    // 大文件或已转移给 Worker 的 detached 视图，保留原始 Blob/File 引用而不把字节常驻内存。
     const waitingShape = parsed.kind === 'procreate' && parsed.brushes.some(function (b) { return libraryResourceCount(b, true) > 0; });
-    if (waitingShape && sourceFile && typeof sourceFile.slice === 'function' && (!bytes || bytes.length > 16 * 1024 * 1024)) {
+    if (waitingShape && sourceFile && typeof sourceFile.slice === 'function' && (!bytes || !bytes.byteLength || bytes.length > 16 * 1024 * 1024)) {
       rec.sourceFile = sourceFile;
       rec.bytes = null;
     } else {
-      rec.bytes = (waitingShape || parsed.kind === 'pat') && bytes ? bytes : null;
+      rec.bytes = (waitingShape || parsed.kind === 'pat') && bytes && bytes.byteLength ? bytes : null;
       if (!waitingShape) rec.sourceFile = null;
     }
   }
@@ -391,7 +461,26 @@
     workerJobs.clear();
     jobs.forEach(function (job) { job.cleanup(); job.reject(new Error(reason)); });
   }
-  function parseViaWorker(name, bytes, opts, onProgress, onPreview, transferInput) {
+  function cancelWorkerJob(id, reason) {
+    const job = workerJobs.get(id);
+    if (!job) return false;
+    job.cleanup();
+    if (worker) {
+      try { worker.postMessage({ type: 'cancel', id: id }); } catch (e) { /* ignore */ }
+    }
+    job.reject(new Error(reason || '已停止本次导入'));
+    return true;
+  }
+  function cancelAllWorkerJobs(reason) {
+    if (!workerJobs.size) return;
+    if (worker) {
+      try { worker.postMessage({ type: 'cancelAll' }); } catch (e) { /* ignore */ }
+    }
+    const jobs = Array.from(workerJobs.values());
+    workerJobs.clear();
+    jobs.forEach(function (job) { job.cleanup(); job.reject(new Error(reason || '已停止本次导入')); });
+  }
+  function parseViaWorker(name, bytes, opts, onProgress, onPreview, transferInput, onJobId) {
     return new Promise(function (resolve, reject) {
       if (!window.Worker || workerBroken) return reject(new Error('worker unavailable'));
       try {
@@ -399,6 +488,7 @@
       } catch (e) { workerBroken = true; return reject(e); }
       const w = worker;
       const id = ++workerSeq;
+      if (typeof onJobId === 'function') onJobId(id);
       let timer = setTimeout(function () { killWorker('worker timeout'); }, 180000);
       function resetTimer() {
         clearTimeout(timer);
@@ -424,13 +514,18 @@
           return;
         }
         cleanup();
-        if (m.ok) resolve(m.result); else reject(new Error(m.error || '解析失败'));
+        if (m.ok) resolve(m.result);
+        else {
+          const err = new Error(m.error || '解析失败');
+          err.workerParseError = true;
+          reject(err);
+        }
       }
       function onErr(ev) {
         workerBroken = true;
         killWorker('worker error: ' + ((ev && ev.message) || 'unknown'));
       }
-      workerJobs.set(id, { reject: reject, cleanup: cleanup });
+      workerJobs.set(id, { id: id, reject: reject, cleanup: cleanup });
       w.addEventListener('message', onMsg);
       w.addEventListener('error', onErr);
       const copy = transferInput ? bytes : bytes.slice ? bytes.slice() : new Uint8Array(bytes);
@@ -463,19 +558,21 @@
   async function checkForUpdate(opts) { return updateUiMod ? updateUiMod.checkForUpdate(opts) : null; }
 
   async function parseRecord(rec, displayName, bytes, opts, sourceFile) {
-    const importToken = state.importToken;
-    const shouldCancel = function () { return importToken !== state.importToken; };
-    const onPreview = rec.parsing ? function (brush, index, count) {
-      if (!shouldCancel()) addLivePreview(rec, brush, index, count);
-    } : undefined;
+    const isReparse = !rec.parsing || !!(opts && opts.reparse);
+    const token = isReparse ? state.clearToken : state.importToken;
+    const shouldCancel = () => token !== (isReparse ? state.clearToken : state.importToken);
+    const onPreview = rec.parsing ? (b, i, n) => { if (!shouldCancel()) addLivePreview(rec, b, i, n); } : undefined;
     try {
-      // 大文件图库重解析：无内存 bytes 时直接走流式 Blob 解析（不把整包读回内存）
-      if (!bytes && sourceFile && typeof sourceFile.slice === 'function' && BC.convert && typeof BC.convert.parseBlobAsync === 'function') {
+      // 大文件图库重解析：无内存 bytes 时走流式 Blob 解析
+      if ((!bytes || !bytes.byteLength) && sourceFile && typeof sourceFile.slice === 'function' && BC.convert && typeof BC.convert.parseBlobAsync === 'function') {
         if (state.shapeLib && (!opts || opts.shapeResources !== state.shapeLib)) {
           opts = Object.assign({}, opts || {}, { shapeResources: state.shapeLib });
         }
+        const limiter = typeof createStreamingTipLimiter === 'function' ? createStreamingTipLimiter(sourceFile.size) : null;
         const parsed = await BC.convert.parseBlobAsync(displayName, sourceFile, rec.kind || 'procreate', Object.assign({}, opts, {
           onPreview: onPreview,
+          onBrushReady: limiter ? limiter.onBrushReady : undefined,
+          onSampleReady: limiter ? limiter.onSampleReady : undefined,
           onProgress: function (p, text) { if (!shouldCancel()) setProgress(p * 0.95, text + '：' + displayName); },
           shouldCancel: shouldCancel
         }));
@@ -483,7 +580,7 @@
         setProgress(null);
         await restoreHsjResources(parsed);
         if (shouldCancel()) return;
-        await adoptParsed(rec, null, parsed, displayName, sourceFile);
+        await adoptParsed(rec, null, parsed, displayName, sourceFile, shouldCancel);
         return;
       }
       // Photoshop 采样不需要图库。其余格式保留主线程图库引用，避免复制整库。
@@ -503,20 +600,27 @@
       const useWorker = !(opts && opts.shapeResources) && big && (transferInput || bytes.length <= 256 * 1024 * 1024) &&
         window.Worker && !workerBroken && /^https?:/.test(location.protocol);
       if (useWorker) {
+        let activeJobId = null;
         try {
           setProgress(0, '后台解析：' + displayName);
-          if (rec.parsing) state.cancelImportWorker = () => killWorker('已停止本次导入');
+          if (rec.parsing) {
+            state.cancelImportWorker = () => activeJobId !== null
+              ? cancelWorkerJob(activeJobId, '已停止本次导入')
+              : cancelAllWorkerJobs('已停止本次导入');
+          }
           const parsed = await parseViaWorker(displayName, bytes, opts, function (p, stage) {
             if (!shouldCancel()) setProgress(p * 0.95, (stage || '后台解析') + '：' + displayName);
-          }, onPreview, transferInput);
+          }, onPreview, transferInput, function (id) { activeJobId = id; });
           if (shouldCancel()) return;
           setProgress(null);
           await restoreHsjResources(parsed);
           if (shouldCancel()) return;
-          await adoptParsed(rec, bytes, parsed, displayName, sourceFile);
+          await adoptParsed(rec, bytes, parsed, displayName, sourceFile, shouldCancel);
           return;
         } catch (e) {
+          if (rec.parsing) state.cancelImportWorker = null;
           if (shouldCancel()) return;
+          if (e && e.workerParseError) throw e;
           clearLivePreview(rec);
           if (transferInput && !bytes.byteLength) {
             bytes = await readFileBytes(sourceFile, { shouldCancel: shouldCancel });
@@ -543,12 +647,12 @@
         setProgress(null);
         await restoreHsjResources(parsed);
         if (shouldCancel()) return;
-        await adoptParsed(rec, bytes, parsed, displayName, sourceFile);
+        await adoptParsed(rec, bytes, parsed, displayName, sourceFile, shouldCancel);
       } else {
         const parsed = BC.convert.parseFile(displayName, bytes, opts);
         await restoreHsjResources(parsed);
         if (shouldCancel()) return;
-        await adoptParsed(rec, bytes, parsed, displayName, sourceFile);
+        await adoptParsed(rec, bytes, parsed, displayName, sourceFile, shouldCancel);
       }
     } catch (e) {
       if (shouldCancel()) return;
@@ -656,16 +760,26 @@
     abrByDir.forEach(function (abrs, k) {
       const pats = patByDir.get(k);
       if (!pats || !pats.length) return;
+      // 同次检查的标记和数量都相同才可复用。删除有冲突的 PAT 后，
+      // 即使只是追加其他格式，也要重新检查剩下的配套图案。
+      const prev = abrs[0]._patBatch;
+      if (prev && prev.dir === k && prev.abrCount === abrs.length && prev.patCount === pats.length &&
+          abrs.every(ar => ar._patBatch === prev) && pats.every(pr => pr._patBatch === prev)) return;
       const r = BC.convert.matchCompanionPatterns(abrs, pats);
+      const batch = {dir:k, abrCount:abrs.length, patCount:pats.length};
+      abrs.forEach(ar => { ar._patBatch = batch; });
+      pats.forEach(pr => { pr._patBatch = batch; });
       if (!r || (!r.matchedBrushes && !r.linkedBrushes)) return;
       totalMatched += r.matchedBrushes || 0;
       totalLinked += r.linkedBrushes || 0;
       (r.matchedPats || []).forEach(function (pr) { if (allMatchedPats.indexOf(pr) < 0) allMatchedPats.push(pr); });
     });
     if (!totalMatched && !totalLinked) return { matchedBrushes: 0, linkedBrushes: 0, matchedPats: [] };
+    let newlyPairedPats = 0;
     allMatchedPats.forEach(function (pr) {
       if (!pr._autoPairedToAbr) {
         pr._autoPairedToAbr = true;
+        newlyPairedPats++;
         if (Array.isArray(pr.brushes)) {
           pr.brushes.forEach(function (b) { if (b) b.enabled = false; });
         }
@@ -674,16 +788,18 @@
         if (pr.warnings.indexOf(note) < 0) pr.warnings.unshift(note);
       }
     });
-    // 把已自动匹配变灰的配套 PAT 沉到列表底部，让真正待导出的 ABR 笔刷组留在最前面
-    state.files.sort(function (a, b) {
-      const ap = a && a._autoPairedToAbr ? 1 : 0;
-      const bp = b && b._autoPairedToAbr ? 1 : 0;
-      return ap - bp;
-    });
-    render();
-    syncSelectionUI();
-    const count = totalMatched || totalLinked;
-    toast('已自动将配套 PAT 纹理匹配到 ' + count + ' 支 ABR 笔刷', 5000);
+    if (totalMatched > 0 || newlyPairedPats > 0) {
+      // 把已自动匹配变灰的配套 PAT 沉到列表底部，让真正待导出的 ABR 笔刷组留在最前面
+      state.files.sort(function (a, b) {
+        const ap = a && a._autoPairedToAbr ? 1 : 0;
+        const bp = b && b._autoPairedToAbr ? 1 : 0;
+        return ap - bp;
+      });
+      render();
+      syncSelectionUI();
+      const count = totalMatched || totalLinked;
+      toast('已自动将配套 PAT 纹理匹配到 ' + count + ' 支 ABR 笔刷', 5000);
+    }
     return { matchedBrushes: totalMatched, linkedBrushes: totalLinked, matchedPats: allMatchedPats };
   }
 
@@ -709,15 +825,19 @@
     });
     if (hasSplitCandidates && BC.convert && typeof BC.convert.mergeLooseSplitFiles === 'function') {
       const splitMatcher = /(?:^|\/)(?:brush\.archive|toolnrm|(?:shape|grain|thumbnail)\.(?:png|jpe?g))|\.(?:ini|bmp|kpp|gtp|pat|gbr|gih|png)$/i;
-      const candidateItems = workList.filter(function (it) {
+      const isSplitCandidate = function (it) {
+        const base = String(it.name || '').toLowerCase();
+        if (!base || base.startsWith('.') || base === 'desktop.ini' || base === 'thumbs.db') return false;
+        if (it.file && typeof it.file.size === 'number' && it.file.size > 32 * 1024 * 1024) return false;
         return splitMatcher.test((it.relDir ? it.relDir + '/' : '') + it.name);
-      });
+      };
+      const candidateItems = workList.filter(isSplitCandidate);
       const totalLooseSize = candidateItems.reduce(function (s, it) { return s + (it.file && it.file.size ? it.file.size : 0); }, 0);
       if (candidateItems.length >= 2 && totalLooseSize <= 256 * 1024 * 1024) {
         const loaded = [];
         for (const it of workList) {
           if (token !== state.importToken) break;
-          if (!splitMatcher.test((it.relDir ? it.relDir + '/' : '') + it.name)) {
+          if (!isSplitCandidate(it)) {
             loaded.push({ file: it.file, name: it.name, relDir: it.relDir, bytes: null });
             continue;
           }
@@ -737,6 +857,7 @@
       // #262 用户点了「清空」/单卡✕：token 变了就停手，不再往新列表里 push
       if (token !== state.importToken) break;
       let rec = null;
+      let streamNotified = false;
       try {
         // 大文件（>64MB，含 >1GB 超大包）：优先用 Blob.slice() 流式按需读取，不一次性把整文件塞进 Uint8Array
         if (!item.bytes && f && typeof f.size === 'number' && f.size > STREAM_BLOB_THRESHOLD &&
@@ -746,6 +867,7 @@
             window.__brushLogs = window.__brushLogs || [];
             window.__brushLogs.push(new Date().toISOString() + ' 流式导入大文件 ' + f.name + ' ' + sizeText);
             toast('正在流式读取大文件（' + sizeText + '），请稍候…', 5000);
+            streamNotified = true;
           }
           const probe = await probeBlobKind(f);
           if (token !== state.importToken) break;
@@ -803,6 +925,9 @@
               await sleep(0);
               continue;
             }
+            // 非 Procreate 的特种 ZIP（如 Krita/SAI2/MTD/Painter）：回退整包读取前先释放目录与进度条
+            entries = null;
+            setProgress(null);
           } else if ((probe.kind === 'abr' || probe.kind === 'bru') &&
               BC.convert && typeof BC.convert.parseBlobAsync === 'function') {
             rec = makeRecord(f.name, null, item.relDir);
@@ -823,7 +948,9 @@
             continue;
           }
         }
-        const bytes = item.bytes || await readFileBytes(f, { shouldCancel: shouldCancelImport }).catch(function (e) {
+        const preloadedBytes = item.bytes;
+        item.bytes = null;
+        const bytes = preloadedBytes || await readFileBytes(f, { shouldCancel: shouldCancelImport }).catch(function (e) {
           if (e && /已停止本次导入/.test(e.message)) return null;
           if (e && /out of memory|allocation failed|Array buffer allocation/i.test(e.message)) throw e;
           return null;
@@ -839,7 +966,7 @@
         }
         const mb = Math.round(bytes.length / 1048576);
         if (bytes.length > 1024 * 1024 * 1024) toast('该单文件超过 1GB，网页版可能内存紧张；若失败可改用桌面版或调低笔尖最大边长', 8000);
-        if (bytes.length > 150 * 1024 * 1024) {
+        if (bytes.length > 150 * 1024 * 1024 && !streamNotified) {
           window.__brushLogs = window.__brushLogs || [];
           window.__brushLogs.push(new Date().toISOString() + ' 大文件 ' + f.name + ' ' + mb + 'MB');
           toast('文件较大（' + mb + 'MB）：正在读取与解析，大文件可能需要 1~2 分钟', 5000);
@@ -865,6 +992,7 @@
             await addZip(f.name, bytes, 0, token, item.relDir);
             setProgress(null);
           } catch (e) {
+            setProgress(null);
             if (token !== state.importToken) break;
             rec = makeRecord(f.name, null, item.relDir);
             rec.error = friendlyError(e.message) || '压缩包解析失败';
@@ -882,7 +1010,7 @@
         if (token !== state.importToken) break;
         if (!kind) {
           rec.parsing = false;
-          rec.error = '无法识别的文件格式（支持 .abr/.tpl/.bru/.brush/.brushset/.sut/.mtd/.gobrush/.gbr/.gih/.myb/.prbr/.kpp/.bundle/.brushcategory、toolnrm 等，或包含笔刷的 ZIP）';
+          rec.error = '无法识别的文件格式（支持 .abr/.tpl/.bru/.brush/.brushset/.sut/.mtd/.gobrush/.gbr/.gih/.gdyn/.bs/.myb/.prbr/.kpp/.bundle/.brushcategory、toolnrm 等，或包含笔刷的 ZIP）';
           render(rec);
           continue;
         }
@@ -910,12 +1038,14 @@
         }
         setProgress(null);
         toast('导入失败：' + (e && e.message ? e.message : e), 6000);
+      } finally {
+        item.bytes = null;
       }
     }
     if (token === state.importToken) reconcileCompanionPatterns();
     } finally {
       state.importing = Math.max(0, state.importing - 1);
-      setProgress(null);
+      if (token === state.importToken) setProgress(null);
       updateConvertButton();
     }
   }
@@ -937,16 +1067,13 @@
 
   function createStreamingTipLimiter(fileSize) {
     const baseCap = typeof parsedTipLimit === 'function' ? parsedTipLimit() : 2048;
-    const isDesktop = !!(typeof window !== 'undefined' && window.BrushDesktop);
-    const pixelBudgetBytes = fileSize > 512 * 1024 * 1024
-      ? (isDesktop ? 1800 * 1024 * 1024 : 768 * 1024 * 1024)
-      : Infinity;
-    let decodedBytes = 0;
+    const images = createImportImageBudget();
     let autoCapped = false;
     const resized = new WeakMap();
+    const countImageBytes = images.count;
 
     function currentCap() {
-      if (decodedBytes >= pixelBudgetBytes && baseCap > 512) {
+      if (fileSize > 512 * 1024 * 1024 && images.reached() && baseCap > 512) {
         autoCapped = true;
         return 512;
       }
@@ -955,33 +1082,34 @@
 
     function shrinkRgbaTip(t) {
       if (!t || !t.rgba || !t.w || !t.h) return t;
+      if (resized.has(t)) return resized.get(t);
       const cap = currentCap();
       const side = Math.max(t.w, t.h);
       if (side <= cap) {
-        decodedBytes += t.rgba.byteLength || (t.w * t.h * 4);
+        countImageBytes(t, t.rgba.byteLength || (t.w * t.h * 4));
         return t;
       }
-      if (resized.has(t)) return resized.get(t);
       const k = cap / side;
       const nw = Math.max(1, Math.round(t.w * k)), nh = Math.max(1, Math.round(t.h * k));
       try {
         const rgba = BC.png.resize(t.rgba, t.w, t.h, nw, nh);
         const small = { w: nw, h: nh, rgba: rgba };
         resized.set(t, small);
-        decodedBytes += rgba.byteLength;
+        countImageBytes(small, rgba.byteLength);
         return small;
       } catch (e) {
-        decodedBytes += t.rgba.byteLength || (t.w * t.h * 4);
+        countImageBytes(t, t.rgba.byteLength || (t.w * t.h * 4));
         return t;
       }
     }
 
     function onSampleReady(t) {
       if (!t || !t.data || !t.w || !t.h) return t;
+      if (resized.has(t)) return resized.get(t);
       const cap = currentCap();
       const side = Math.max(t.w, t.h);
       if (side <= cap) {
-        decodedBytes += t.data.byteLength || (t.w * t.h);
+        countImageBytes(t, t.data.byteLength || (t.w * t.h));
         return t;
       }
       const k = cap / side;
@@ -990,11 +1118,13 @@
         const gray8 = BC.util.tipGray8(t);
         if (gray8 && typeof BC.util.resizeGray8 === 'function') {
           const data = BC.util.resizeGray8(gray8, t.w, t.h, nw, nh);
-          decodedBytes += data.byteLength;
-          return { w: nw, h: nh, bpp: 1, data: data, _importTipLimit: cap };
+          const small = { w: nw, h: nh, bpp: 1, data: data, _importTipLimit: cap };
+          resized.set(t, small);
+          countImageBytes(small, data.byteLength);
+          return small;
         }
       } catch (e) { /* keep original */ }
-      decodedBytes += t.data.byteLength || (t.w * t.h);
+      countImageBytes(t, t.data.byteLength || (t.w * t.h));
       return t;
     }
 
@@ -1004,15 +1134,19 @@
       const srcTip = b.tip, srcDual = b.dualTip;
       b.tip = shrinkRgbaTip(srcTip);
       b.dualTip = shrinkRgbaTip(srcDual);
+      if (b.dualSubBrush) {
+        if (b.dualSubBrush.tip) b.dualSubBrush.tip = shrinkRgbaTip(b.dualSubBrush.tip);
+      }
+      if (b.dualBrush) {
+        if (b.dualBrush.tip) b.dualBrush.tip = shrinkRgbaTip(b.dualBrush.tip);
+      }
+      images.apply(b, warnings);
       if (b.tip !== srcTip || (b.dualOn && b.dualTip !== srcDual)) {
         b._importTipLimit = Math.min(capBefore, b._importTipLimit || capBefore);
       }
-      if (b._grainRgba && b._grainRgba.rgba && b._grainRgba.w && b._grainRgba.h) {
-        b._grainRgba = shrinkRgbaTip(b._grainRgba);
-      }
       if (b.embeddedTips && b.embeddedTips.length) {
         b.embeddedTips = b.embeddedTips.map(function (t) {
-          const small = shrinkRgbaTip(t);
+          const small = t?.isSubGrain ? images.grain(t, warnings) : shrinkRgbaTip(t);
           if (small !== t && t.raw) small.raw = t.raw;
           if (small !== t && t.isSubGrain) small.isSubGrain = true;
           return small;
@@ -1050,7 +1184,7 @@
       setProgress(null);
       if (typeof restoreHsjResources === 'function') await restoreHsjResources(parsed);
       if (shouldCancel()) return;
-      await adoptParsed(rec, null, parsed, displayName, blob);
+      await adoptParsed(rec, null, parsed, displayName, blob, shouldCancel);
     } catch (e) {
       if (shouldCancel()) return;
       setProgress(null);
@@ -1082,13 +1216,26 @@
     const skipped = [];
     const warnings = [];
     let added = 0;
+    let firstReadableRec = null;
 
+    function bytesToB64(u8) {
+      if (typeof Buffer !== 'undefined') return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('base64');
+      let bin = '';
+      for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+      return btoa(bin);
+    }
+
+    // 预扫 CSP 解密侧车（仅按需读取 .params.json，tips/*.png 延后按引用读取）与 GIMP .gtp
     const gimpToolsByDir = new Map();
+    const decryptedGroups = new Map();
+    const invalidSidecars = new Set();
+    const sutEntriesMeta = [];
     for (const entry of entries) {
       if (token !== state.importToken) return added;
       if (entry.dir) continue;
-      const lower = entry.name.toLowerCase();
-      const parts = lower.split(/[\\/]/);
+      const norm = entry.name.replace(/\\/g, '/');
+      const lower = norm.toLowerCase();
+      const parts = lower.split('/');
       const base = parts.pop();
       if (parts.includes('__macosx') || lower.endsWith('.ds_store') || !base || base.startsWith('.')) continue;
       if (lower.endsWith('.gtp') && entry.size <= 2 * 1024 * 1024) {
@@ -1099,20 +1246,135 @@
           const bytes = await entry.readData();
           gimpToolsByDir.set(key, gimpToolsByDir.has(key) ? null : bytes);
         } catch (e) { failed.push({ name: entry.name, error: e.message || String(e) }); }
+        continue;
       }
+      if (/\.params\.json$/i.test(norm) && entry.size <= 8 * 1024 * 1024) {
+        const origParts = norm.split('/');
+        const idx = origParts.lastIndexOf('_decrypted');
+        if (idx >= 0 && origParts[idx + 1] && idx + 2 < origParts.length) {
+          const groupRoot = origParts.slice(0, idx + 2).join('/');
+          try {
+            const jsonBytes = await entry.readData();
+            const meta = JSON.parse(BC.util.utf8Decode(jsonBytes));
+            if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('CSP 配套参数不是有效的对象');
+            const leaf = origParts[idx + 1];
+            const metaSut = typeof meta.sut === 'string' ? meta.sut.replace(/\\/g, '/').split('/').pop().toLowerCase() : '';
+            const names = new Set([leaf.toLowerCase()]);
+            if (/\.sut$/.test(metaSut)) names.add(metaSut.slice(0, -4));
+            decryptedGroups.set(groupRoot, {
+              jsonBytes: jsonBytes, entriesByRel: new Map(), meta: meta,
+              directory: origParts.slice(0, idx).join('/'), leaf: leaf, names: names
+            });
+          } catch (e) {
+            invalidSidecars.add(entry);
+            failed.push({ name: entry.name, error: e && e.message ? e.message : String(e) });
+          }
+          continue;
+        }
+      }
+      if (lower.endsWith('.sut')) {
+        const origParts = norm.split('/');
+        const leaf = origParts.pop();
+        sutEntriesMeta.push({ entry: entry, directory: origParts.join('/'), base: leaf.toLowerCase().replace(/\.sut$/, '') });
+      }
+    }
+    if (decryptedGroups.size) {
+      for (const entry of entries) {
+        if (entry.dir) continue;
+        const norm = entry.name.replace(/\\/g, '/');
+        for (const [groupRoot, grp] of decryptedGroups) {
+          if (!norm.startsWith(groupRoot + '/')) continue;
+          grp.entriesByRel.set(norm.slice(groupRoot.length + 1), entry);
+          break;
+        }
+      }
+    }
+    const decryptedBySutEntry = new Map();
+    const usedDecryptedGroups = new Set();
+    function bindDecryptedGroups(sameDirectory) {
+      const key = (directory, nm) => (sameDirectory ? directory + '\0' : '') + nm;
+      const sutCounts = new Map(), byKey = new Map();
+      for (const info of sutEntriesMeta) {
+        if (decryptedBySutEntry.has(info.entry)) continue;
+        const k = key(info.directory, info.base);
+        sutCounts.set(k, (sutCounts.get(k) || 0) + 1);
+      }
+      for (const group of decryptedGroups.values()) {
+        if (usedDecryptedGroups.has(group)) continue;
+        for (const nm of group.names) {
+          const k = key(group.directory, nm);
+          if (byKey.has(k)) byKey.set(k, null);
+          else byKey.set(k, group);
+        }
+      }
+      let ambiguous = false;
+      for (const info of sutEntriesMeta) {
+        if (decryptedBySutEntry.has(info.entry)) continue;
+        const k = key(info.directory, info.base), group = byKey.get(k);
+        if (group === undefined) continue;
+        if (!group || [...group.names].reduce((n, nm) => n + (sutCounts.get(key(group.directory, nm)) || 0), 0) !== 1) {
+          ambiguous = true;
+          continue;
+        }
+        decryptedBySutEntry.set(info.entry, group);
+        usedDecryptedGroups.add(group);
+      }
+      return ambiguous;
+    }
+    if (decryptedGroups.size) {
+      bindDecryptedGroups(true);
+      if (bindDecryptedGroups(false)) {
+        warnings.push('压缩包里的同名 CSP 笔刷和配套素材无法唯一对应，已分开载入，没有猜测配对。');
+      }
+    }
+    async function loadDecryptedPayload(grp) {
+      const mats = Array.isArray(grp.meta.materials) ? grp.meta.materials : [];
+      const tips = [], loaded = new Map();
+      grp.warnings = [];
+      for (const m of mats) {
+        if (token !== state.importToken) return null;
+        const prev = m && m.previews && m.previews[0];
+        if (!prev || !prev.file) { tips.push(null); continue; }
+        const rel = String(prev.file).replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!loaded.has(rel)) {
+          const hit = grp.entriesByRel.get(rel);
+          let image = null;
+          if (!hit) grp.warnings.push('找不到 CSP 配套笔尖：' + rel);
+          else {
+            try { image = bytesToB64(await hit.readData()); }
+            catch (e) { grp.warnings.push('CSP 配套笔尖解压失败（' + hit.name + '）：' + (e && e.message || e)); }
+          }
+          loaded.set(rel,image);
+        }
+        tips.push(loaded.get(rel));
+      }
+      return {
+        json: grp.jsonBytes,
+        tips: tips,
+        name: (typeof grp.meta.brush_name === 'string' ? grp.meta.brush_name.trim() : '') || grp.leaf
+      };
     }
 
     const totalEntries = entries.length;
     for (let idx = 0; idx < totalEntries; idx++) {
       if (token !== state.importToken) break;
       const entry = entries[idx];
-      if (entry.dir) continue;
+      if (entry.dir || invalidSidecars.has(entry)) continue;
       const normName = entry.name.replace(/\\/g, '/');
       const lower = normName.toLowerCase();
       const parts = lower.split('/');
       const base = parts.pop();
       if (parts.includes('__macosx') || lower.endsWith('.ds_store') || !base || base.startsWith('.')) continue;
       if (lower.endsWith('.gtp')) continue;
+      // 属于 _decrypted/<name>/ 内部的文件归侧车消费，不作为独立笔刷或无关文件
+      let inDecryptedGroup = false;
+      if (decryptedGroups.size) {
+        for (const groupRoot of decryptedGroups.keys()) {
+          if (normName.startsWith(groupRoot + '/')) { inDecryptedGroup = true; break; }
+        }
+      }
+      if (inDecryptedGroup) continue;
+      // 流式模式下直接跳过明显非笔刷的无关大附件（如视频、文档、原画图片），避免无谓解压
       if (STREAM_SKIP_NON_BRUSH_EXT.test(base)) {
         skipped.push(entry.name);
         continue;
@@ -1126,6 +1388,7 @@
       const leaf = origParts.pop();
       const relDir = [outerDir].concat(origParts).filter(Boolean).join('/');
 
+      // Stored（无压缩）超大成员可直接零拷贝切子 Blob 接力流式解析/展开
       if (entry.size > STREAM_BLOB_THRESHOLD && entry.method === 0 && typeof entry.sliceBlob === 'function') {
         try {
           const subBlob = await entry.sliceBlob();
@@ -1139,7 +1402,8 @@
               const subKind = await BC.convert.detectZipBlob(leaf, subEntries);
               if (token !== state.importToken) break;
               if (!subKind) {
-                added += await addZipBlob(name + ' / ' + entry.name, subBlob, subEntries, depth + 1, token, relDir);
+                const childDir = [relDir, leaf.replace(/\.zip$/i, '')].filter(Boolean).join('/');
+                added += await addZipBlob(name + ' / ' + entry.name, subBlob, subEntries, depth + 1, token, childDir);
                 continue;
               }
               if (subKind === 'procreate') {
@@ -1153,6 +1417,7 @@
                 if (token !== state.importToken) break;
                 rec.parsing = false;
                 rec.fromZip = name;
+                if (!firstReadableRec && rec.brushes && rec.brushes.length) firstReadableRec = rec;
                 added++;
                 render(rec);
                 await sleep(0);
@@ -1169,6 +1434,7 @@
               if (token !== state.importToken) break;
               rec.parsing = false;
               rec.fromZip = name;
+              if (!firstReadableRec && rec.brushes && rec.brushes.length) firstReadableRec = rec;
               added++;
               render(rec);
               await sleep(0);
@@ -1198,13 +1464,14 @@
           continue;
         }
         try {
+          const childDir = [relDir, leaf.replace(/\.zip$/i, '')].filter(Boolean).join('/');
           if (data.length > STREAM_BLOB_THRESHOLD && typeof Blob !== 'undefined') {
             const subBlob = new Blob([data]);
             data = null;
             const subEntries = await BC.zip.readBlob(subBlob);
-            added += await addZipBlob(name + ' / ' + entry.name, subBlob, subEntries, depth + 1, token, relDir);
+            added += await addZipBlob(name + ' / ' + entry.name, subBlob, subEntries, depth + 1, token, childDir);
           } else {
-            added += await addZip(name + ' / ' + entry.name, data, depth + 1, token, relDir);
+            added += await addZip(name + ' / ' + entry.name, data, depth + 1, token, childDir);
           }
         } catch (e) {
           failed.push({ name: entry.name, error: e && e.message ? e.message : String(e) });
@@ -1216,6 +1483,30 @@
         continue;
       }
 
+      // Deflate 解出的超大笔刷成员转 Blob 走流式限流解析，并立即释放原 Uint8Array
+      if (data.length > STREAM_BLOB_THRESHOLD && (kind === 'procreate' || kind === 'abr' || kind === 'bru') &&
+          typeof Blob !== 'undefined' && BC.convert && typeof BC.convert.parseBlobAsync === 'function') {
+        const subBlob = new Blob([data]);
+        subBlob.name = leaf;
+        const sizeBytes = data.length;
+        data = null;
+        const rec = makeRecord(name + ' / ' + entry.name, null, relDir);
+        rec.sizeBytes = sizeBytes;
+        rec.archiveScope = archiveScope;
+        if (origParts.some(Boolean)) rec.hasSourceSubfolders = true;
+        rec.parsing = true;
+        render(rec);
+        await parseBlobRecord(rec, leaf, subBlob, kind, null, null);
+        if (token !== state.importToken) break;
+        rec.parsing = false;
+        rec.fromZip = name;
+        if (!firstReadableRec && rec.brushes && rec.brushes.length) firstReadableRec = rec;
+        added++;
+        render(rec);
+        await sleep(0);
+        continue;
+      }
+
       const rec = makeRecord(name + ' / ' + entry.name, null, relDir);
       rec.sizeBytes = data.length;
       rec.archiveScope = archiveScope;
@@ -1223,14 +1514,44 @@
       const gtpKey = (kind === 'gbr' || kind === 'gih')
         ? parts.join('/') + '\0' + base.replace(/\.(?:gbr|gih)$/i, '') : '';
       const gimpTool = gtpKey ? gimpToolsByDir.get(gtpKey) : null;
-      const innerOpts = gimpTool ? { gimpTool } : null;
+      const decGrp = kind === 'sut' ? decryptedBySutEntry.get(entry) : null;
+      const decrypted = decGrp ? await loadDecryptedPayload(decGrp) : null;
+      if (token !== state.importToken) break;
+      if (decGrp) rec.warnings = (rec.warnings || []).concat(decGrp.warnings);
+      const innerOpts = (gimpTool || decrypted) ? { gimpTool: gimpTool || undefined, decrypted: decrypted || undefined } : null;
       rec.parsing = true;
       render(rec);
       await parseRecord(rec, leaf, data, innerOpts);
-      data = null;
+      data = null; // 解析完立即释放单成员字节
       if (token !== state.importToken) break;
       rec.parsing = false;
       rec.fromZip = name;
+      if (!firstReadableRec && rec.brushes && rec.brushes.length) firstReadableRec = rec;
+      added++;
+      render(rec);
+      await sleep(0);
+    }
+
+    // 未配对到 .sut 的孤立 _decrypted 侧车作为独立 CSP 解密笔刷载入（对齐 expandArchive）
+    for (const [groupRoot, grp] of decryptedGroups) {
+      if (token !== state.importToken) break;
+      if (usedDecryptedGroups.has(grp)) continue;
+      const payload = await loadDecryptedPayload(grp);
+      if (token !== state.importToken) break;
+      const leafName = (payload.name || 'csp') + '.params.json';
+      const relDir = [outerDir, groupRoot].filter(Boolean).join('/');
+      const rec = makeRecord(name + ' / ' + groupRoot + '/' + leafName, null, relDir);
+      rec.sizeBytes = grp.jsonBytes.length;
+      rec.warnings = (rec.warnings || []).concat(grp.warnings);
+      rec.archiveScope = archiveScope;
+      if (groupRoot) rec.hasSourceSubfolders = true;
+      rec.parsing = true;
+      render(rec);
+      await parseRecord(rec, leafName, grp.jsonBytes, { decrypted: payload });
+      if (token !== state.importToken) break;
+      rec.parsing = false;
+      rec.fromZip = name;
+      if (!firstReadableRec && rec.brushes && rec.brushes.length) firstReadableRec = rec;
       added++;
       render(rec);
       await sleep(0);
@@ -1252,8 +1573,12 @@
     if (token === state.importToken && failed.length && typeof toast === 'function') {
       toast(failed.length + ' 个压缩包成员未读取，已列在文件列表', 6000);
     }
-    if (token === state.importToken && skipped.length && added && typeof toast === 'function') {
-      warnings.push('压缩包内 ' + skipped.length + ' 个不相关文件已忽略');
+    if (token === state.importToken && skipped.length && added) {
+      warnings.push('压缩包内 ' + skipped.length + ' 个不相关文件已忽略（' + skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? '…' : '') + '）');
+    }
+    if (token === state.importToken && warnings.length && firstReadableRec) {
+      firstReadableRec.warnings = Array.from(new Set(warnings.concat(firstReadableRec.warnings || [])));
+      render(firstReadableRec);
     }
     if (!added && !failed.length && token === state.importToken) {
       const rec = makeRecord(name, null, outerDir);
@@ -1295,6 +1620,11 @@
     const groupBySource = $('#optGroup') ? $('#optGroup').value === '1' : false;
     const selection = $('#optMode') ? $('#optMode').value : 'pack';
     const target = $('#optTarget') ? $('#optTarget').value : 'bru';
+    const ibisBakePaper = target === 'ibispaint' && $('#optIbisPaper')?.value === 'stamp';
+    const smallSize = target === 'ibispaint' && $('#optIbisSmallSize');
+    const smallSizeRaw = smallSize ? String(smallSize.value ?? '').trim() : '';
+    const ibisSmallSizePx = smallSize?.validity?.badInput ? NaN
+      : (smallSizeRaw === '' ? 0 : (Number(smallSizeRaw) === 0 ? NaN : Number(smallSizeRaw)));
     const library = selection === 'library' && target === 'brushset';
     const goGroups = selection === 'gogroups' && target === 'gopaint_set';
     const sai2Native = target === 'sai2' && $('#optSai2Native')?.value === 'tools';
@@ -1304,6 +1634,7 @@
     const goScatter = $('#optGoScatter') ? $('#optGoScatter').value : 'auto';
     const grainBake = $('#optGrainBake') ? $('#optGrainBake').value !== 'off' : true;
     const fidelity = $('#optFidelity') ? $('#optFidelity').value !== 'off' : true;
+    const referenceFrame = $('#optReferenceFrame')?.value === 'legacy' ? 'legacy' : 'target';
     const textureMode = $('#optTextureMode') ? $('#optTextureMode').value : 'pattern';
     const bruTexAsset = $('#optBruTex') ? $('#optBruTex').value : 'off';
     /* 【第412轮（作者：Lead）】第405轮的笔尖边缘 gamma 旋钮接进界面；1 = 不改 */
@@ -1312,15 +1643,16 @@
     const bruDensity = $('#optBruDensity') ? $('#optBruDensity').value : 'off';
     const scatterScale = $('#optScatterScale') && $('#optScatterScale').value !== 'auto' ? Number($('#optScatterScale').value) / 100 : undefined;
     const autoBatch = $('#optAutoBatch') ? $('#optAutoBatch').value !== '0' : true;
-    const dualBake = $('#optDualBake') ? $('#optDualBake').value !== '0' : true;
+    const rawDualBake = $('#optDualBake') ? $('#optDualBake').value !== '0' : true;
     const dualCompanion = $('#optDualCompanion') ? $('#optDualCompanion').value !== '0' : false;
     const dualPair = $('#optDualPair') ? $('#optDualPair').value !== '0' : true;
+    const dualBake = target === 'bru' && !dualPair ? true : rawDualBake;
     const bruSingleEntry = dualPair && $('#optBruEmbed')?.value === 'compact';
     const bruEmbed = !dualPair || $('#optBruEmbed')?.value !== '0';
     const compareReport = $('#optCompareReport') ? $('#optCompareReport').value === '1' : false;
     const burntOutline = $('#optBurntOutline') && $('#optBurntOutline').value === 'off' ? 'off' : 'outline';
     const gimpPreset = $('#optGimpPreset')?.value === '1';
-    return { ipPack:$('#optIpPack')?.value === 'native', gimpPreset, sai2Native, tipSize, sizeScale, spacingOverride, pressureMode, prefix, groupBySource, mode, nativeFolders, library, goGroups, target, packOut, goScatter, tipEdgeGamma, grainBake, fidelity, textureMode, bruTexAsset, bruMoving, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, bruSingleEntry, compareReport, burntOutline };
+    return { ipPack:$('#optIpPack')?.value === 'native', gimpPreset, sai2Native, tipSize, sizeScale, ibisSmallSizePx, ibisBakePaper, spacingOverride, pressureMode, prefix, groupBySource, mode, nativeFolders, library, goGroups, target, packOut, goScatter, tipEdgeGamma, grainBake, fidelity, referenceFrame, textureMode, bruTexAsset, bruMoving, bruDensity, scatterScale, autoBatch, dualBake, dualCompanion, dualPair, bruEmbed, bruSingleEntry, compareReport, burntOutline };
   }
 
   /* 提示条（toast） */
@@ -1343,6 +1675,8 @@
       case 'brushset': case 'brush': return 'Procreate笔刷';
       case 'kbundle': return 'Krita笔刷';
       case 'gbr': case 'gih': return 'GIMP笔刷';
+      case 'gdyn': return 'GIMP动态';
+      case 'bs': return 'MediBang脚本';
       case 'myb': return 'MyPaint笔刷';
       case 'prbr': return 'Infinite Painter笔刷';
       case 'ibispaint': return '爱笔思画笔刷';
@@ -1377,6 +1711,7 @@
 
   async function convertAllOnce(sink, force, recordsOverride, optionsOverride, directoryMap) {
     if (state.converting && !force) return;
+    const clearToken = state.clearToken;
     const opts = optionsOverride ? { ...optionsOverride } : getOpts();
     if (opts.sai2Native) {
       const files = $('#sai2SettingsFolder')?.files;
@@ -1404,12 +1739,15 @@
     render();
     const outFiles = [];
     const failed = [];
+    const sai2AutoQueue = [];
+    let sai2AutoOpts = null;
     const warnings = (opts.initialWarnings || []).slice();
-    const tipResolutionNotice = importTipResolutionNotice(
+    const tipResolutionNotice = opts.target === 'texture_png' ? '' : importTipResolutionNotice(
       records.flatMap(r => r.brushes.filter(b => b.enabled !== false)), opts.tipSize);
     if (tipResolutionNotice) warnings.push(tipResolutionNotice);
     const singleDual = b => BC.convert.bruCompactSource(b, opts);
     const bruOutcomes = new Map(), bruInkOutcomes = new Map(), goPaintOutcomes = new Map();
+    const gihFrames = new Map();
     function noteGoPaint(format, list, made) {
       // 只转交刚写出的结果，不在 UI 猜测实际是否保留了副笔。
       const outcomes = format === 'gopaint_set' ? (made.goPaintDualOutcomes || []) : [made.goPaintDualOutcome];
@@ -1428,6 +1766,8 @@
     function noteBruFallback(b, fallback, written) {
       if (fallback.route === 'bake' && written?.dualBakeProtected) {
         fallback = { ...fallback, route: 'main', guardApplied: true };
+      } else if (fallback.route === 'bake' && written?.bruStaticSecondaryGrain) {
+        fallback = { ...fallback, secondaryGrain: true, staticTransfer: written.bruStaticTransfer };
       }
       bruOutcomes.set(b, fallback);
       warnings.unshift('画世界「' + (b.name || '未命名') + '」：' + BC.convert.bruCompactFallbackStatus(fallback));
@@ -1443,11 +1783,16 @@
     } catch (e) { /* 补挂失败不影响转换 */ }
     try {
       const auditList = [];
-      for (const rec of records) for (const b of (rec.brushes || [])) auditList.push(b);
+      for (const rec of records) for (const b of (rec.brushes || [])) if (b && b.enabled !== false) auditList.push(b);
       if (BC.convertReport?.sourceExportWarnings) warnings.push(...BC.convertReport.sourceExportWarnings(auditList, opts.target, opts));
       if (BC.convert.tipSourceHint) {
         const list = opts.target === 'abr' ? abrTipAuditList(auditList, opts) : auditList;
-        BC.convert.tipSourceHint(BC.convert.tipSourceAudit(list, opts)).forEach(function (m) { warnings.push(m); });
+        const auditOpts = Object.assign({}, opts, {
+          shapeLibLoading: !!(state.shapeLibLoading && !(state.shapeLib && state.shapeLib.size)),
+          hsjShapesLoading: !!(state.hsjShapesLoading && !BC.hsjShapes),
+          hsjTexLoading: !!(state.hsjTexLoading && !BC.hsjTextures)
+        });
+        BC.convert.tipSourceHint(BC.convert.tipSourceAudit(list, auditOpts)).forEach(function (m) { warnings.push(m); });
       }
     } catch (e) { /* 提示失败不影响转换 */ }
     // ABR 目标：真实纹理按「来源笔刷组」各出一批 PAT，命名「先导入这个-组名-纹理.pat」（同组多张加 #2），
@@ -1460,38 +1805,50 @@
     if (includeAbrPatterns || includeTplBackup) {
       try {
         const groups = new Map(); // 组名 -> 本组里还没出过 PAT 的纹理笔刷
-        const seenTexture = new Set();
+        const seenTexture = new Map();
         let missingTextures = 0;
         for (const rec of records) {
           const base = rec.baseName || String(rec.name || '').replace(/\.[^.]+$/, '') || '笔刷组';
           const gname = BC.convert.sanitizeName((opts.prefix || '') + base, 0, true);
           for (const b of (rec.brushes || [])) {
-          if (!b || b.enabled === false || !b.hasTexture) continue;
-            const t = BC.convert.textureGray(b);
-            if (!t) { missingTextures++; continue; }
-            // 同一张纹理只出一个 PAT：按内容去重，归属它第一次出现的组
-            const key = t.w + 'x' + t.h + ':' + BC.util.md5(t.gray);
-            if (seenTexture.has(key)) continue;
-            seenTexture.add(key);
+            if (!b || b.enabled === false || !b.hasTexture) continue;
+            // Match the writer's blank-tile guard before assigning a group.
+            // A known blank needs no PAT. An unresolved reference needs a warning.
+            const key = BC.convert.textureKey(b);
+            if (!key) {
+              if (!BC.convert.textureGray(b)) missingTextures++;
+              continue;
+            }
+            // A later native BRU can use the same raw tile with different
+            // paper levels. Keep it in the first tile's group for one PAT.
+            if (seenTexture.has(key)) {
+              if (b.source === 'bru' && includeAbrPatterns && opts.textureMode === 'pattern' &&
+                  opts.referenceFrame !== 'legacy' && opts.fidelity !== false)
+                groups.get(seenTexture.get(key)).push(b);
+              continue;
+            }
+            seenTexture.set(key,gname);
             if (!groups.has(gname)) groups.set(gname, []);
             groups.get(gname).push(b);
           }
         }
         let patCount = 0, patFileCount = 0;
         for (const [gname, list] of groups) {
-          const pat = BC.convert.makePatternFile(list, { size: 256, groupName: gname });
+          const pat = BC.convert.makePatternFile(list, { ...opts, size: 256, groupName: gname });
           if (opts.textureMode === 'pattern') {
             if (!commonPatRefs) commonPatRefs = new Map();
             pat.refs.forEach(function (v, k) { commonPatRefs.set(k, v); });
+            if (Array.from(pat.refs.values()).some(v => v.bruPaper?.length))
+              warnings.push('已为画世界固定纸纹保留原图，并附带匹配墨量的图案。使用匹配图案的 PS 笔刷将亮度和对比度归零。');
           }
           for (const f of (pat.files || [])) { outFiles.push({ name: f.name + '.pat', data: f.bytes }); patFileCount++; }
           patCount += pat.count;
         }
-        if (patFileCount) {
+        if (patFileCount && opts.textureMode === 'pattern') {
           warnings.push('已把 ' + patCount + ' 张纹理打包成 ' + patFileCount + ' 个 PAT：' +
-            (opts.textureMode === 'pattern' ? '先在 PS「图案」面板导入 PAT，再导入笔刷，纹理自动关联，不用逐支选' : '按需导入 PS「图案」面板即可'));
+            '先在 PS「图案」面板导入 PAT，再导入笔刷，纹理自动关联，不用逐支选');
         }
-        if (missingTextures) warnings.push(missingTextures + ' 支笔刷缺少原纹理图片，未收入本次 PAT');
+        if (missingTextures) warnings.push(missingTextures + ' 支笔刷缺少原纹理图片，未收入本次 PAT。请同时载入原图案或配套 PAT 后重试。');
       } catch (e) { warnings.push('纹理 PAT 生成失败：' + e.message); }
     }
     // 保真下不能悄悄把原生可调纹理替成像素。明确报告烘焙没有执行，
@@ -1760,6 +2117,8 @@
         sai2Native: opts.sai2Native,
         maxTipSize: opts.tipSize,
         sizeScale: opts.sizeScale,
+        ibisSmallSizePx: opts.ibisSmallSizePx,
+        ibisBakePaper: opts.ibisBakePaper,
         spacingOverride: opts.spacingOverride,
         pressure: pressureOpt(),
         pkgId: rec.pkgId,
@@ -1770,6 +2129,7 @@
         noTextureBake: opts.grainBake === false,
         patternRefs: photoshop ? commonPatRefs : null,
         fidelity: opts.fidelity === false ? false : undefined,
+        referenceFrame: opts.referenceFrame,
         textureMode: photoshop ? opts.textureMode : undefined,
         bruTexAsset: opts.bruTexAsset && opts.bruTexAsset !== 'off' ? opts.bruTexAsset : undefined,
         /* 第293轮（作者：Claude）R292-01：以前选「实验浓度归一」传的是 undefined，内核按 off 处理，选了等于没选 */
@@ -1980,8 +2340,13 @@
       await new Promise(function (r) { setTimeout(r, 0); });
       const list = rec.brushes.filter(b => b.enabled !== false);
       if (!list.length) continue;
-      if (list.some(function (b) { return b.dualOn && !b.dualTip && !(b.dualSubBrush && b.dualSubBrush.bruProceduralTip); })) {
-        warnings.push('部分双笔刷缺少副笔图像，无法完整写出；请提供含主副笔资源的原始整包');
+      const targetSupportsDual = ['bru', 'abr', 'tpl', 'udongman', 'udongman_sut', 'udongman_mtd',
+        'gopaint', 'gopaint_set', 'gopaint_abr', 'brush', 'brushset', 'kbundle', 'ibispaint', 'painter', 'all']
+        .includes(opts.target || 'bru');
+      if (targetSupportsDual && !(opts.target === 'bru' && opts.dualPair === false && opts.dualBake === false) &&
+          list.some(function (b) { return b.dualOn && !b.dualTip && !(b.dualSubBrush && b.dualSubBrush.bruProceduralTip); })) {
+        const dualMissMsg = '部分双笔刷缺少副笔图像，无法完整写出；请提供含主副笔资源的原始整包';
+        if (!warnings.includes(dualMissMsg)) warnings.push(dualMissMsg);
       }
       const targets = opts.target === 'all' ? ALL_FORMATS : [opts.target || 'bru'];
       const relDir = String(rec.relDir || '').replace(/^\/+|\/+$/g, '');
@@ -1991,12 +2356,6 @@
          那个 ABR 是早年 BRU 还不支持双笔刷时的兜底，现在单支 BRU 已能内嵌副笔
          （f119 + 记录末尾副图），画世界自己就能表达双笔；而额外那个 ABR 在画世界
          里打开会闪退。实测反馈后直接移除这条出口。 */
-      if ((opts.target === 'brush' || opts.target === 'brushset') && list.some(function (b) { return b.dualOn; })) {
-        warnings.push('Procreate 双笔刷已写入独立 Sub01 副笔，未烘焙主笔；请在 Procreate 验证效果');
-      }
-      if (opts.target === 'all' && opts.mode === 'pack') {
-        warnings.push('全部格式：会生成 ' + ALL_FORMATS.length + ' 种格式，文件较多，请耐心等待');
-      }
       if (opts.mode === 'pack') {
         // whole set -> one file per target format
         setProgress(doneCount / totalBrushes, '正在打包 ' + (rec.baseName || rec.name) + '（' + list.length + ' 支）…');
@@ -2056,44 +2415,59 @@
               const nextName = BC.util.createExportNamer(60);
               const presets = [];
               for (const b of list) {
+                if (state.cancelRequested) break;
                 await sleep(0);
                 if (state.cancelRequested) break;
-                const name = nextName(BC.convert.sanitizeName(opts.prefix + (b.name || 'brush'), 0, false));
-                const made = BC.convert.makePrbr({...b, name}, { ...commonOpts(rec, fmt), ipPack:true });
-                presets.push({ name, data:made.bytes });
-                for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
+                try {
+                  const name = nextName(BC.convert.sanitizeName(opts.prefix + (b.name || 'brush'), 0, false));
+                  const made = BC.convert.makePrbr({...b, name}, { ...commonOpts(rec, fmt), ipPack:true });
+                  presets.push({ name, data:made.bytes });
+                  for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
+                } catch (e) {
+                  if (e && e.code === 'ABORTED') { state.cancelRequested = true; break; }
+                  failed.push((b.name || '未命名') + '（.' + fmt + '）：' + e.message);
+                }
               }
               if (!state.cancelRequested && presets.length) {
                 const file = uniqueFile(base, '.przp');
                 const group = file.split('/').pop().slice(0, -5);
                 outFiles.push({name:file, data:BC.convert.packPrbrFiles(group, presets)});
               }
-            } else if (fmt === 'brush' || fmt === 'gbr' || fmt === 'myb' || fmt === 'prbr') {
+            } else if (['brush', 'gbr', 'myb', 'prbr', 'gdyn', 'bs'].includes(fmt)) {
               for (const b of list) {
                 if (state.cancelRequested) break;
                 await sleep(0);
                 if (state.cancelRequested) break;
-                const co = commonOpts(rec, fmt);
-                const made = fmt === 'brush'
-                  ? BC.convert.makeProcreateBrush(b, co)
-                  : fmt === 'gbr' ? BC.convert.makeGbr(b, co)
-                  : fmt === 'myb' ? BC.convert.makeMyb(b, co)
-                  : BC.convert.makePrbr(b, co);
-                const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'brush'), 0, true);
-                const path = fmt === 'brush' ? groupDir(groupPath(b), outer) : '';
-                if (path) hasFolders = true;
-                if (fmt === 'gbr') appendGimp(made, job.dir + path + bname, '.gbr', allocate);
-                else if (fmt === 'prbr') appendPrbr(made, job.dir + bname, allocate);
-                else outFiles.push({ name: uniqueFile(path + bname, '.' + fmt), data: made.bytes });
-                if (fmt === 'brush' || fmt === 'prbr') {
+                try {
+                  const co = commonOpts(rec, fmt);
+                  const made = fmt === 'brush'
+                    ? BC.convert.makeProcreateBrush(b, co)
+                    : fmt === 'gbr' ? BC.convert.makeGbr(b, co)
+                    : fmt === 'gdyn' ? BC.convert.makeGdyn(b, co)
+                    : fmt === 'bs' ? BC.convert.makeBs(b, co)
+                    : fmt === 'myb' ? BC.convert.makeMyb(b, co)
+                    : BC.convert.makePrbr(b, co);
+                  const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'brush'), 0, true);
+                  const path = fmt === 'brush' ? groupDir(groupPath(b), outer) : '';
+                  if (path) hasFolders = true;
+                  if (fmt === 'gbr') appendGimp(made, job.dir + path + bname, '.gbr', allocate);
+                  else if (fmt === 'prbr') appendPrbr(made, job.dir + bname, allocate);
+                  else outFiles.push({ name: uniqueFile(path + bname, '.' + fmt), data: made.bytes });
                   for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
+                } catch (e) {
+                  if (e && e.code === 'ABORTED') { state.cancelRequested = true; break; }
+                  failed.push((b.name || '未命名') + '（.' + fmt + '）：' + e.message);
                 }
               }
             } else if (fmt === 'sai2') {
-              const made = BC.convert.makeSai2Pack(list, commonOpts(rec));
+              const sai2Opts = commonOpts(rec, fmt);
+              const made = BC.convert.makeSai2Pack(list, sai2Opts);
               outFiles.push({ name: uniqueFile(base, '.zip'), data: made.bytes });
               if (made.warnings && made.warnings.length) warnings.push(...made.warnings);
-              if (!opts.sai2Native) autoSaveSai2ToFolder(list, commonOpts(rec)).catch(function () { /* 已在内部记日志 */ });
+              if (!opts.sai2Native) {
+                sai2AutoQueue.push(...list);
+                if (!sai2AutoOpts) sai2AutoOpts = sai2Opts;
+              }
             } else if (fmt === 'kbundle') {
               const made = BC.convert.makeKritaBundle(list, commonOpts(rec));
               outFiles.push({ name: uniqueFile(base, '.bundle'), data: made.bytes });
@@ -2106,38 +2480,65 @@
                  单支笔刷若开了散布，makeGih 内部会做成「N 个偏移副本 + sel0:random」。 */
               const made = BC.convert.makeGihFiles(list, commonOpts(rec, fmt));
               for (const f of made.files) {
+                if (f.frame && list[f.sourceIndex]) gihFrames.set(list[f.sourceIndex], f.frame);
                 const name = opts.prefix ? BC.convert.sanitizeName(opts.prefix + f.name, 0, true) : f.name;
                 appendGimp(f, job.dir + name, '.gih', allocate);
               }
-              if (made.warnings && made.warnings.length) warnings.push(...made.warnings);
+              for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
             } else if (fmt === 'painter') {
               const made = BC.convert.makePainter(list, commonOpts(rec), sourceName);
               outFiles.push({ name: uniqueFile(base, '.brushcategory'), data: made.bytes });
+              for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
             } else if (fmt === 'ibispaint') {
               const made = BC.convert.makeIbisPaintPack(list, commonOpts(rec));
               outFiles.push({ name: uniqueFile(base, made.ext || '.ipv'), data: made.bytes });
               for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
             } else if (fmt === 'mbini') {
               for (const b of list) {
-                const made = BC.convert.makeMediBangIniPack([b], commonOpts(rec));
-                for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
-                const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'medibang'), 0, true);
-                outFiles.push({ name: uniqueFile(bname, '.zip'), data: made.bytes });
+                if (state.cancelRequested) break;
+                await sleep(0);
+                if (state.cancelRequested) break;
+                try {
+                  const made = BC.convert.makeMediBangIniPack([b], commonOpts(rec));
+                  for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
+                  const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'medibang'), 0, true);
+                  outFiles.push({ name: uniqueFile(bname, '.zip'), data: made.bytes });
+                } catch (e) {
+                  if (e && e.code === 'ABORTED') { state.cancelRequested = true; break; }
+                  failed.push((b.name || '未命名') + '（.' + fmt + '）：' + e.message);
+                }
               }
             } else if (fmt === 'medibang') {
               for (const b of list) {
-                const made = BC.convert.makeMediBangBrush(b, commonOpts(rec));
-                for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
-                const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'medibang'), 0, true);
-                outFiles.push({ name: uniqueFile(bname, '.zip'), data: made.bytes });
+                if (state.cancelRequested) break;
+                await sleep(0);
+                if (state.cancelRequested) break;
+                try {
+                  const made = BC.convert.makeMediBangBrush(b, commonOpts(rec));
+                  for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
+                  const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'medibang'), 0, true);
+                  outFiles.push({ name: uniqueFile(bname, '.zip'), data: made.bytes });
+                } catch (e) {
+                  if (e && e.code === 'ABORTED') { state.cancelRequested = true; break; }
+                  failed.push((b.name || '未命名') + '（.' + fmt + '）：' + e.message);
+                }
               }
             } else if (fmt === 'png') {
               const made = BC.convert.makeTipPngPack(list, commonOpts(rec));
               outFiles.push({ name: uniqueFile(base, '.zip'), data: made.bytes });
+              for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
             } else if (fmt === 'texture_png') {
               for (const b of list) {
-                const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'brush'), 0, true);
-                emitTexturePng(b, bname);
+                if (state.cancelRequested) break;
+                await sleep(0);
+                if (state.cancelRequested) break;
+                try {
+                  const bname = BC.convert.sanitizeName(opts.prefix + (b.name || 'brush'), 0, true);
+                  emitTexturePng(b, bname);
+                } catch (e) {
+                  if (e && e.code === 'ABORTED') { state.cancelRequested = true; break; }
+                  failed.push((b.name || '未命名') + '（.' + fmt + '）：' + e.message);
+                }
               }
             } else if (fmt === 'gopaint_set') {
               // 文件名可带导出的日期；不能在未要求改名时把它写成 App 内的组名。
@@ -2154,9 +2555,17 @@
               noteGoPaint(fmt, list, made);
             } else if (fmt === 'gopaint') {
               for (const b of list) {
-                const made = BC.convert.makeGoPaintBrush(b, commonOpts(rec, fmt));
-                outFiles.push({ name: uniqueFile(BC.convert.sanitizeName(opts.prefix + (b.name || 'gopaint'), 0, true), '.gobrush'), data: made.bytes });
-                noteGoPaint(fmt, [b], made);
+                if (state.cancelRequested) break;
+                await sleep(0);
+                if (state.cancelRequested) break;
+                try {
+                  const made = BC.convert.makeGoPaintBrush(b, commonOpts(rec, fmt));
+                  outFiles.push({ name: uniqueFile(BC.convert.sanitizeName(opts.prefix + (b.name || 'gopaint'), 0, true), '.gobrush'), data: made.bytes });
+                  noteGoPaint(fmt, [b], made);
+                } catch (e) {
+                  if (e && e.code === 'ABORTED') { state.cancelRequested = true; break; }
+                  failed.push((b.name || '未命名') + '（.' + fmt + '）：' + e.message);
+                }
               }
             } else if (fmt === 'gopaint_abr') {
               const made = BC.convert.makeGoPaintAbr(list, commonOpts(rec, fmt));
@@ -2210,7 +2619,7 @@
                 // 明确选择 ABR 时，原样也是有效输出。需确认同一原包的每支都在原位，
                 // 且仍是解析时的指纹；不能只看文件名和当前列表长度。
                 const pack = list[0]._rawAbrPack;
-                if (opts.target === 'abr' && opts.textureMode === 'pattern' && !rec.batchSource &&
+                if (opts.target === 'abr' && opts.textureMode === 'pattern' && !rec.batchSubset &&
                     pack?.bytes?.length && pack.count === list.length && list.every((b, i) =>
                       b.source === 'abr' && b._rawAbrPack === pack && b._rawAbrIndex === i && b._rawAbrBase === b._rawBrushState)) {
                   const original = BC.convert.makeAbrPassthrough(pack.bytes);
@@ -2220,9 +2629,10 @@
                   const exceeds = tip => tip && Math.max(tip.w, tip.h) > limit;
                   const overLimit = limit > 0 && limit < 2048 && list.some(b =>
                     (b._rawSample && exceeds(b.tip)) || (b.dualBrush?.uuid && exceeds(b.dualTip)));
-                  warnings.push((rec.name || 'ABR') + (overLimit
-                    ? '：已原样导出整包 ABR，未应用 ' + limit + ' px 上限；如需缩小采样图，请关闭「还原优先」再导出'
-                    : '：未修改，已原样导出整包 ABR'));
+                  if (overLimit) {
+                    warnings.push((rec.name || 'ABR') +
+                      '：已原样导出整包 ABR，未应用 ' + limit + ' px 上限；如需缩小采样图，请关闭「还原优先」再导出');
+                  }
                 } else {
                   skippedAbr += list.length;
                   warnings.push((rec.name || 'ABR') + '：源文件已经是 .abr 且整包导出，跳过（如需筛选/拆分，请只勾选部分笔刷）');
@@ -2252,6 +2662,8 @@
                   throw new Error('没有生成可导出的 ABR 笔刷');
                 }
                 outFiles.push({ name: uniqueFile(base, '.abr'), data: made.bytes });
+                if (made.patternWarning && !warnings.includes(made.patternWarning)) warnings.push(made.patternWarning);
+                for (const w of made.warnings || []) if (!warnings.includes(w)) warnings.push(w);
                 if (rec.abrGroupPrefixes && list.some((b, i) => rec.abrGroupPrefixes[i].length || groupPath(b).length)) {
                   warnings.push('已将目录和原有分组写入 ABR。请在 Photoshop 的「画笔」面板导入 .abr 文件。');
                 }
@@ -2398,9 +2810,6 @@
                 }
               }
               const nativeDual = list.some(b => b.source === 'bru' && b.dualOn && b.dualTip);
-              if (nativeDual && opts.bruEmbed !== false) {
-                warnings.push('画世界原文件中的双笔关联按原结构保留，不会自动删除已有的辅助条目。');
-              }
               if (pairNote) warnings.push('画世界双笔刷：主笔旁的「原笔刷名_副笔尖」是关联辅助笔尖，请选择主笔使用；辅助条目并非重复笔刷，删除会影响双笔效果');
               else if (!opts.bruSingleEntry && opts.bruEmbed !== false &&
                   list.some(b => b.dualOn && b.dualTip && !bruOutcomes.has(b))) {
@@ -2493,7 +2902,6 @@
               noteBruTexture([b], made);
               if (made.meta?.bruStaticDualOutcome) noteBruFallback(b, made.meta.bruStaticDualOutcome, made.meta);
               else if (b.source !== 'bru' && !b._nativeDualFromBru) warnings.push('副笔已合成进单一笔尖，不再是独立双层。');
-              else warnings.push(b.dualOn ? '双笔刷已按画世界原生 3.0 单支内嵌副笔尖写出（一个文件=一支笔刷）' : '已内嵌缓存副笔尖，双笔刷保持关闭');
               continue;
             }
             if (fmt === 'bru' && opts.dualPair !== false && b.dualOn && b.dualTip && BC.convert.makeBruDualPair) {
@@ -2523,6 +2931,8 @@
               : fmt === 'brush' ? BC.convert.makeProcreateBrush(b, co)
               : fmt === 'gbr' ? BC.convert.makeGbr(b, co)
               : fmt === 'prbr' ? BC.convert.makePrbr(b, co)
+              : fmt === 'gdyn' ? BC.convert.makeGdyn(b, co)
+              : fmt === 'bs' ? BC.convert.makeBs(b, co)
               : fmt === 'myb' ? BC.convert.makeMyb(b, co)
               : fmt === 'ibispaint' ? BC.convert.makeIbisPaintPack([b], co)
               : fmt === 'sai2' ? BC.convert.makeSai2Pack([b], co)
@@ -2536,6 +2946,7 @@
             const extOut = { painter: '.brushcategory', kbundle: '.bundle', sai2: '.zip', medibang: '.zip', mbini: '.zip',
               ibispaint: made.ext || '.ipv',
               udongman: '.abr', udongman_sut: '.sut', udongman_mtd: '.mtd', gopaint: '.gobrush', gopaint_abr: '.abr', gopaint_set: '.gobrushes' }[fmt] || ('.' + fmt);
+            if (fmt === 'gih' && made.frame) gihFrames.set(b, made.frame);
             if (fmt === 'gbr' || fmt === 'gih') appendGimp(made, folder + base, extOut, uniqueFile);
             else if (fmt === 'prbr') appendPrbr(made, folder + base, uniqueFile);
             else outFiles.push({ name: uniqueFile(folder + base, extOut), data: made.bytes });
@@ -2544,7 +2955,11 @@
               if (made.meta?.bruStaticDualOutcome) noteBruFallback(b, made.meta.bruStaticDualOutcome, made.meta);
               noteBurntOutline([b], co);
             }
-            if (fmt === 'sai2') autoSaveSai2ToFolder([b], co).catch(function () { /* 已在内部记日志 */ });
+            if (fmt === 'sai2' && !opts.sai2Native) {
+              sai2AutoQueue.push(b);
+              if (!sai2AutoOpts) sai2AutoOpts = co;
+            }
+            if (fmt === 'abr' && made.patternWarning && warnings.indexOf(made.patternWarning) < 0) warnings.push(made.patternWarning);
             /* 第165轮：所有 writer 的不可保真提示统一收集（原先只有 tpl）。
                GIH/MDP 等纯位图格式回读会静默重置尺寸与间距，互转时尤其需要提示。 */
             if (fmt === 'gopaint' || fmt === 'gopaint_set') noteGoPaint(fmt, [b], made);
@@ -2598,13 +3013,21 @@
       outFiles.length = 0;
       warnings.unshift(opts.library ? '已取消当前笔刷库' : opts.target === 'bru' ? '已取消当前 BRU 包' : '已取消当前 ABR 包');
     }
+    if (state.cancelRequested && outFiles.length && outFiles.every(function (f) { return isAuxOutFile(f.name); })) {
+      outFiles.length = 0;
+    }
+    // 取消后保留已完成的下载，清空或取消都不能再写入 SAI2 目录。
+    if (!state.cancelRequested && state.clearToken === clearToken &&
+        !opts.sai2Native && sai2AutoQueue.length && outFiles.length) {
+      await autoSaveSai2ToFolder(sai2AutoQueue, sai2AutoOpts || {}).catch(function () { /* 已在内部记日志 */ });
+    }
     warnings.push(...bruTextureNotes);
     try {
       if (outFiles.length && opts.compareReport !== false && BC.convert.buildCompareHtml) {
         const cmpHtml = BC.convert.buildCompareHtml(
           records.flatMap(r => r.brushes.filter(b => b.enabled !== false)),
           opts.target,
-          { fileName: records.map(r => r.name).join(' + '), options: reportOptions(opts), bruOutcomes, bruInkOutcomes, goPaintOutcomes }
+          { fileName: records.map(r => r.name).join(' + '), options: {...reportOptions(opts), gihFrames}, bruOutcomes, bruInkOutcomes, goPaintOutcomes }
         );
         outFiles.unshift({ name: '参数对比.html', data: new TextEncoder().encode(cmpHtml) });
       }
@@ -2688,31 +3111,26 @@
       const bundleName = records.length === 1
         ? BC.convert.sanitizeName((opts.prefix || '') + (records[0].baseName || records[0].name.replace(/\.[^.]+$/, '') || '笔刷集'), 0, true)
         : outputBundleLabel(opts.target) + '_' + stamp;
-      const LIMIT = 120 * 1024 * 1024;
-      if (opts.autoBatch !== false && totalOut > 200 * 1024 * 1024) {
-        // 大输出自动分卷：每卷最多 120MB，避免浏览器一次分配超大 Buffer
-        const vols = [];
-        let cur = [], curSize = 0;
-        for (const f of outFiles) {
-          const sz = (f.data && f.data.length) || 0;
-          if (cur.length && curSize + sz > LIMIT) { vols.push(cur); cur = []; curSize = 0; }
-          cur.push(f); curSize += sz;
-        }
-        if (cur.length) vols.push(cur);
-        payload = vols.map(function (files, i) {
-          return { name: bundleName + '_' + (i + 1) + 'of' + vols.length + '.zip', data: BC.zip.write(files) };
-        });
-        warnings.push('输出较大，已自动分成 ' + vols.length + ' 个 ZIP（每卷约 120MB）');
-      } else {
-        payload = [{ name: bundleName + '.zip', data: BC.zip.write(outFiles) }];
-      }
+      payload = packZipVolumes(outFiles, bundleName, opts.autoBatch !== false, warnings);
       }
     }
     const goPaintSaved = goPaintOutcomes.size ? {
       key: goPaintCompareKey(opts), selection: records.flatMap(r => r.brushes.filter(b => b.enabled !== false)),
       shapeLib: state.shapeLib, outcomes: goPaintOutcomes
     } : null;
+    const dedupWarnings = () => {
+      const seen = new Set();
+      let write = 0;
+      for (let i = 0; i < warnings.length; i++) {
+        const w = warnings[i];
+        if (!w || seen.has(w)) continue;
+        seen.add(w);
+        warnings[write++] = w;
+      }
+      warnings.length = write;
+    };
     if (sink) {
+      dedupWarnings();
       // 分批模式：只把这一批的结果交出去，由外层统一保存
       sink.push({ payload, folderZip, warnings, doneCount, skippedTexture, skippedAbr, failed, fileCount: outFiles.length, goPaintSaved });
       state.lastWarnings = warnings.slice();
@@ -2725,6 +3143,7 @@
     setProgress(0.995, opts.packOut === false ? '正在保存文件…' : '正在准备输出文件…');
     // #264 提示不再只活在 toast 里：转完就落盘到面板，保存失败也能看到
     if (cancelled) warnings.unshift(cancelled);
+    dedupWarnings();
     state.lastWarnings = warnings.slice();
     renderWarnings();
     let savedMsg = '';
@@ -2742,7 +3161,7 @@
     state.converting = false;
     setProgress(null);
     render();
-    if (savedMsg === null) { setOutputLocation('本次已取消保存', null); return; }
+    if (savedMsg === null) { setOutputLocation('本次已取消保存', null); toast('已取消保存'); return; }
     if (savedMsg && String(savedMsg).indexOf('ERROR') === 0) {
       setOutputLocation('本次保存失败', null);
       toast('保存失败：' + String(savedMsg).slice(6), 7000);
@@ -2794,6 +3213,29 @@
     if (changed) warnings.push('有 ' + changed + ' 个输出文件与文件夹同名，文件已加编号，目录未改名。');
     if (changedGoGroups) warnings.push('天生会画：与输出文件夹同名的 .gobrushes 文件已加编号，目录未改名。');
     return !!(changed || changedGoGroups);
+  }
+
+  function packZipVolumes(files, bundleName, autoBatch, warnings) {
+    let totalOut = 0;
+    for (const f of files) totalOut += (f.data && f.data.length) || 0;
+    const LIMIT = 120 * 1024 * 1024;
+    if (autoBatch !== false && totalOut > 200 * 1024 * 1024) {
+      // 大输出自动分卷：每卷最多 120MB，避免浏览器一次分配超大 Buffer
+      const vols = [];
+      let cur = [], curSize = 0;
+      for (const f of files) {
+        const sz = (f.data && f.data.length) || 0;
+        if (cur.length && curSize + sz > LIMIT) { vols.push(cur); cur = []; curSize = 0; }
+        cur.push(f); curSize += sz;
+      }
+      if (cur.length) vols.push(cur);
+      const out = vols.map(function (volFiles, i) {
+        return { name: bundleName + '_' + (i + 1) + 'of' + vols.length + '.zip', data: BC.zip.write(volFiles) };
+      });
+      if (Array.isArray(warnings)) warnings.push('输出较大，已自动分成 ' + vols.length + ' 个 ZIP（每卷约 120MB）');
+      return out;
+    }
+    return [{ name: bundleName + '.zip', data: BC.zip.write(files) }];
   }
 
   /* 每 N 支一个包 */
@@ -2926,6 +3368,8 @@
         if (!dirs.has(dir)) dirs.set(dir, uniqueDir(dir.slice(0, -1), '/'));
         all.push({ name: dirs.get(dir) + file.name.slice(dir.length), data: file.data });
       }
+      // 合并后立即释放各批 payload 引用，降低大批量转换的内存峰值
+      batch.payload = null;
     }
     // 分批时每个组各有一批「先导入这个-组名-纹理.pat」：先按内容去掉完全重复的，其它保留（ABR 里的图案 ID 不会失效）
     const patKeys = new Set();
@@ -2975,6 +3419,16 @@
       if (!firstFailure && r.failed && r.failed.length) firstFailure = r.failed[0];
     });
     avoidOutputFolderConflicts(all, warns);
+    // 汇总总输出体积并补充超大体积提示
+    let totalOut = 0;
+    for (const f of all) totalOut += (f.data && f.data.length) || 0;
+    if (totalOut > 500 * 1024 * 1024) {
+      const note = '本次输出约 ' + (totalOut / 1048576).toFixed(0) + 'MB，可能超出浏览器内存，建议分 2~3 批转换（每批 50~100 支）';
+      if (warns.indexOf(note) < 0) warns.push(note);
+    } else if (totalOut > 200 * 1024 * 1024) {
+      const note = '本次输出约 ' + (totalOut / 1048576).toFixed(0) + 'MB，若保存失败请分批转换';
+      if (warns.indexOf(note) < 0) warns.push(note);
+    }
     // 只数去重后的实际文件（含说明等附件），一支多格式可能对应多项失败。
     const files = all.length;
     const issues = [];
@@ -3008,7 +3462,10 @@
         const bundleName = orig.length === 1
           ? BC.convert.sanitizeName((($('#optPrefix') || {}).value || '') + (orig[0].baseName || String(orig[0].name || '').replace(/\.[^.]+$/, '') || '笔刷集'), 0, true)
           : outputBundleLabel($('#optTarget') ? $('#optTarget').value : '') + '_' + stamp;
-        outAll = [{ name: bundleName + '.zip', data: BC.zip.write(all) }];
+        const autoBatch = !$('#optAutoBatch') || $('#optAutoBatch').value !== '0';
+        outAll = packZipVolumes(all, bundleName, autoBatch, warns);
+        state.lastWarnings = Array.from(new Set(warns));
+        renderWarnings(!!files);
       }
       lastSavedFiles = outAll;
       const savedMsg = await saveOutputs(outAll, { packOut: packOutMode });
@@ -3034,7 +3491,7 @@
         msg = all.every(f => isAuxOutFile(f.name))
           ? sink.length + ' 批仅生成 ' + files + ' 个辅助文件，未生成笔刷'
           : sink.length + ' 批，输入 ' + done + ' 支笔刷，生成 ' + files + ' 个文件';
-        if (combinedZip) msg += '（已打成 1 个 ZIP）';
+        if (combinedZip) msg += '（已打成 ' + outAll.length + ' 个 ZIP）';
         else {
           const archives = all.reduce((n, f) => n + (/\.zip$/i.test(f.name) ? 1 : 0), 0);
           if (archives) msg += '（其中 ' + archives + ' 个 ZIP）';
@@ -3083,7 +3540,7 @@
     const saver = window.BCSaver;
     if (!saver || typeof saver.save !== 'function') {
       toast('当前环境不支持保存文件', 7000);
-      return '';
+      return 'ERROR: 当前环境不支持保存文件';
     }
     if (state.saving) throw new Error('上一批文件仍在保存，请等待完成');
     state.saving = true;
@@ -3124,7 +3581,7 @@
      这里保留能力，供页面按钮或调试脚本调用 window.BCDemo.loadSample()）。 */
   window.BCDemo = {
     loadSample: function () {
-      if (state.converting) return;
+      if (isBusy() || isImporting()) return;
       const demos = [
         { name: '圆头硬笔', sizePx: 40, spacingPct: 5, opacity: 1, pressure: true, minSizeRatio: 0.25, hardness: 0.95, roundness: 1 },
         { name: '软毛刷', sizePx: 120, spacingPct: 12, opacity: 0.75, pressure: true, minSizeRatio: 0.1, hardness: 0.35, roundness: 1 },
@@ -3149,7 +3606,7 @@
   if (previewListMod) previewListMod.initPreviewToolbar();
 
   /* ---------------- 首次打开公告弹窗 ---------------- */
-const APP_VERSION = '2.8.190';
+const APP_VERSION = '2.8.191';
 /* 检查更新总开关：已开启（顶部横幅 + 公告式下载弹窗 + 底栏手动检查）；
    放在文件顶部是为了避免 TDZ（加载期引用后声明的 const 会直接抛错）。 */
 const UPDATE_ENABLED = true;
@@ -3252,8 +3709,12 @@ const UPDATE_ENABLED = true;
   (function initFolderPick() {
     const btn = document.getElementById('btnPickFolder');
     const inp = document.getElementById('folderInput');
-    if (btn && inp) btn.addEventListener('click', function () { inp.click(); });
+    if (btn && inp) btn.addEventListener('click', function () {
+      if (isBusy()) return;
+      inp.click();
+    });
     if (inp) inp.addEventListener('change', function () {
+      if (isBusy()) { inp.value = ''; return; }
       if (!inp.files || !inp.files.length) return;
       addFiles(inp.files);
       inp.value = '';           // 允许连续选同一个文件夹
@@ -3314,7 +3775,7 @@ const UPDATE_ENABLED = true;
   if (window.BCApp && window.BCApp.shapeLib) {
     shapeLibMod = window.BCApp.shapeLib.createShapeLib({
       BC, state, $, window, document, location, toast, pushLog, setProgress, sleep,
-      isBusy, render, parseRecord, parsedTipLimit, libraryResourceCount,
+      isBusy, render, schedulePrecheck, parseRecord, parsedTipLimit, libraryResourceCount,
       async libraryUpdateHint() {
         // 版本服务不可达时仍可从可用镜像下载，本地缓存无需联网检查。
         let timer, info;
@@ -3336,7 +3797,7 @@ const UPDATE_ENABLED = true;
   if (window.BCApp && window.BCApp.hsjLib) {
     const sl = shapeLibMod || (window.BCApp && window.BCApp.shapeLib) || {};
     hsjLibMod = window.BCApp.hsjLib.createHsjLib({
-      BC, state, window, document, toast, pushLog, render, isBusy,
+      BC, state, window, document, toast, pushLog, render, schedulePrecheck, isBusy,
       ShapeLibStore: shapeLibMod && shapeLibMod.ShapeLibStore,
       parallelRangeBlob: shapeLibMod && shapeLibMod.parallelRangeBlob,
       SITE_BASE: sl.SITE_BASE, SITE_RAW_BASE: sl.SITE_RAW_BASE,
@@ -3377,27 +3838,44 @@ const UPDATE_ENABLED = true;
     });
   }
   syncShareButtons();
+  let sharing = false;
   shareButtons.forEach(function (button) {
     button.addEventListener('click', async function () {
+      if (sharing || isBusy()) return;
       if (!lastSavedFiles || !lastSavedFiles.length) { toast('还没有可分享的转换结果'); return; }
+      if (!preparedShare) { toast('这个浏览器不支持分享，请点下方结果文件的「下载」', 3000); return; }
+      sharing = true;
       try {
-        if (!preparedShare) { toast('这个浏览器不支持分享，请点下方结果文件的「下载」', 3000); return; }
         await navigator.share({ files: preparedShare.files, title: '笔刷转换结果' });
         toast('已交给系统分享；请在接收应用或「文件」中确认是否保存', 7000);
       } catch (e) {
         if (e && e.name === 'AbortError') toast('已取消分享，转换结果仍在下方');
         else { pushLog('SHARE ' + (e && e.message || e)); toast('分享失败，请用下方结果列表里的下载链接重试', 3000); }
+      } finally {
+        sharing = false;
       }
     });
   });
   if ($('#optTarget')) $('#optTarget').addEventListener('change', function () { render(); });
   if ($('#optFidelity')) $('#optFidelity').addEventListener('change', schedulePrecheck);
+  $('#optReferenceFrame')?.addEventListener('change', schedulePrecheck);
   const btnDemo = $('#btnDemo');
   if (btnDemo) btnDemo.addEventListener('click', function (e) { e.stopPropagation(); window.BCDemo.loadSample(); });
   btnClear.addEventListener('click', () => {
     // #262 导入中清空：token+1 让正在跑的循环立即停手，清空后不会再冒卡片
     state.importToken++;
+    state.clearToken = (state.clearToken || 0) + 1;
     if (state.cancelImportWorker) state.cancelImportWorker();
+    state.searchQuery = '';
+    state.filterKind = 'all';
+    const searchEl = typeof $ === 'function' ? $('#brushSearch') : null;
+    if (searchEl) searchEl.value = '';
+    if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
+      document.querySelectorAll('.pt-pill').forEach(function (p) {
+        if (p && p.classList) p.classList.toggle('active', !!(p.dataset && p.dataset.filter === 'all'));
+      });
+    }
+    setProgress(null);
     state.files = [];
     render();
     updateConvertButton();
@@ -3451,9 +3929,11 @@ const UPDATE_ENABLED = true;
     }
   });
 
-  /* 辅助文件（安装说明、报告、纹理 .pat、参数文本…）：它们不是笔刷本体，导出决策要看它们脸色 */
+  /* 辅助文件（安装说明、报告、ABR 配套纹理 .pat、参数文本…）：它们不是笔刷本体，导出决策要看它们脸色 */
   function isAuxOutFile(name) {
-    return /^(安装\/|转换报告\.txt$|参数对比\.html$|纹理图案_|优动漫导入说明\.txt$|优动漫SUT导入说明\.txt$|优动漫MTD导入说明\.txt$|.*_优动漫导入说明\.txt$|.*_参数\.txt$)/.test(String(name || ''));
+    const s = String(name || '');
+    return /(?:^|\/)(?:先导入这个-.*-纹理\.pat|纹理图案_.*\.pat)$/i.test(s) ||
+      /(?:^|\/)(?:安装\/|转换报告\.txt$|参数对比(?: \(\d+\))?\.html$|.*_?优动漫(?:SUT|MTD)?导入说明\.txt$|导入说明\.txt$|.*_参数\.txt$)/i.test(s);
   }
   /* 输出全是 .brushset 时直接给文件，不套 ZIP。手机浏览器例外（多文件逐个下载体验差），
      体积过大时也例外（回到分卷 ZIP）。 */
